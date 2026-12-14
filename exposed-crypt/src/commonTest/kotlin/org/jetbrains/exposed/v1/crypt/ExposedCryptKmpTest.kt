@@ -6,8 +6,8 @@ import org.jetbrains.exposed.v1.driver.*
 import org.jetbrains.exposed.v1.driver.sqlite.SqliteDriver
 import kotlin.test.*
 
-private val testEncryptor = Algorithms.CHACHA20_HMAC_SHA256("super-secret-key", "static-salt-1234")
-private val testHasher = Pbkdf2Hasher(iterations = 1_000)
+private val testEncryptor = Algorithms.CHACHA20_HMAC_SHA256("super-secret-key", "static-salt-1234", iterations = 10_000)
+private val testHasher = Pbkdf2Hasher(iterations = 10_000)
 
 class ExposedCryptKmpTest {
     private val encryptor = testEncryptor

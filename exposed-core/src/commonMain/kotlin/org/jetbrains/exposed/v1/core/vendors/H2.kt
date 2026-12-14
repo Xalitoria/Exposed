@@ -3,6 +3,7 @@ package org.jetbrains.exposed.v1.core.vendors
 import org.jetbrains.exposed.v1.core.*
 import org.jetbrains.exposed.v1.core.statements.StatementType
 import org.jetbrains.exposed.v1.core.transactions.currentTransaction
+import org.jetbrains.exposed.v1.core.transactions.currentTransactionOrNull
 import org.jetbrains.exposed.v1.exceptions.throwUnsupportedException
 import org.jetbrains.exposed.v1.core.SqlTypes as Types
 import kotlin.uuid.Uuid
@@ -79,7 +80,7 @@ internal object H2FunctionProvider : FunctionProvider() {
         return when {
             // INSERT IGNORE support added in H2 version 1.4.197 (2018-03-18)
             ignore && uniqueCols.isNotEmpty() && isMySQLMode && version.covers(1, 4, 197) -> {
-                super.insert(false, table, columns, expr, transaction).replace("INSERT", "INSERT IGNORE")
+                super.insert(false, table, columns, expr, transaction).replaceFirst("INSERT", "INSERT IGNORE")
             }
             ignore && uniqueCols.isNotEmpty() && isMySQLMode -> {
                 val def = super.insert(false, table, columns, expr, transaction)
@@ -217,7 +218,11 @@ internal object H2FunctionProvider : FunctionProvider() {
  */
 open class H2Dialect : VendorDialect(dialectName, H2DataTypeProvider, H2FunctionProvider) {
 
-    override fun toString(): String = "H2Dialect[$dialectName, $h2Mode]"
+    @OptIn(InternalApi::class)
+    override fun toString(): String {
+        val mode = if (currentTransactionOrNull() != null) h2Mode else null
+        return "H2Dialect[$dialectName, $mode]"
+    }
 
     /** Represents the major version number x.0.0 of the H2 Database. */
     enum class H2MajorVersion {
@@ -266,16 +271,14 @@ open class H2Dialect : VendorDialect(dialectName, H2DataTypeProvider, H2Function
         }
     }
 
-    private var delegatedDialect: DatabaseDialect? = null
-
     @OptIn(InternalApi::class)
-    private fun resolveDelegatedDialect(): DatabaseDialect? {
-        return delegatedDialect ?: delegatedDialectNameProvider?.dialectName?.lowercase()?.let {
-            val dialect = DatabaseApi.dialects[it]?.invoke() ?: error("Can't resolve dialect for $it")
-            delegatedDialect = dialect
-            dialect
+    private val delegatedDialect: DatabaseDialect? by lazy {
+        delegatedDialectNameProvider?.dialectName?.lowercase()?.let {
+            DatabaseApi.dialects[it]?.invoke() ?: error("Can't resolve dialect for $it")
         }
     }
+
+    private fun resolveDelegatedDialect(): DatabaseDialect? = delegatedDialect
 
     /** The regular H2 mode implementation of [FunctionProvider] instead of a delegated mode implementation. */
     val originalFunctionProvider: FunctionProvider = H2FunctionProvider

@@ -1,6 +1,5 @@
 plugins {
     id("exposed-kmp")
-    alias(libs.plugins.serialization)
     alias(libs.plugins.maven.publish)
 }
 

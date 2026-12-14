@@ -40,9 +40,7 @@ class CompositeID private constructor() {
 
     override fun toString(): String = "CompositeID(${values.entries.joinToString { "${it.key.name}=${it.value}" }})"
 
-    override fun hashCode(): Int = values.entries.fold(0) { acc, entry ->
-        (acc * 31) + entry.hashCode()
-    }
+    override fun hashCode(): Int = values.hashCode()
 
     override fun equals(other: Any?): Boolean {
         if (other is EntityID<*>) return this == other._value

@@ -41,29 +41,65 @@ fun StatementContext.expandArgs(transaction: Transaction): String {
     if (!iterator.hasNext()) return sql
 
     return buildString {
-        val quoteStack = ArrayDeque<Char>()
+        var activeQuote: Char? = null
         var lastPos = 0
 
-        var i = -1
-        while (++i < sql.length) {
-            when (val char = sql[i]) {
-                '?' if quoteStack.isEmpty() -> {
+        var i = 0
+        while (i < sql.length) {
+            val char = sql[i]
+            if (activeQuote != null) {
+                if (char == activeQuote) {
+                    if (sql.getOrNull(i + 1) == activeQuote) {
+                        i += 2
+                        continue
+                    }
+                    activeQuote = null
+                }
+                i++
+                continue
+            }
+
+            when {
+                char == '-' && sql.getOrNull(i + 1) == '-' -> {
+                    val nl = sql.indexOfAny(charArrayOf('\n', '\r'), i + 2)
+                    i = if (nl < 0) sql.length else nl + 1
+                }
+                char == '/' && sql.getOrNull(i + 1) == '*' -> {
+                    var depth = 1
+                    i += 2
+                    while (i < sql.length && depth > 0) {
+                        if (sql[i] == '/' && sql.getOrNull(i + 1) == '*') {
+                            depth++
+                            i += 2
+                        } else if (sql[i] == '*' && sql.getOrNull(i + 1) == '/') {
+                            depth--
+                            i += 2
+                        } else {
+                            i++
+                        }
+                    }
+                }
+                char == '\'' || char == '"' -> {
+                    activeQuote = char
+                    i++
+                }
+                char == '?' -> {
                     if (sql.getOrNull(i + 1) == '?') {
+                        i += 2
+                        continue
+                    }
+                    if (!iterator.hasNext()) {
                         i++
                         continue
                     }
                     append(sql.substring(lastPos, i))
                     lastPos = i + 1
+                    @Suppress("UNCHECKED_CAST")
                     val (col, value) = iterator.next()
                     append((col as IColumnType<Any>).valueToString(value))
+                    i++
                 }
-                '\'', '\"' -> {
-                    when {
-                        quoteStack.isEmpty() -> quoteStack.addLast(char)
-                        quoteStack.last() == char -> quoteStack.removeLast()
-                        else -> quoteStack.addLast(char)
-                    }
-                }
+                else -> i++
             }
         }
 

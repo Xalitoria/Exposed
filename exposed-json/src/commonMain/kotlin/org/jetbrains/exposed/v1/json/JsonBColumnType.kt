@@ -4,12 +4,11 @@ import kotlinx.serialization.KSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.serializer
 import org.jetbrains.exposed.v1.core.Column
-import org.jetbrains.exposed.v1.core.InternalApi
 import org.jetbrains.exposed.v1.core.Table
-import org.jetbrains.exposed.v1.core.transactions.currentTransactionOrNull
 import org.jetbrains.exposed.v1.core.vendors.H2Dialect
 import org.jetbrains.exposed.v1.core.vendors.SQLiteDialect
 import org.jetbrains.exposed.v1.core.vendors.currentDialect
+import org.jetbrains.exposed.v1.core.vendors.currentDialectIfAvailable
 
 /**
  * Column for storing JSON data in binary format.
@@ -23,12 +22,16 @@ import org.jetbrains.exposed.v1.core.vendors.currentDialect
 class JsonBColumnType<T : Any>(
     serialize: (T) -> String,
     deserialize: (String) -> T,
-    castToJsonFormat: Boolean = false
+    private val castToJsonFormat: Boolean = true
 ) : JsonColumnType<T>(serialize, deserialize) {
     override val usesBinaryFormat: Boolean = true
 
-    override val needsBinaryFormatCast: Boolean = castToJsonFormat
-        get() = field && checkIfSqliteDialectIsAvailable()
+    override val needsBinaryFormatCast: Boolean
+        get() = castToJsonFormat && checkIfSqliteDialectIsAvailable()
+
+    override fun clone(): JsonBColumnType<T> = JsonBColumnType(serialize, deserialize, castToJsonFormat).also {
+        it.nullable = this.nullable
+    }
 
     override fun sqlType(): String = when (currentDialect) {
         is H2Dialect -> (currentDialect as H2Dialect).originalDataTypeProvider.jsonBType()
@@ -48,10 +51,9 @@ class JsonBColumnType<T : Any>(
         }
     }
 
-    @OptIn(InternalApi::class)
     private fun checkIfSqliteDialectIsAvailable(): Boolean {
-        return when (val dialectIfAvailable = currentTransactionOrNull()?.db?.dialect) {
-            // true by default if no transaction available to force all dialects to be cast
+        return when (val dialectIfAvailable = currentDialectIfAvailable) {
+            // true by default if no dialect available so SQLite reads are cast safely
             null -> true
             else -> dialectIfAvailable is SQLiteDialect
         }

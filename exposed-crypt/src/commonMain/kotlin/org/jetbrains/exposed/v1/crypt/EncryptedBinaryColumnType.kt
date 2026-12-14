@@ -5,17 +5,21 @@ import org.jetbrains.exposed.v1.core.ColumnTransformer
 import org.jetbrains.exposed.v1.core.ColumnWithTransform
 
 /**
- * Binary column for storing encrypted binary strings of a specific [length], using the provided [encryptor].
+ * Binary column for storing encrypted raw byte arrays of a specific [length], using the provided [encryptor].
  *
  * @sample org.jetbrains.exposed.v1.crypt.encryptedBinary
  */
 class EncryptedBinaryColumnType(
     private val encryptor: Encryptor,
-    length: Int
-) : ColumnWithTransform<ByteArray, ByteArray>(BinaryColumnType(length), ByteArrayEncryptionTransformer(encryptor))
+    private val length: Int
+) : ColumnWithTransform<ByteArray, ByteArray>(BinaryColumnType(length), ByteArrayEncryptionTransformer(encryptor)) {
+    override fun clone(): EncryptedBinaryColumnType = EncryptedBinaryColumnType(encryptor, length).also {
+        it.nullable = this.nullable
+    }
+}
 
 class ByteArrayEncryptionTransformer(private val encryptor: Encryptor) : ColumnTransformer<ByteArray, ByteArray> {
-    override fun unwrap(value: ByteArray) = encryptor.encrypt(value.decodeToString()).encodeToByteArray()
+    override fun unwrap(value: ByteArray): ByteArray = encryptor.encryptBytes(value)
 
-    override fun wrap(value: ByteArray) = encryptor.decrypt(value.decodeToString()).encodeToByteArray()
+    override fun wrap(value: ByteArray): ByteArray = encryptor.decryptBytes(value)
 }

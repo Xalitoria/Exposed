@@ -2,11 +2,12 @@
 
 package org.jetbrains.exposed.v1.driver.sqlite
 
-import org.khronos.webgl.Int8Array
-import org.khronos.webgl.Uint8Array
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import org.jetbrains.exposed.v1.core.ArrayColumnType
 import org.jetbrains.exposed.v1.core.IColumnType
-import org.jetbrains.exposed.v1.core.SqlTypes
 import org.jetbrains.exposed.v1.core.Version
 import org.jetbrains.exposed.v1.core.statements.api.IdentifierManagerApi
 import org.jetbrains.exposed.v1.core.vendors.ColumnMetadata
@@ -14,15 +15,30 @@ import org.jetbrains.exposed.v1.core.vendors.DatabaseDialect
 import org.jetbrains.exposed.v1.core.vendors.SQLiteDialect
 import org.jetbrains.exposed.v1.driver.spi.*
 import org.jetbrains.exposed.v1.exceptions.SqlException
+import org.khronos.webgl.Uint8Array
+import kotlin.concurrent.atomics.AtomicBoolean
 
-private fun loadNodeSqlite(): dynamic {
-    return js("eval(\"require('node:sqlite')\")")
+private val nodeSqliteModule: dynamic by lazy {
+    val mod = js(
+        """
+        (function() {
+            if (typeof process !== 'undefined' && typeof process.getBuiltinModule === 'function') {
+                var m = process.getBuiltinModule('node:sqlite');
+                if (m) return m;
+            }
+            if (typeof require === 'function') {
+                return require('node:sqlite');
+            }
+            return null;
+        })()
+        """
+    )
+    mod ?: error("Node.js built-in 'node:sqlite' module is not available in this JS runtime (requires Node.js >= 22.5).")
 }
 
 private fun openNodeSqliteDb(path: String): dynamic {
-    val mod = loadNodeSqlite()
-    val ctor = mod.DatabaseSync
-    return js("new ctor(path)")
+    val ctor = nodeSqliteModule.DatabaseSync
+    return js("new ctor(path, { readBigInts: true })")
 }
 
 private fun byteArrayToUint8Array(bytes: ByteArray): Uint8Array {
@@ -34,24 +50,28 @@ private fun byteArrayToUint8Array(bytes: ByteArray): Uint8Array {
     return arr
 }
 
+private fun jsNumericToLong(value: dynamic): Long {
+    if (value == null || value === undefined) return 0L
+    val t = js("typeof value") as String
+    return when (t) {
+        "bigint" -> value.toString().toLong()
+        "number" -> (value as Number).toLong()
+        else -> value.toString().toLong()
+    }
+}
+
 private fun jsValueToKotlin(value: dynamic): Any? {
     if (value == null || value === undefined) return null
-    val isUint8 = js("value instanceof Uint8Array") as Boolean
-    if (isUint8) {
-        val len = value.length as Int
-        return ByteArray(len) { i -> (value[i] as Int).toByte() }
+    val isView = js("ArrayBuffer.isView(value)") as Boolean
+    if (isView) {
+        val bytes = js("new Uint8Array(value.buffer, value.byteOffset, value.byteLength)")
+        val len = bytes.length as Int
+        return ByteArray(len) { i -> (bytes[i] as Int).toByte() }
     }
     val t = js("typeof value") as String
     return when (t) {
-        "number" -> {
-            val d = (value as Number).toDouble()
-            if (d % 1.0 == 0.0 && d >= Int.MIN_VALUE && d <= Int.MAX_VALUE) {
-                d.toLong()
-            } else {
-                d
-            }
-        }
         "bigint" -> value.toString().toLong()
+        "number" -> (value as Number).toDouble()
         "string" -> value as String
         "boolean" -> value as Boolean
         else -> value.toString()
@@ -61,7 +81,10 @@ private fun jsValueToKotlin(value: dynamic): Any? {
 private fun kotlinToJsParam(value: Any?): dynamic = when (value) {
     null -> null
     is ByteArray -> byteArrayToUint8Array(value)
-    is Long -> value.toDouble()
+    is Long -> {
+        val s = value.toString()
+        js("BigInt(s)")
+    }
     else -> value
 }
 
@@ -69,8 +92,9 @@ actual class SqliteDriver actual constructor(
     private val config: SqliteDriverConfig
 ) : SqlDriver {
 
+    private val mutex = Mutex()
     private var sharedDb: dynamic = null
-    private var closed = false
+    private val closed = AtomicBoolean(false)
 
     override val url: String = "sqlite:${config.path}"
     override val vendor: String = "sqlite"
@@ -80,6 +104,7 @@ actual class SqliteDriver actual constructor(
     override val identifierManager: IdentifierManagerApi = DefaultIdentifierManager.sqlite()
     override val supportsAlterTableWithDropColumn: Boolean get() = version.covers(3, 35, 0)
     override val supportsSelectForUpdate: Boolean = false
+    override val supportsConnectionPooling: Boolean = config.path != ":memory:"
 
     private fun detectVersion(): String {
         val db = openNodeSqliteDb(":memory:")
@@ -93,169 +118,274 @@ actual class SqliteDriver actual constructor(
     }
 
     private fun createNodeDb(): dynamic {
-        val db = openNodeSqliteDb(config.path)
-        if (config.busyTimeoutMs > 0) {
-            db.exec("PRAGMA busy_timeout = ${config.busyTimeoutMs}")
+        val db = try {
+            openNodeSqliteDb(config.path)
+        } catch (t: Throwable) {
+            throw SqlException("Failed to open SQLite database '${config.path}': ${t.message}", t)
         }
-        if (config.foreignKeys) {
-            db.exec("PRAGMA foreign_keys = ON")
+        try {
+            if (config.busyTimeoutMs > 0) {
+                db.exec("PRAGMA busy_timeout = ${config.busyTimeoutMs}")
+            }
+            db.exec("PRAGMA foreign_keys = ${if (config.foreignKeys) "ON" else "OFF"}")
+            if (config.walMode && config.path != ":memory:") {
+                db.exec("PRAGMA journal_mode = WAL")
+            }
+            return db
+        } catch (t: Throwable) {
+            runCatching { db.close() }
+            throw SqlException("Failed to initialize SQLite database '${config.path}': ${t.message}", t)
         }
-        if (config.walMode && config.path != ":memory:") {
-            db.exec("PRAGMA journal_mode = WAL")
-        }
-        return db
     }
 
     override suspend fun openConnection(): SqlConnection {
-        check(!closed) { "SqliteDriver is closed" }
+        check(!closed.load()) { "SqliteDriver is closed" }
         val isMemory = config.path == ":memory:"
         return if (isMemory) {
-            if (sharedDb == null) {
-                sharedDb = createNodeDb()
+            mutex.lock()
+            try {
+                check(!closed.load()) { "SqliteDriver is closed" }
+                if (sharedDb == null) {
+                    sharedDb = createNodeDb()
+                }
+                JsSqliteConnection(
+                    db = sharedDb,
+                    isMemory = true,
+                    ownedByDriver = true,
+                    unlockOnRelease = { mutex.unlock() }
+                )
+            } catch (t: Throwable) {
+                mutex.unlock()
+                throw t
             }
-            JsSqliteConnection(sharedDb, ownedByDriver = true)
         } else {
-            JsSqliteConnection(createNodeDb(), ownedByDriver = false)
+            val db = createNodeDb()
+            if (closed.load()) {
+                runCatching { db.close() }
+                error("SqliteDriver is closed")
+            }
+            JsSqliteConnection(
+                db = db,
+                isMemory = false,
+                ownedByDriver = false,
+                unlockOnRelease = null
+            )
         }
     }
 
     override suspend fun releaseConnection(connection: SqlConnection) {
         if (connection is JsSqliteConnection && connection.ownedByDriver) {
-            return
+            connection.releaseShared()
+        } else {
+            connection.close()
         }
-        connection.close()
+    }
+
+    override suspend fun discardConnection(connection: SqlConnection) {
+        releaseConnection(connection)
     }
 
     override suspend fun close() {
-        if (closed) return
-        closed = true
-        if (sharedDb != null) {
-            sharedDb.close()
-            sharedDb = null
+        withContext(NonCancellable) {
+            mutex.withLock {
+                if (!closed.compareAndSet(false, true)) return@withLock
+                val db = sharedDb
+                sharedDb = null
+                if (db != null) {
+                    runCatching { db.close() }
+                }
+            }
         }
     }
 }
 
 private class JsSqliteConnection(
     private val db: dynamic,
-    val ownedByDriver: Boolean
+    private val isMemory: Boolean,
+    val ownedByDriver: Boolean,
+    private val unlockOnRelease: (() -> Unit)?
 ) : SqlConnection {
 
-    override var isClosed: Boolean = false
-        private set
+    private val connMutex = Mutex()
+    private val closedFlag = AtomicBoolean(false)
+    private val releasedFlag = AtomicBoolean(false)
+    private val inTxFlag = AtomicBoolean(false)
 
-    override suspend fun prepareStatement(sql: String, returnKeys: Boolean): SqlPreparedStatement {
-        check(!isClosed) { "Connection is closed" }
-        return JsSqlitePreparedStatement(db, sql, returnKeys)
-    }
+    override val isClosed: Boolean get() = closedFlag.load()
+    override val isInTransaction: Boolean get() = !closedFlag.load() && inTxFlag.load()
 
-    override suspend fun execute(sql: String): Int {
-        check(!isClosed) { "Connection is closed" }
-        return try {
-            db.exec(sql)
-            0
+    internal suspend fun <R> withDb(block: (dynamic) -> R): R = connMutex.withLock {
+        check(!closedFlag.load()) { "SQLite connection is closed" }
+        try {
+            block(db)
+        } catch (e: SqlException) {
+            throw e
         } catch (t: Throwable) {
             throw SqlException(t.message, t)
         }
     }
 
+    private fun totalChanges(handle: dynamic): Long {
+        val stmt = handle.prepare("SELECT total_changes() AS c")
+        val row = stmt.get()
+        return jsNumericToLong(row?.c)
+    }
+
+    override suspend fun prepareStatement(sql: String, returnKeys: Boolean): SqlPreparedStatement {
+        check(!closedFlag.load()) { "SQLite connection is closed" }
+        return JsSqlitePreparedStatement(this, sql, returnKeys)
+    }
+
+    override suspend fun execute(sql: String): Int = withDb { handle ->
+        val before = totalChanges(handle)
+        handle.exec(sql)
+        (totalChanges(handle) - before).toInt().coerceAtLeast(0)
+    }
+
     override suspend fun beginTransaction(isolation: IsolationLevel, readOnly: Boolean) {
-        execute("BEGIN")
+        withDb { handle ->
+            handle.exec(sqliteBeginSql(readOnly, isMemory))
+            inTxFlag.store(true)
+        }
     }
 
     override suspend fun commit() {
-        execute("COMMIT")
+        withDb { handle ->
+            handle.exec("COMMIT")
+            inTxFlag.store(false)
+        }
     }
 
     override suspend fun rollback() {
-        execute("ROLLBACK")
+        withDb { handle ->
+            try {
+                handle.exec("ROLLBACK")
+            } finally {
+                inTxFlag.store(false)
+            }
+        }
     }
 
     override suspend fun setSavepoint(name: String): DriverSavepoint {
-        execute("SAVEPOINT \"$name\"")
+        val quoted = quoteSqliteIdentifier(name)
+        withDb { handle -> handle.exec("SAVEPOINT $quoted") }
         return DriverSavepoint(name)
     }
 
     override suspend fun rollbackToSavepoint(savepoint: DriverSavepoint) {
-        execute("ROLLBACK TO SAVEPOINT \"${savepoint.name}\"")
+        val quoted = quoteSqliteIdentifier(savepoint.name)
+        withDb { handle -> handle.exec("ROLLBACK TO SAVEPOINT $quoted") }
     }
 
     override suspend fun releaseSavepoint(savepoint: DriverSavepoint) {
-        execute("RELEASE SAVEPOINT \"${savepoint.name}\"")
+        val quoted = quoteSqliteIdentifier(savepoint.name)
+        withDb { handle -> handle.exec("RELEASE SAVEPOINT $quoted") }
     }
 
-    override suspend fun listTables(schema: String?): List<String> {
-        val stmt = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+    override suspend fun listTables(schema: String?): List<String> = withDb { handle ->
+        val masterTable = if (schema != null) "${quoteSqliteIdentifier(schema)}.sqlite_master" else "sqlite_master"
+        val stmt = handle.prepare("SELECT name FROM $masterTable WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
         val rows = stmt.all()
         val len = rows.length as Int
-        return List(len) { i -> rows[i].name as String }
+        List(len) { i -> rows[i].name as String }
     }
 
-    override suspend fun tableColumns(tableName: String, schema: String?): List<ColumnMetadata> {
-        val escaped = tableName.replace("\"", "\"\"")
-        val stmt = db.prepare("PRAGMA table_info(\"$escaped\")")
+    override suspend fun tableColumns(tableName: String, schema: String?): List<ColumnMetadata> = withDb { handle ->
+        val prefix = if (schema != null) "${quoteSqliteIdentifier(schema)}." else ""
+        val quotedTable = quoteSqliteIdentifier(tableName)
+        val stmt = handle.prepare("PRAGMA ${prefix}table_info($quotedTable)")
         val rows = stmt.all()
         val len = rows.length as Int
-        return List(len) { i ->
+        var pkCount = 0
+        for (i in 0 until len) {
+            if (jsNumericToLong(rows[i].pk) > 0L) pkCount++
+        }
+        List(len) { i ->
             val r = rows[i]
             val name = (r.name as? String).orEmpty()
             val typeStr = (r.type as? String).orEmpty().uppercase()
-            val notNull = ((r.notnull as? Number)?.toInt() ?: 0) != 0
+            val notNull = jsNumericToLong(r.notnull) != 0L
             val defaultVal = r.dflt_value as? String
-            val isPk = ((r.pk as? Number)?.toInt() ?: 0) != 0
-            val sqlTypeCode = when {
-                typeStr.contains("INT") -> SqlTypes.INTEGER
-                typeStr.contains("CHAR") || typeStr.contains("TEXT") || typeStr.contains("CLOB") -> SqlTypes.VARCHAR
-                typeStr.contains("BLOB") -> SqlTypes.BLOB
-                typeStr.contains("REAL") || typeStr.contains("FLOA") || typeStr.contains("DOUB") -> SqlTypes.DOUBLE
-                else -> SqlTypes.NUMERIC
-            }
+            val isPk = jsNumericToLong(r.pk) > 0L
             ColumnMetadata(
                 name = name,
-                jdbcType = sqlTypeCode,
+                jdbcType = inferSqliteSqlType(typeStr),
                 sqlType = typeStr,
                 nullable = !notNull,
                 size = null,
                 scale = null,
-                autoIncrement = isPk && typeStr == "INTEGER",
+                autoIncrement = pkCount == 1 && isPk && typeStr == "INTEGER",
                 defaultDbValue = defaultVal,
                 comment = null
             )
         }
     }
 
+    suspend fun releaseShared() {
+        withContext(NonCancellable) {
+            if (!releasedFlag.compareAndSet(false, true)) return@withContext
+            connMutex.withLock {
+                closedFlag.store(true)
+                if (inTxFlag.exchange(false)) {
+                    runCatching { db.exec("ROLLBACK") }
+                }
+            }
+            unlockOnRelease?.invoke()
+        }
+    }
+
     override suspend fun close() {
-        if (isClosed) return
-        isClosed = true
-        if (!ownedByDriver) {
-            db.close()
+        withContext(NonCancellable) {
+            if (ownedByDriver) {
+                releaseShared()
+                return@withContext
+            }
+            if (!closedFlag.compareAndSet(false, true)) return@withContext
+            connMutex.withLock {
+                inTxFlag.store(false)
+                runCatching { db.close() }
+            }
         }
     }
 }
 
 private class JsSqlitePreparedStatement(
-    private val db: dynamic,
+    private val conn: JsSqliteConnection,
     private val sql: String,
     private val returnKeys: Boolean
 ) : SqlPreparedStatement {
 
+    private val closed = AtomicBoolean(false)
     private val currentParams = LinkedHashMap<Int, Any?>()
     private val batchParams = mutableListOf<Map<Int, Any?>>()
-    private var lastInsertedId: Long? = null
+    private val lastInsertedIds = mutableListOf<Long>()
+
+    private fun checkOpen() {
+        check(!closed.load()) { "Prepared statement is closed" }
+        check(!conn.isClosed) { "SQLite connection is closed" }
+    }
 
     override fun set(index: Int, value: Any, columnType: IColumnType<*>) {
+        checkOpen()
+        require(index >= 1) { "Parameter index must be >= 1, got $index" }
         currentParams[index] = normalizeSqliteParam(value)
     }
 
     override fun setNull(index: Int, columnType: IColumnType<*>) {
+        checkOpen()
+        require(index >= 1) { "Parameter index must be >= 1, got $index" }
         currentParams[index] = null
     }
 
     override fun setBlob(index: Int, bytes: ByteArray, setAsBlobObject: Boolean) {
+        checkOpen()
+        require(index >= 1) { "Parameter index must be >= 1, got $index" }
         currentParams[index] = bytes
     }
 
     override fun setArray(index: Int, type: ArrayColumnType<*, *>, array: Array<*>) {
+        checkOpen()
+        require(index >= 1) { "Parameter index must be >= 1, got $index" }
         currentParams[index] = array.joinToString(prefix = "[", postfix = "]") { it?.toString() ?: "null" }
     }
 
@@ -270,63 +400,84 @@ private class JsSqlitePreparedStatement(
     }
 
     override suspend fun executeQuery(): SqlResult {
-        return try {
+        checkOpen()
+        val paramsSnapshot = LinkedHashMap(currentParams)
+        return conn.withDb { db ->
             val stmt = db.prepare(sql)
+            // Return rows as positional arrays so JOINs with duplicate column names (e.g. `id`) never overwrite earlier columns.
+            stmt.setReturnArrays(true)
             val colsDyn = stmt.columns()
             val colCount = colsDyn.length as Int
             val colNames = List(colCount) { i -> colsDyn[i].name as String }
-            val jsArgs = orderedJsParams(currentParams)
+            val jsArgs = orderedJsParams(paramsSnapshot)
             val rowsDyn = stmt.all.apply(stmt, jsArgs)
             val rowCount = rowsDyn.length as Int
             val rows = List(rowCount) { rIdx ->
-                val rowObj = rowsDyn[rIdx]
-                val values = List(colCount) { cIdx -> jsValueToKotlin(rowObj[colNames[cIdx]]) }
+                val rowArr = rowsDyn[rIdx]
+                val values = List(colCount) { cIdx -> jsValueToKotlin(rowArr[cIdx]) }
                 ListSqlRow(colNames, values)
             }
             ListSqlResult(rows)
-        } catch (t: Throwable) {
-            throw SqlException(t.message, t)
         }
     }
 
-    override suspend fun executeUpdate(): Int = executeSingleUpdate(currentParams)
-
-    private fun executeSingleUpdate(params: Map<Int, Any?>): Int {
-        return try {
+    override suspend fun executeUpdate(): Int {
+        checkOpen()
+        lastInsertedIds.clear()
+        val paramsSnapshot = LinkedHashMap(currentParams)
+        val captureKey = returnKeys && isSqliteInsertStatement(sql)
+        return conn.withDb { db ->
             val stmt = db.prepare(sql)
-            val jsArgs = orderedJsParams(params)
+            val jsArgs = orderedJsParams(paramsSnapshot)
             val info = stmt.run.apply(stmt, jsArgs)
-            val changes = (info.changes as Number).toInt()
-            if (returnKeys && changes > 0) {
-                lastInsertedId = (info.lastInsertRowid as Number).toLong()
+            val changes = jsNumericToLong(info.changes).toInt()
+            if (captureKey && changes > 0) {
+                lastInsertedIds.add(jsNumericToLong(info.lastInsertRowid))
             }
             changes
-        } catch (t: Throwable) {
-            throw SqlException(t.message, t)
         }
     }
 
     override suspend fun addBatch() {
+        checkOpen()
         batchParams.add(LinkedHashMap(currentParams))
         currentParams.clear()
     }
 
     override suspend fun executeBatch(): IntArray {
-        val counts = IntArray(batchParams.size)
-        for (i in batchParams.indices) {
-            counts[i] = executeSingleUpdate(batchParams[i])
-        }
+        checkOpen()
+        lastInsertedIds.clear()
+        val items = batchParams.toList()
         batchParams.clear()
-        return counts
+        if (items.isEmpty()) return IntArray(0)
+        val captureKey = returnKeys && isSqliteInsertStatement(sql)
+
+        return conn.withDb { db ->
+            val stmt = db.prepare(sql)
+            val counts = IntArray(items.size)
+            for (i in items.indices) {
+                val jsArgs = orderedJsParams(items[i])
+                val info = stmt.run.apply(stmt, jsArgs)
+                val changes = jsNumericToLong(info.changes).toInt()
+                counts[i] = changes
+                if (captureKey && changes > 0) {
+                    lastInsertedIds.add(jsNumericToLong(info.lastInsertRowid))
+                }
+            }
+            counts
+        }
     }
 
     override suspend fun generatedKeys(): SqlResult? {
-        val id = lastInsertedId ?: return null
-        return ListSqlResult(listOf(ListSqlRow(listOf("last_insert_rowid()"), listOf(id))))
+        if (lastInsertedIds.isEmpty()) return null
+        val rows = lastInsertedIds.map { id -> ListSqlRow(listOf("last_insert_rowid()"), listOf(id)) }
+        return ListSqlResult(rows)
     }
 
     override suspend fun close() {
+        closed.store(true)
         currentParams.clear()
         batchParams.clear()
+        lastInsertedIds.clear()
     }
 }

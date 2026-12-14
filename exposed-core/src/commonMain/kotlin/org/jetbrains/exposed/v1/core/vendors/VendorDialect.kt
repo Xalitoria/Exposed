@@ -43,7 +43,7 @@ abstract class VendorDialect(
         val baseString = function.toString()
         return when (currentDialect) {
             // SQLite & Oracle do not support "." operator (with table prefix) in index expressions
-            is SQLiteDialect, is OracleDialect -> baseString.replace(Regex("""^*[^( ]*\."""), "")
+            is SQLiteDialect, is OracleDialect -> baseString.replace(Regex("""[^( ]*\."""), "")
             is MysqlDialect -> if (baseString.first() != '(') "($baseString)" else baseString
             else -> baseString
         }

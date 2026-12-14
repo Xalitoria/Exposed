@@ -11,6 +11,14 @@ enum class IsolationLevel(val code: Int, val sqlName: String) {
     SERIALIZABLE(8, "SERIALIZABLE");
 
     companion object {
-        fun fromCode(code: Int): IsolationLevel = entries.firstOrNull { it.code == code } ?: READ_COMMITTED
+        /**
+         * Resolves a JDBC-compatible isolation level code to [IsolationLevel].
+         * `-1` is treated as the unset default sentinel (`READ_COMMITTED`).
+         */
+        fun fromCode(code: Int): IsolationLevel {
+            if (code == -1) return READ_COMMITTED
+            return entries.firstOrNull { it.code == code }
+                ?: throw IllegalArgumentException("Unknown isolation level code: $code")
+        }
     }
 }

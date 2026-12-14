@@ -5,9 +5,29 @@ import kotlinx.coroutines.Dispatchers
 import org.jetbrains.exposed.v1.core.InternalApi
 import org.jetbrains.exposed.v1.core.Transaction
 import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
+import kotlin.wasm.WasmImport
+import kotlin.wasm.unsafe.UnsafeWasmMemoryApi
+import kotlin.wasm.unsafe.withScopedMemoryAllocator
+
+@WasmImport("wasi_snapshot_preview1", "random_get")
+private external fun wasiRandomGet(bufPtr: Int, bufLen: Int): Int
 
 @InternalApi
 actual val PlatformIoDispatcher: CoroutineDispatcher = Dispatchers.Default
+
+@OptIn(UnsafeWasmMemoryApi::class)
+@InternalApi
+actual fun secureRandomBytes(size: Int): ByteArray {
+    require(size >= 0) { "size must be non-negative: $size" }
+    if (size == 0) return ByteArray(0)
+    return withScopedMemoryAllocator { allocator ->
+        val ptr = allocator.allocate(size)
+        val errno = wasiRandomGet(ptr.address.toInt(), size)
+        check(errno == 0) { "WASI random_get failed with errno=$errno" }
+        ByteArray(size) { i -> (ptr + i).loadByte() }
+    }
+}
 
 @InternalApi
 actual class PlatformLock actual constructor() {
@@ -65,3 +85,9 @@ actual class PlatformThreadLocal<T : Any> actual constructor() {
 actual class TransactionContextElement actual constructor(
     actual val transaction: Transaction
 ) : AbstractCoroutineContextElement(TransactionContextElementKey)
+
+@InternalApi
+actual fun transactionCoroutineContext(
+    transaction: Transaction,
+    parentContext: CoroutineContext
+): CoroutineContext = nonJvmTransactionCoroutineContext(transaction, parentContext)

@@ -210,7 +210,8 @@ internal object PostgreSQLFunctionProvider : FunctionProvider() {
         path?.let {
             currentTransaction().throwUnsupportedException("PostgreSQL does not support a JSON path argument")
         }
-        val isNotJsonB = !(jsonType as JsonColumnMarker).usesBinaryFormat
+        val unwrappedType = (jsonType as? ColumnWithTransform<*, *>)?.originalColumnType ?: jsonType
+        val isNotJsonB = (unwrappedType as? JsonColumnMarker)?.usesBinaryFormat != true
         val candidateNeedsCast = candidate !is QueryParameter || candidate.columnType is StringColumnType
         queryBuilder {
             append(target)
@@ -231,7 +232,8 @@ internal object PostgreSQLFunctionProvider : FunctionProvider() {
         if (path.size > 1) {
             currentTransaction().throwUnsupportedException("PostgreSQL does not support multiple JSON path arguments")
         }
-        val isNotJsonB = !(jsonType as JsonColumnMarker).usesBinaryFormat
+        val unwrappedType = (jsonType as? ColumnWithTransform<*, *>)?.originalColumnType ?: jsonType
+        val isNotJsonB = (unwrappedType as? JsonColumnMarker)?.usesBinaryFormat != true
         queryBuilder {
             append("JSONB_PATH_EXISTS(")
             if (isNotJsonB) {

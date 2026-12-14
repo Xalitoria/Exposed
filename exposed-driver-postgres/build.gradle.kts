@@ -10,9 +10,6 @@ kotlin {
             api(project(":exposed-driver"))
             api(libs.kotlinx.io.core)
         }
-        jvmMain.dependencies {
-            implementation(libs.ktor.network)
-        }
         nativeMain.dependencies {
             implementation(libs.ktor.network)
         }

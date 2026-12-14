@@ -121,19 +121,26 @@ internal object SQLiteFunctionProvider : FunctionProvider() {
     }
 
     override fun <T> time(expr: Expression<T>, queryBuilder: QueryBuilder) = queryBuilder {
-        append(
-            "SUBSTR(", expr, ", INSTR(", expr, ", ' ') + 1,\n",
-            "CASE\n",
-            "    WHEN INSTR(", expr, ", 'Z') > 0 THEN\n",
-            "        INSTR(", expr, ", 'Z') - 1\n",
-            "    WHEN INSTR(", expr, ", '+') > 0 THEN\n",
-            "        INSTR(", expr, ", '+') - 1\n",
-            "    WHEN INSTR(", expr, ", '-') > 0 THEN\n",
-            "        INSTR(", expr, ", '-') - 1\n",
-            "    ELSE\n",
-            "        LENGTH(", expr, ")\n",
-            "END- INSTR(", expr, ", ' '))"
-        )
+        fun QueryBuilder.appendTimePart() {
+            append("SUBSTR(REPLACE(", expr, ", 'T', ' '), INSTR(REPLACE(", expr, ", 'T', ' '), ' ') + 1)")
+        }
+        append("TRIM(SUBSTR(")
+        appendTimePart()
+        append(", 1, CASE WHEN INSTR(")
+        appendTimePart()
+        append(", 'Z') > 0 THEN INSTR(")
+        appendTimePart()
+        append(", 'Z') - 1 WHEN INSTR(")
+        appendTimePart()
+        append(", '+') > 0 THEN INSTR(")
+        appendTimePart()
+        append(", '+') - 1 WHEN INSTR(")
+        appendTimePart()
+        append(", '-') > 0 THEN INSTR(")
+        appendTimePart()
+        append(", '-') - 1 ELSE LENGTH(")
+        appendTimePart()
+        append(") END))")
     }
 
     override fun <T> year(expr: Expression<T>, queryBuilder: QueryBuilder): Unit = queryBuilder {
@@ -265,7 +272,7 @@ internal object SQLiteFunctionProvider : FunctionProvider() {
         prepared: Boolean
     ): String {
         val insertStatement = super.insert(false, table, columns, expression, transaction)
-        return insertStatement.replace("INSERT", "INSERT OR REPLACE")
+        return insertStatement.replaceFirst("INSERT", "INSERT OR REPLACE")
     }
 
     override fun upsert(

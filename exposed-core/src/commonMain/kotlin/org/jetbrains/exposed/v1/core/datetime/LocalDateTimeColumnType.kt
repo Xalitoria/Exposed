@@ -48,7 +48,7 @@ abstract class LocalDateTimeColumnType<T> : ColumnType<T>(), IDateColumnType {
         val dateTime = toLocalDateTime(value)
 
         return when (val dialect = currentDialect) {
-            is SQLiteDialect -> "'${SQLITE_ORACLE_DATETIME_FORMAT.format(dateTime)}'"
+            is SQLiteDialect -> "'${formatLocalDateTimeSql(dateTime)}'"
             is OracleDialect -> {
                 val formatted = SQLITE_ORACLE_DATETIME_FORMAT.format(dateTime)
                 "TO_TIMESTAMP('$formatted', 'YYYY-MM-DD HH24:MI:SS.FF3')"
@@ -67,8 +67,8 @@ abstract class LocalDateTimeColumnType<T> : ColumnType<T>(), IDateColumnType {
 
     private fun localDateTimeValueFromDB(value: Any): LocalDateTime? = when (value) {
         is LocalDateTime -> value
-        is Instant -> value.toLocalDateTime(TimeZone.currentSystemDefault())
-        is OffsetDateTime -> value.toInstant().toLocalDateTime(TimeZone.currentSystemDefault())
+        is Instant -> value.toLocalDateTime(TimeZone.UTC)
+        is OffsetDateTime -> value.localDateTime
         is Int -> longToLocalDateTime(value.toLong())
         is Long -> longToLocalDateTime(value)
         is String -> parseLocalDateTimeFlexible(value)
@@ -80,20 +80,18 @@ abstract class LocalDateTimeColumnType<T> : ColumnType<T>(), IDateColumnType {
     }
 
     private fun longToLocalDateTime(millis: Long): LocalDateTime {
-        return Instant.fromEpochMilliseconds(millis).toLocalDateTime(TimeZone.currentSystemDefault())
+        return Instant.fromEpochMilliseconds(millis).toLocalDateTime(TimeZone.UTC)
     }
 
     override fun notNullValueToDB(value: T & Any): Any {
         val localDateTime = toLocalDateTime(value)
         return when {
-            currentDialect is SQLiteDialect -> SQLITE_ORACLE_DATETIME_FORMAT.format(localDateTime)
+            currentDialect is SQLiteDialect -> formatLocalDateTimeSql(localDateTime)
             else -> localDateTime
         }
     }
 
-    override fun readObject(rs: RowApi, index: Int): Any? {
-        return rs.getObject(index, LocalDateTime::class, this)
-    }
+    override fun readObject(rs: RowApi, index: Int): Any? = rs.getObject(index)
 
     override fun nonNullValueAsDefaultString(value: T & Any): String {
         val dialect = currentDialect
@@ -101,12 +99,12 @@ abstract class LocalDateTimeColumnType<T> : ColumnType<T>(), IDateColumnType {
 
         return when {
             dialect is PostgreSQLDialect -> {
-                val formatted = SQLITE_ORACLE_DATETIME_FORMAT.format(localDateTime)
-                "'${formatted.trimEnd('0').trimEnd('.')}'::timestamp without time zone"
+                val formatted = formatLocalDateTimeSql(localDateTime)
+                "'$formatted'::timestamp without time zone"
             }
             (dialect as? H2Dialect)?.h2Mode == H2Dialect.H2CompatibilityMode.Oracle -> {
-                val formatted = SQLITE_ORACLE_DATETIME_FORMAT.format(localDateTime)
-                "'${formatted.trimEnd('0').trimEnd('.')}'"
+                val formatted = formatLocalDateTimeSql(localDateTime)
+                "'$formatted'"
             }
             else -> super.nonNullValueAsDefaultString(value)
         }
@@ -115,12 +113,18 @@ abstract class LocalDateTimeColumnType<T> : ColumnType<T>(), IDateColumnType {
 
 internal fun parseLocalDateTimeFlexible(value: String): LocalDateTime {
     val trimmed = value.trim()
-    return try {
-        LocalDateTime.parse(trimmed.replace(' ', 'T'))
-    } catch (_: IllegalArgumentException) {
-        val fractionLength = trimmed.substringAfterLast('.', "").length
-        createLocalDateTimeFormatter(fractionLength).parse(trimmed)
+    val sepIdx = findDateTimeSeparator(trimmed)
+    if (sepIdx >= 0) {
+        val datePart = trimmed.substring(0, sepIdx)
+        val rest = trimmed.substring(sepIdx + 1).trimStart()
+        val offsetIdx = when {
+            rest.endsWith('Z', ignoreCase = true) -> rest.length - 1
+            else -> rest.indexOfAny(charArrayOf('+', '-'))
+        }
+        val timePart = if (offsetIdx >= 0) rest.substring(0, offsetIdx).trimEnd() else rest
+        return LocalDateTime.parse("${datePart}T$timePart")
     }
+    return LocalDateTime.parse(trimmed)
 }
 
 internal fun createLocalDateTimeFormatter(fraction: Int = 0) = LocalDateTime.Format {

@@ -12,11 +12,15 @@ import org.jetbrains.exposed.v1.core.VarCharColumnType
  */
 class EncryptedVarCharColumnType(
     private val encryptor: Encryptor,
-    colLength: Int
-) : ColumnWithTransform<String, String>(VarCharColumnType(colLength), StringEncryptionTransformer(encryptor))
+    private val colLength: Int
+) : ColumnWithTransform<String, String>(VarCharColumnType(colLength), StringEncryptionTransformer(encryptor)) {
+    override fun clone(): EncryptedVarCharColumnType = EncryptedVarCharColumnType(encryptor, colLength).also {
+        it.nullable = this.nullable
+    }
+}
 
 class StringEncryptionTransformer(private val encryptor: Encryptor) : ColumnTransformer<String, String> {
-    override fun unwrap(value: String) = encryptor.encrypt(value)
+    override fun unwrap(value: String): String = encryptor.encrypt(value)
 
-    override fun wrap(value: String) = encryptor.decrypt(value)
+    override fun wrap(value: String): String = encryptor.decrypt(value)
 }

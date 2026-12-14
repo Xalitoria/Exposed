@@ -14,6 +14,7 @@ typedef void (*sqlite3_destructor_type)(void*);
 #define SQLITE_ERROR        1
 #define SQLITE_BUSY         5
 #define SQLITE_LOCKED       6
+#define SQLITE_NOMEM        7
 #define SQLITE_CONSTRAINT  19
 #define SQLITE_ROW        100
 #define SQLITE_DONE       101
@@ -40,6 +41,8 @@ const char *sqlite3_errmsg(sqlite3 *db);
 int sqlite3_errcode(sqlite3 *db);
 int sqlite3_extended_errcode(sqlite3 *db);
 int sqlite3_changes(sqlite3 *db);
+int sqlite3_total_changes(sqlite3 *db);
+int sqlite3_get_autocommit(sqlite3 *db);
 sqlite3_int64 sqlite3_last_insert_rowid(sqlite3 *db);
 
 int sqlite3_prepare_v2(sqlite3 *db, const char *zSql, int nByte, sqlite3_stmt **ppStmt, const char **pzTail);

@@ -49,11 +49,12 @@ abstract class LocalDateColumnType<T> : ColumnType<T>(), IDateColumnType {
     private fun localDateValueFromDB(value: Any): LocalDate = when (value) {
         is LocalDate -> value
         is LocalDateTime -> value.date
-        is Instant -> value.toLocalDateTime(TimeZone.currentSystemDefault()).date
+        is OffsetDateTime -> value.date
+        is Instant -> value.toLocalDateTime(TimeZone.UTC).date
         is Int -> longToLocalDate(value.toLong())
         is Long -> longToLocalDate(value)
-        is String -> LocalDate.parse(value.trim().substringBefore(' ').substringBefore('T'))
-        else -> LocalDate.parse(value.toString().trim().substringBefore(' ').substringBefore('T'))
+        is String -> LocalDate.parse(value.trim().substringBefore(' ').substringBefore('T').substringBefore('t'))
+        else -> LocalDate.parse(value.toString().trim().substringBefore(' ').substringBefore('T').substringBefore('t'))
     }
 
     override fun valueFromDB(value: Any): T? {
@@ -62,7 +63,7 @@ abstract class LocalDateColumnType<T> : ColumnType<T>(), IDateColumnType {
 
     private fun longToLocalDate(epochMillis: Long): LocalDate {
         val instant = Instant.fromEpochMilliseconds(epochMillis)
-        return instant.toLocalDateTime(TimeZone.currentSystemDefault()).date
+        return instant.toLocalDateTime(TimeZone.UTC).date
     }
 
     override fun notNullValueToDB(value: T & Any): Any {
@@ -80,14 +81,7 @@ abstract class LocalDateColumnType<T> : ColumnType<T>(), IDateColumnType {
         }
     }
 
-    override fun readObject(rs: RowApi, index: Int): Any? {
-        val dialect = currentDialect
-        return if (dialect is OracleDialect || dialect.h2Mode == H2Dialect.H2CompatibilityMode.Oracle) {
-            rs.getObject(index, Instant::class, this)
-        } else {
-            rs.getObject(index, LocalDate::class, this)
-        }
-    }
+    override fun readObject(rs: RowApi, index: Int): Any? = rs.getObject(index)
 }
 
 private fun LocalDate.atStartOfDayIn(timeZone: TimeZone): Instant {

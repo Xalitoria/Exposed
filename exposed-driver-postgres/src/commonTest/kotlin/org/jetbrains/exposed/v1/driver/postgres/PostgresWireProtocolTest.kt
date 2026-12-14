@@ -18,13 +18,16 @@ class PostgresWireProtocolTest {
 
     @Test
     fun testPgConfigUrlParsing() {
-        val cfg = PgConfig.fromUrl("postgresql://alice:s3cr3t@db.example.com:5433/mydb?sslmode=disable")
+        val cfg = PgConfig.fromUrl("postgresql://alice:s3cr3t@db.example.com:5433/mydb?sslmode=disable&search_path=app")
         assertEquals("db.example.com", cfg.host)
         assertEquals(5433, cfg.port)
         assertEquals("mydb", cfg.database)
         assertEquals("alice", cfg.user)
         assertEquals("s3cr3t", cfg.password)
-        assertEquals("disable", cfg.extraParams["sslmode"])
+        assertEquals(PgSslMode.DISABLE, cfg.sslMode)
+        assertFalse("sslmode" in cfg.extraParams)
+        assertEquals("app", cfg.extraParams["search_path"])
+        assertFalse(cfg.toString().contains("s3cr3t"))
     }
 
     @Test

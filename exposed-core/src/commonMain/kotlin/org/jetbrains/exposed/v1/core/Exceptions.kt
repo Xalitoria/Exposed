@@ -26,12 +26,14 @@ open class SqlException(
 class ExposedSQLException(
     cause: Throwable?,
     val contexts: List<StatementContext>,
-    private val transaction: Transaction
+    private val transaction: Transaction,
+    sqlState: String = (cause as? SqlException)?.sqlState.orEmpty(),
+    errorCode: Int = (cause as? SqlException)?.errorCode ?: 0
 ) : SqlException(
     message = cause?.message,
     cause = cause,
-    sqlState = (cause as? SqlException)?.sqlState.orEmpty(),
-    errorCode = (cause as? SqlException)?.errorCode ?: 0
+    sqlState = sqlState,
+    errorCode = errorCode
 ) {
     fun causedByQueries(): List<String> = contexts.map {
         try {

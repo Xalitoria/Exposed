@@ -22,6 +22,16 @@ interface SqlResult : ResultApi
  * Pure Kotlin Multiplatform precompiled SQL statement.
  */
 interface SqlPreparedStatement : PreparedStatementApi {
+    /** Optional per-statement query timeout in seconds (if supported by the driver). */
+    var queryTimeoutSeconds: Int?
+        get() = null
+        set(_) {}
+
+    /** Optional per-statement fetch size hint (if supported by the driver). */
+    var fetchSize: Int?
+        get() = null
+        set(_) {}
+
     /** Executes a query statement and returns a streaming [SqlResult]. */
     suspend fun executeQuery(): SqlResult
 
@@ -47,6 +57,12 @@ interface SqlPreparedStatement : PreparedStatementApi {
 interface SqlConnection {
     /** Whether this connection has been closed. */
     val isClosed: Boolean
+
+    /** Whether this connection currently has an active/uncommitted or aborted transaction. */
+    val isInTransaction: Boolean get() = false
+
+    /** Returns `true` if this connection is healthy and safe to reuse (e.g., in a connection pool). */
+    suspend fun isValid(): Boolean = !isClosed && !isInTransaction
 
     /** Prepares an SQL statement with optional generated-key retrieval. */
     suspend fun prepareStatement(sql: String, returnKeys: Boolean = false): SqlPreparedStatement
@@ -101,6 +117,9 @@ interface SqlDriver {
     /** Exposed [DatabaseDialect] used to generate SQL for this driver. */
     val dialect: DatabaseDialect
 
+    /** Optional compatibility mode reported by the dialect (e.g., H2 compatibility mode). */
+    val dialectMode: String? get() = null
+
     /** Parsed database engine version. */
     val version: Version
 
@@ -115,12 +134,26 @@ interface SqlDriver {
     val supportsMultipleResultSets: Boolean get() = false
     val supportsSelectForUpdate: Boolean get() = true
 
+    /**
+     * Whether independent connections from [openConnection] can be safely cached and multiplexed
+     * in a [PooledSqlDriver] (false for single-handle `:memory:` SQLite drivers).
+     */
+    val supportsConnectionPooling: Boolean get() = true
+
     /** Opens or acquires a [SqlConnection]. */
     suspend fun openConnection(): SqlConnection
 
-    /** Releases a connection previously acquired from [openConnection]. Defaults to closing it. */
+    /** Releases a healthy connection previously acquired from [openConnection]. Defaults to closing it. */
     suspend fun releaseConnection(connection: SqlConnection) {
         connection.close()
+    }
+
+    /**
+     * Discards a dirty, broken, or desynchronized connection so it is never reused by a pool.
+     * Defaults to delegating to [releaseConnection] (which closes non-pooled connections).
+     */
+    suspend fun discardConnection(connection: SqlConnection) {
+        releaseConnection(connection)
     }
 
     /** Closes the driver and any underlying connection pools or resources. */

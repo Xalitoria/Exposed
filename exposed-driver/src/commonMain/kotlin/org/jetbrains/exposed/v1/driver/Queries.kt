@@ -1,19 +1,25 @@
 package org.jetbrains.exposed.v1.driver
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.withContext
 import org.jetbrains.exposed.v1.core.Column
 import org.jetbrains.exposed.v1.core.ColumnSet
+import org.jetbrains.exposed.v1.core.CompositeColumn
 import org.jetbrains.exposed.v1.core.Expression
+import org.jetbrains.exposed.v1.core.IColumnType
 import org.jetbrains.exposed.v1.core.InternalApi
 import org.jetbrains.exposed.v1.core.Op
+import org.jetbrains.exposed.v1.core.QueryBuilder
 import org.jetbrains.exposed.v1.core.ResultRow
 import org.jetbrains.exposed.v1.core.Slice
 import org.jetbrains.exposed.v1.core.Table
-import org.jetbrains.exposed.v1.core.isAutoInc
 import org.jetbrains.exposed.v1.core.dao.id.EntityID
 import org.jetbrains.exposed.v1.core.dao.id.IdTable
+import org.jetbrains.exposed.v1.core.isAutoInc
 import org.jetbrains.exposed.v1.core.statements.BatchInsertStatement
 import org.jetbrains.exposed.v1.core.statements.DeleteStatement
 import org.jetbrains.exposed.v1.core.statements.InsertStatement
@@ -23,6 +29,9 @@ import org.jetbrains.exposed.v1.core.statements.UpdateBuilder
 import org.jetbrains.exposed.v1.core.statements.UpdateStatement
 import org.jetbrains.exposed.v1.core.statements.UpsertBuilder
 import org.jetbrains.exposed.v1.core.statements.UpsertStatement
+import org.jetbrains.exposed.v1.core.transactions.withThreadLocalTransaction
+import org.jetbrains.exposed.v1.core.vendors.MariaDBDialect
+import org.jetbrains.exposed.v1.core.vendors.PostgreSQLDialect
 import org.jetbrains.exposed.v1.core.vendors.SQLiteDialect
 import org.jetbrains.exposed.v1.exceptions.ExposedSQLException
 import kotlin.time.Clock
@@ -71,32 +80,78 @@ suspend fun <ID : Any, T : IdTable<ID>> T.insertIgnoreAndGetId(
     return if (stmt.insertedCount > 0) stmt.getOrNull(id) else null
 }
 
+private fun dialectSupportsReturning(tx: KmpTransaction): Boolean = when (tx.db.dialect) {
+    is PostgreSQLDialect, is MariaDBDialect -> true
+    is SQLiteDialect -> tx.db.version.covers(3, 35, 0)
+    else -> false
+}
+
 @OptIn(InternalApi::class)
-private suspend fun <Key : Any> executeInsert(statement: InsertStatement<Key>): InsertStatement<Key> {
-    val tx = currentKmpTransaction()
+private suspend fun <Key : Any> executeInsert(
+    statement: InsertStatement<Key>,
+    fetchGeneratedValues: Boolean = true
+): InsertStatement<Key> {
+    val tx = currentCoroutineKmpTransaction()
     val table = statement.table
-    val autoIncColumns = table.columns.filter { it.columnType.isAutoInc }
-    val shouldReturnKeys = autoIncColumns.isNotEmpty()
-    val baseSql = statement.prepareSQL(tx, prepared = true)
-    val argsList = statement.arguments().firstOrNull() ?: emptyList()
+    val useReturningDialect = dialectSupportsReturning(tx)
+
+    val (finalSql, argsList, keyColumns, useReturning, suppliedArgs) = withThreadLocalTransaction(tx) {
+        val baseSql = statement.prepareSQL(tx, prepared = true)
+        val preparedArgs = statement.arguments().firstOrNull()?.toList() ?: emptyList()
+        val supplied = statement.arguments?.firstOrNull().orEmpty()
+        val suppliedCols = supplied.map { it.first }.toSet()
+
+        val autoIncCols = table.columns.filter { it.columnType.isAutoInc }
+        val returningCols = if (!fetchGeneratedValues) {
+            emptyList()
+        } else if (useReturningDialect) {
+            table.columns.filter { col ->
+                col.columnType.isAutoInc ||
+                    col.isDatabaseGenerated() ||
+                    (col.defaultValueInDb() != null && col !in suppliedCols) ||
+                    (col in suppliedCols && supplied.firstOrNull { it.first == col }?.second is Expression<*>)
+            }
+        } else {
+            autoIncCols
+        }
+
+        val useRet = fetchGeneratedValues && returningCols.isNotEmpty() && useReturningDialect
+        val sql = if (useRet) {
+            tx.db.dialect.functionProvider.returning(baseSql, returningCols, tx)
+        } else {
+            baseSql
+        }
+        InsertPlan(sql, preparedArgs, returningCols, useRet, supplied)
+    }
+
     val ctx = StatementContext(statement, argsList)
     tx.logAndNotifyBefore(ctx)
 
-    val useReturning = shouldReturnKeys && tx.db.dialect !is SQLiteDialect && tx.db.dialect.supportsOnlyIdentifiersInGeneratedKeys.not()
-    val finalSql = if (useReturning) {
-        tx.db.dialect.functionProvider.returning(baseSql, autoIncColumns, tx)
-    } else {
-        baseSql
+    val conn = tx.connection()
+    val shouldRequestKeys = fetchGeneratedValues && keyColumns.isNotEmpty() && !useReturning
+    val stmt = try {
+        conn.prepareStatement(finalSql, returnKeys = shouldRequestKeys)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (t: Throwable) {
+        throw ExposedSQLException(t, listOf(ctx), tx)
     }
 
-    val conn = tx.connection()
-    val stmt = conn.prepareStatement(finalSql, returnKeys = shouldReturnKeys && !useReturning)
     val start = Clock.System.now().toEpochMilliseconds()
     try {
+        tx.queryTimeout?.let { stmt.queryTimeoutSeconds = it }
         stmt.fillParameters(argsList)
+        tx.notifyStatementPrepared(stmt)
+
+        // Store raw DB-encoded values in generatedMap so ResultRow.createAndFillValues runs valueFromDB exactly once.
         val generatedMap = linkedMapOf<Expression<*>, Any?>()
-        statement.arguments?.firstOrNull()?.forEach { (col, value) ->
-            generatedMap[col] = value
+        withThreadLocalTransaction(tx) {
+            for ((col, value) in suppliedArgs) {
+                if (value is Expression<*>) continue
+                @Suppress("UNCHECKED_CAST")
+                val rawValue = (col.columnType as IColumnType<Any>).valueToDB(value)
+                generatedMap[col] = rawValue
+            }
         }
 
         val count: Int
@@ -104,12 +159,12 @@ private suspend fun <Key : Any> executeInsert(statement: InsertStatement<Key>): 
             val res = stmt.executeQuery()
             var rowCount = 0
             try {
-                val fieldIndex: Map<Expression<*>, Int> = autoIncColumns.mapIndexed { idx, c -> (c as Expression<*>) to idx }.toMap()
                 res.mapRows { row ->
                     rowCount++
-                    val r = ResultRow.create(row, fieldIndex)
-                    autoIncColumns.forEach { col ->
-                        generatedMap[col] = r[col]
+                    withThreadLocalTransaction(tx) {
+                        keyColumns.forEachIndexed { idx, col ->
+                            generatedMap[col] = col.columnType.readObject(row, idx + 1)
+                        }
                     }
                 }.toList()
             } finally {
@@ -118,13 +173,13 @@ private suspend fun <Key : Any> executeInsert(statement: InsertStatement<Key>): 
             count = rowCount
         } else {
             count = stmt.executeUpdate()
-            if (shouldReturnKeys && count > 0) {
+            if (shouldRequestKeys && count > 0) {
                 stmt.generatedKeys()?.use { keysRes ->
-                    val fieldIndex: Map<Expression<*>, Int> = autoIncColumns.mapIndexed { idx, c -> (c as Expression<*>) to idx }.toMap()
                     keysRes.mapRows { row ->
-                        val r = ResultRow.create(row, fieldIndex)
-                        autoIncColumns.forEach { col ->
-                            generatedMap[col] = r[col]
+                        withThreadLocalTransaction(tx) {
+                            keyColumns.forEachIndexed { idx, col ->
+                                generatedMap[col] = col.columnType.readObject(row, idx + 1)
+                            }
                         }
                     }.toList()
                 }
@@ -135,18 +190,32 @@ private suspend fun <Key : Any> executeInsert(statement: InsertStatement<Key>): 
         tx.logAndNotifyAfter(listOf(ctx), stmt, elapsed)
 
         statement.insertedCount = count
-        statement.resultedValues = if (count > 0) {
-            listOf(ResultRow.createAndFillValues(generatedMap))
+        statement.resultedValues = if (count > 0 && fetchGeneratedValues) {
+            withThreadLocalTransaction(tx) {
+                listOf(ResultRow.createAndFillValues(generatedMap))
+            }
         } else {
             emptyList()
         }
         return statement
+    } catch (e: CancellationException) {
+        throw e
     } catch (t: Throwable) {
         throw ExposedSQLException(t, listOf(ctx), tx)
     } finally {
-        stmt.close()
+        withContext(NonCancellable) {
+            runCatching { stmt.close() }
+        }
     }
 }
+
+private data class InsertPlan(
+    val sql: String,
+    val args: List<Pair<IColumnType<*>, Any?>>,
+    val keyColumns: List<Column<*>>,
+    val useReturning: Boolean,
+    val suppliedArgs: List<Pair<Column<*>, Any?>>
+)
 
 // --- BATCH INSERT ---
 
@@ -161,18 +230,90 @@ suspend fun <T : Table, E> T.batchInsert(
     val items = data.toList()
     if (items.isEmpty()) return emptyList()
 
-    val results = mutableListOf<ResultRow>()
-    for (item in items) {
-        val singleStmt = InsertStatement<Number>(this, isIgnore = ignore)
-        val batchShim = BatchInsertStatement(this, ignore, shouldReturnGeneratedValues)
-        batchShim.addBatch()
-        batchShim.body(item)
-        val rowData = batchShim.arguments?.firstOrNull().orEmpty()
-        for ((col, value) in rowData) {
-            @Suppress("UNCHECKED_CAST")
-            singleStmt[col as Column<Any?>] = value
+    val tx = currentCoroutineKmpTransaction()
+    // Build and validate all rows through a single BatchInsertStatement
+    val batchStmt = withThreadLocalTransaction(tx) {
+        BatchInsertStatement(this, ignore, shouldReturnGeneratedValues).apply {
+            for (item in items) {
+                addBatch()
+                body(item)
+            }
+            validateLastBatch()
         }
-        val executed = executeInsert(singleStmt)
+    }
+
+    val allRowData = batchStmt.arguments.orEmpty()
+    if (allRowData.isEmpty()) return emptyList()
+
+    // Fast path: when generated values are not needed and all rows share identical column/non-expression shapes,
+    // use a single prepared statement with addBatch()/executeBatch().
+    val firstCols = allRowData.first().map { it.first }
+    val uniformSimpleBatch = !shouldReturnGeneratedValues &&
+        allRowData.all { row ->
+            row.size == firstCols.size &&
+                row.indices.all { i -> row[i].first == firstCols[i] && row[i].second !is Expression<*> }
+        }
+
+    if (uniformSimpleBatch) {
+        val sampleInsert = withThreadLocalTransaction(tx) {
+            InsertStatement<Number>(this, isIgnore = ignore).apply {
+                for ((col, value) in allRowData.first()) {
+                    @Suppress("UNCHECKED_CAST")
+                    this[col as Column<Any?>] = value
+                }
+            }
+        }
+        val sql = withThreadLocalTransaction(tx) { sampleInsert.prepareSQL(tx, prepared = true) }
+        val conn = tx.connection()
+        val stmt = try {
+            conn.prepareStatement(sql, returnKeys = false)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            throw ExposedSQLException(t, emptyList(), tx)
+        }
+        val start = Clock.System.now().toEpochMilliseconds()
+        val contexts = mutableListOf<StatementContext>()
+        try {
+            tx.queryTimeout?.let { stmt.queryTimeoutSeconds = it }
+            for (row in allRowData) {
+                val args = row.map { (col, value) -> col.columnType to value }
+                contexts.add(StatementContext(sampleInsert, args))
+                stmt.fillParameters(args)
+                stmt.addBatch()
+            }
+            tx.notifyStatementPrepared(stmt)
+            stmt.executeBatch()
+            val elapsed = Clock.System.now().toEpochMilliseconds() - start
+            tx.logAndNotifyAfter(contexts, stmt, elapsed)
+            return emptyList()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            throw ExposedSQLException(t, contexts, tx)
+        } finally {
+            withContext(NonCancellable) {
+                runCatching { stmt.close() }
+            }
+        }
+    }
+
+    val results = mutableListOf<ResultRow>()
+    for (rowData in allRowData) {
+        val singleStmt = withThreadLocalTransaction(tx) {
+            InsertStatement<Number>(this, isIgnore = ignore).apply {
+                for ((col, value) in rowData) {
+                    if (value is Expression<*>) {
+                        @Suppress("UNCHECKED_CAST")
+                        update(col as Column<Any?>, value as Expression<Any?>)
+                    } else {
+                        @Suppress("UNCHECKED_CAST")
+                        this[col as Column<Any?>] = value
+                    }
+                }
+            }
+        }
+        val executed = executeInsert(singleStmt, fetchGeneratedValues = shouldReturnGeneratedValues)
         if (shouldReturnGeneratedValues) {
             executed.resultedValues?.let { results.addAll(it) }
         }
@@ -183,33 +324,51 @@ suspend fun <T : Table, E> T.batchInsert(
 // --- UPDATE ---
 
 /** Updates rows matching [where] and returns the number of affected rows. */
+@OptIn(InternalApi::class)
 suspend fun <T : Table> T.update(
     where: (() -> Op<Boolean>)? = null,
     limit: Int? = null,
     body: T.(UpdateStatement) -> Unit
 ): Int {
-    val tx = currentKmpTransaction()
-    val stmtObj = UpdateStatement(this, limit, where?.invoke()).apply {
-        this@update.body(this)
+    val tx = currentCoroutineKmpTransaction()
+    val stmtObj = withThreadLocalTransaction(tx) {
+        UpdateStatement(this, limit, where?.invoke()).apply {
+            this@update.body(this)
+        }
     }
-    val sql = stmtObj.prepareSQL(tx, prepared = true)
-    val argsList = stmtObj.arguments().firstOrNull() ?: emptyList()
+    if (stmtObj.firstDataSet.isEmpty()) return 0
+
+    val (sql, argsList) = withThreadLocalTransaction(tx) {
+        stmtObj.prepareSQL(tx, prepared = true) to (stmtObj.arguments().firstOrNull() ?: emptyList())
+    }
     val ctx = StatementContext(stmtObj, argsList)
     tx.logAndNotifyBefore(ctx)
 
     val conn = tx.connection()
-    val stmt = conn.prepareStatement(sql, returnKeys = false)
+    val stmt = try {
+        conn.prepareStatement(sql, returnKeys = false)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (t: Throwable) {
+        throw ExposedSQLException(t, listOf(ctx), tx)
+    }
     val start = Clock.System.now().toEpochMilliseconds()
     return try {
+        tx.queryTimeout?.let { stmt.queryTimeoutSeconds = it }
         stmt.fillParameters(argsList)
+        tx.notifyStatementPrepared(stmt)
         val count = stmt.executeUpdate()
         val elapsed = Clock.System.now().toEpochMilliseconds() - start
         tx.logAndNotifyAfter(listOf(ctx), stmt, elapsed)
         count
+    } catch (e: CancellationException) {
+        throw e
     } catch (t: Throwable) {
         throw ExposedSQLException(t, listOf(ctx), tx)
     } finally {
-        stmt.close()
+        withContext(NonCancellable) {
+            runCatching { stmt.close() }
+        }
     }
 }
 
@@ -224,14 +383,17 @@ suspend fun <T : Table> T.upsert(
     where: (() -> Op<Boolean>)? = null,
     body: T.(UpsertStatement<Long>) -> Unit
 ): UpsertStatement<Long> {
-    val stmtObj = UpsertStatement<Long>(
-        table = this,
-        keys = keys,
-        onUpdateExclude = onUpdateExclude,
-        where = where?.invoke()
-    ).apply {
-        onUpdate?.let { storeUpdateValues(it) }
-        this@upsert.body(this)
+    val tx = currentCoroutineKmpTransaction()
+    val stmtObj = withThreadLocalTransaction(tx) {
+        UpsertStatement<Long>(
+            table = this,
+            keys = keys,
+            onUpdateExclude = onUpdateExclude,
+            where = where?.invoke()
+        ).apply {
+            onUpdate?.let { storeUpdateValues(it) }
+            this@upsert.body(this)
+        }
     }
     return executeInsert(stmtObj) as UpsertStatement<Long>
 }
@@ -239,74 +401,109 @@ suspend fun <T : Table> T.upsert(
 // --- DELETE ---
 
 /** Deletes rows matching [op] and returns the number of deleted rows. */
+@OptIn(InternalApi::class)
 suspend fun <T : Table> T.deleteWhere(
     limit: Int? = null,
     op: T.() -> Op<Boolean>
 ): Int {
-    val tx = currentKmpTransaction()
-    val stmtObj = DeleteStatement(
-        targetsSet = this,
-        where = op(),
-        isIgnore = false,
-        limit = limit
-    )
-    val sql = stmtObj.prepareSQL(tx, prepared = true)
-    val argsList = stmtObj.arguments().firstOrNull() ?: emptyList()
+    val tx = currentCoroutineKmpTransaction()
+    val (stmtObj, sql, argsList) = withThreadLocalTransaction(tx) {
+        val s = DeleteStatement(
+            targetsSet = this,
+            where = op(),
+            isIgnore = false,
+            limit = limit
+        )
+        Triple(s, s.prepareSQL(tx, prepared = true), s.arguments().firstOrNull() ?: emptyList())
+    }
     val ctx = StatementContext(stmtObj, argsList)
     tx.logAndNotifyBefore(ctx)
 
     val conn = tx.connection()
-    val stmt = conn.prepareStatement(sql, returnKeys = false)
+    val stmt = try {
+        conn.prepareStatement(sql, returnKeys = false)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (t: Throwable) {
+        throw ExposedSQLException(t, listOf(ctx), tx)
+    }
     val start = Clock.System.now().toEpochMilliseconds()
     return try {
+        tx.queryTimeout?.let { stmt.queryTimeoutSeconds = it }
         stmt.fillParameters(argsList)
+        tx.notifyStatementPrepared(stmt)
         val count = stmt.executeUpdate()
         val elapsed = Clock.System.now().toEpochMilliseconds() - start
         tx.logAndNotifyAfter(listOf(ctx), stmt, elapsed)
         count
+    } catch (e: CancellationException) {
+        throw e
     } catch (t: Throwable) {
         throw ExposedSQLException(t, listOf(ctx), tx)
     } finally {
-        stmt.close()
+        withContext(NonCancellable) {
+            runCatching { stmt.close() }
+        }
     }
 }
 
 /** Deletes all rows in this [Table] and returns the number of deleted rows. */
+@OptIn(InternalApi::class)
 suspend fun Table.deleteAll(): Int {
-    val tx = currentKmpTransaction()
-    val stmtObj = DeleteStatement(targetsSet = this, where = null)
-    val sql = stmtObj.prepareSQL(tx, prepared = true)
+    val tx = currentCoroutineKmpTransaction()
+    val (stmtObj, sql) = withThreadLocalTransaction(tx) {
+        val s = DeleteStatement(targetsSet = this, where = null)
+        s to s.prepareSQL(tx, prepared = true)
+    }
     val ctx = StatementContext(stmtObj, emptyList())
     tx.logAndNotifyBefore(ctx)
 
     val conn = tx.connection()
-    val stmt = conn.prepareStatement(sql, returnKeys = false)
+    val stmt = try {
+        conn.prepareStatement(sql, returnKeys = false)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (t: Throwable) {
+        throw ExposedSQLException(t, listOf(ctx), tx)
+    }
     val start = Clock.System.now().toEpochMilliseconds()
     return try {
+        tx.queryTimeout?.let { stmt.queryTimeoutSeconds = it }
+        tx.notifyStatementPrepared(stmt)
         val count = stmt.executeUpdate()
         val elapsed = Clock.System.now().toEpochMilliseconds() - start
         tx.logAndNotifyAfter(listOf(ctx), stmt, elapsed)
         count
+    } catch (e: CancellationException) {
+        throw e
     } catch (t: Throwable) {
         throw ExposedSQLException(t, listOf(ctx), tx)
     } finally {
-        stmt.close()
+        withContext(NonCancellable) {
+            runCatching { stmt.close() }
+        }
     }
 }
 
 // --- RETURNING ---
 
-/** Inserts a row and streams the [returning] expressions as a [Flow] of [ResultRow]. */
+/**
+ * Creates a cold [Flow] that inserts a row when collected and streams the [returning] expressions as [ResultRow]s.
+ * Note: Because this returns a cold [Flow], the INSERT executes each time the flow is collected.
+ */
 fun <T : Table> T.insertReturning(
     returning: List<Expression<*>> = columns,
     ignoreErrors: Boolean = false,
     body: T.(InsertStatement<Number>) -> Unit
 ): Flow<ResultRow> {
     val insertStmt = InsertStatement<Number>(this, isIgnore = ignoreErrors).apply { this@insertReturning.body(this) }
-    return executeReturning(ReturningStatement(this, returning, insertStmt))
+    return executeReturning(ReturningStatement(this, unrollExpressions(returning), insertStmt))
 }
 
-/** Updates rows matching [where] and streams the [returning] expressions as a [Flow] of [ResultRow]. */
+/**
+ * Creates a cold [Flow] that updates rows matching [where] when collected and streams the [returning] expressions.
+ * Note: Because this returns a cold [Flow], the UPDATE executes each time the flow is collected.
+ */
 fun <T : Table> T.updateReturning(
     returning: List<Expression<*>> = columns,
     where: (() -> Op<Boolean>)? = null,
@@ -315,44 +512,94 @@ fun <T : Table> T.updateReturning(
     val updateStmt = UpdateStatement(this, null, where?.invoke()).apply {
         this@updateReturning.body(this)
     }
-    return executeReturning(ReturningStatement(this, returning, updateStmt))
+    return executeReturning(ReturningStatement(this, unrollExpressions(returning), updateStmt))
 }
 
-/** Deletes rows matching [where] and streams the [returning] expressions as a [Flow] of [ResultRow]. */
+/**
+ * Creates a cold [Flow] that deletes rows matching [where] when collected and streams the [returning] expressions.
+ * Note: Because this returns a cold [Flow], the DELETE executes each time the flow is collected.
+ */
 fun <T : Table> T.deleteReturning(
     returning: List<Expression<*>> = columns,
     where: (() -> Op<Boolean>)? = null
 ): Flow<ResultRow> {
     val deleteStmt = DeleteStatement(this, where?.invoke())
-    return executeReturning(ReturningStatement(this, returning, deleteStmt))
+    return executeReturning(ReturningStatement(this, unrollExpressions(returning), deleteStmt))
 }
 
+private fun unrollExpressions(expressions: List<Expression<*>>): List<Expression<*>> = buildList {
+    for (expr in expressions) {
+        if (expr is CompositeColumn<*>) {
+            addAll(expr.getRealColumns())
+        } else {
+            add(expr)
+        }
+    }
+}
+
+@OptIn(InternalApi::class)
 private fun executeReturning(returningStatement: ReturningStatement): Flow<ResultRow> = flow {
-    val tx = currentKmpTransaction()
-    val sql = returningStatement.prepareSQL(tx, prepared = true)
-    val argsList = returningStatement.arguments().firstOrNull() ?: emptyList()
+    val tx = currentCoroutineKmpTransaction()
+    val (sql, argsList) = withThreadLocalTransaction(tx) {
+        val mainSql = returningStatement.mainStatement.prepareSQL(tx, prepared = true)
+        val mainArgs = returningStatement.mainStatement.arguments().firstOrNull()?.toList() ?: emptyList()
+        val retBuilder = QueryBuilder(prepared = true)
+        returningStatement.returningExpressions.forEachIndexed { idx, expr ->
+            if (idx > 0) retBuilder.append(", ")
+            retBuilder.append(expr)
+        }
+        val combinedSql = tx.db.dialect.functionProvider.returning(mainSql, returningStatement.returningExpressions, tx)
+        // Combine mainStatement parameters with any bound parameters in returningExpressions
+        combinedSql to (mainArgs + retBuilder.args)
+    }
     val ctx = StatementContext(returningStatement, argsList)
     tx.logAndNotifyBefore(ctx)
 
-    val fieldIndex: Map<Expression<*>, Int> = returningStatement.returningExpressions.mapIndexed { idx, expr -> expr to idx }.toMap()
+    val mapping = buildExpressionColumnMapping(returningStatement.returningExpressions)
     val conn = tx.connection()
-    val stmt = conn.prepareStatement(sql, returnKeys = false)
+    val stmt = try {
+        conn.prepareStatement(sql, returnKeys = false)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (t: Throwable) {
+        throw ExposedSQLException(t, listOf(ctx), tx)
+    }
     val start = Clock.System.now().toEpochMilliseconds()
     try {
-        stmt.fillParameters(argsList)
-        val result = stmt.executeQuery()
+        val result = try {
+            tx.queryTimeout?.let { stmt.queryTimeoutSeconds = it }
+            stmt.fillParameters(argsList)
+            tx.notifyStatementPrepared(stmt)
+            stmt.executeQuery()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            throw ExposedSQLException(t, listOf(ctx), tx)
+        }
         val elapsed = Clock.System.now().toEpochMilliseconds() - start
         tx.logAndNotifyAfter(listOf(ctx), stmt, elapsed)
         try {
-            result.mapRows { row -> ResultRow.create(row, fieldIndex) }.collect { r ->
+            // Keep emit() outside SQL exception wrapping so AbortFlowException (first/firstOrNull/take) propagates intact.
+            val mappedFlow = result.mapRows { row ->
+                try {
+                    withThreadLocalTransaction(tx) {
+                        mapping.createResultRow(row)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    throw ExposedSQLException(t, listOf(ctx), tx)
+                }
+            }
+            mappedFlow.collect { r ->
                 if (r != null) emit(r)
             }
         } finally {
             result.close()
         }
-    } catch (t: Throwable) {
-        throw ExposedSQLException(t, listOf(ctx), tx)
     } finally {
-        stmt.close()
+        withContext(NonCancellable) {
+            runCatching { stmt.close() }
+        }
     }
 }

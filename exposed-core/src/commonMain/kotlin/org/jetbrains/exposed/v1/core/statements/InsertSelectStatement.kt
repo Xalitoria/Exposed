@@ -17,7 +17,7 @@ open class InsertSelectStatement(
     val columns: List<Column<*>>,
     val selectQuery: AbstractQuery<*>,
     val isIgnore: Boolean = false
-) : Statement<Int>(StatementType.INSERT, listOf(columns.first().table)) {
+) : Statement<Int>(StatementType.INSERT, columns.firstOrNull()?.let { listOf(it.table) } ?: emptyList()) {
 
     init {
         if (columns.isEmpty()) error("Can't insert without provided columns")

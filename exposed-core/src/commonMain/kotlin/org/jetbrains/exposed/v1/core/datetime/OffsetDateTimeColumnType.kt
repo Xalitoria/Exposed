@@ -19,15 +19,18 @@ private fun formatOffset(offset: UtcOffset, useZ: Boolean = true): String {
     val absSec = if (totalSeconds < 0) -totalSeconds else totalSeconds
     val hours = absSec / 3600
     val minutes = (absSec % 3600) / 60
-    return "$sign${pad2(hours)}:${pad2(minutes)}"
+    val seconds = absSec % 60
+    return if (seconds != 0) {
+        "$sign${pad2(hours)}:${pad2(minutes)}:${pad2(seconds)}"
+    } else {
+        "$sign${pad2(hours)}:${pad2(minutes)}"
+    }
 }
 
 private fun formatSqliteOffsetDateTime(dt: OffsetDateTime): String {
     val d = "${pad4(dt.year)}-${pad2(dt.monthNumber)}-${pad2(dt.dayOfMonth)}"
-    val t = "${pad2(dt.hour)}:${pad2(dt.minute)}:${pad2(dt.second)}"
-    val millis = dt.nanosecond / 1_000_000
-    val frac = if (millis != 0) ".${millis.toString().padStart(3, '0')}" else ""
-    return "$d $t$frac${formatOffset(dt.offset, useZ = true)}"
+    val t = formatLocalTimeIso(dt.time)
+    return "$d $t${formatOffset(dt.offset, useZ = true)}"
 }
 
 private fun formatMysqlOffsetDateTime(dt: OffsetDateTime): String {
@@ -45,9 +48,8 @@ private fun formatOracleOffsetDateTime(dt: OffsetDateTime): String {
 }
 
 private fun formatPostgresDefaultOffsetDateTime(dt: OffsetDateTime): String {
-    val d = "${pad4(dt.year)}-${pad2(dt.monthNumber)}-${pad2(dt.dayOfMonth)}"
-    val t = formatLocalTimeIso(dt.time)
-    return "$d $t"
+    val utc = dt.withOffsetSameInstant(UtcOffset.ZERO)
+    return formatLocalDateTimeSql(utc.localDateTime)
 }
 
 private fun formatMysqlDefaultOffsetDateTime(dt: OffsetDateTime): String {
@@ -93,10 +95,7 @@ abstract class OffsetDateTimeColumnType<T> : ColumnType<T>(), IDateColumnType {
 
     override fun valueFromDB(value: Any): T? = fromOffsetDateTime(offsetDatetimeValueFromDB(value))
 
-    override fun readObject(rs: RowApi, index: Int): Any? = when (currentDialect) {
-        is SQLiteDialect -> super.readObject(rs, index)
-        else -> rs.getObject(index, OffsetDateTime::class, this)
-    }
+    override fun readObject(rs: RowApi, index: Int): Any? = rs.getObject(index)
 
     override fun notNullValueToDB(value: T & Any): Any {
         val offsetDateTime = toOffsetDateTime(value)

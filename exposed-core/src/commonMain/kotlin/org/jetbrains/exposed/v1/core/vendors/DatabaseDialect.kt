@@ -182,13 +182,15 @@ interface DatabaseDialect {
 @OptIn(InternalApi::class)
 private val explicitDialect = org.jetbrains.exposed.v1.core.internal.platform.PlatformThreadLocal<DatabaseDialect>()
 
-@OptIn(InternalApi::class)
-internal fun <T> withDialect(dialect: DatabaseDialect, body: () -> T): T {
+/** @suppress */
+@InternalApi
+fun <T> withDialect(dialect: DatabaseDialect, body: () -> T): T {
+    val previous = explicitDialect.get()
     return try {
         explicitDialect.set(dialect)
         body()
     } finally {
-        explicitDialect.set(null)
+        explicitDialect.set(previous)
     }
 }
 
@@ -199,13 +201,10 @@ val currentDialect: DatabaseDialect
         return explicitDialect.get() ?: currentTransaction().db.dialect
     }
 
+/** Returns the dialect used in the current transaction or explicit dialect scope, or `null` if unavailable. */
 @OptIn(InternalApi::class)
-internal val currentDialectIfAvailable: DatabaseDialect?
-    get() = if (currentTransactionOrNull() != null) {
-        currentDialect
-    } else {
-        null
-    }
+val currentDialectIfAvailable: DatabaseDialect?
+    get() = explicitDialect.get() ?: currentTransactionOrNull()?.db?.dialect
 
 /** @suppress */
 @OptIn(InternalApi::class)

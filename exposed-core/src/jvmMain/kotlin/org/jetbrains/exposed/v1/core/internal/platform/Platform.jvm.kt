@@ -7,6 +7,7 @@ import org.jetbrains.exposed.v1.core.InternalApi
 import org.jetbrains.exposed.v1.core.Transaction
 import org.jetbrains.exposed.v1.core.exposedLogger
 import org.jetbrains.exposed.v1.core.transactions.TransactionsHolderProvider
+import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedDeque
 import java.util.concurrent.locks.ReentrantLock
@@ -15,6 +16,15 @@ import kotlin.coroutines.CoroutineContext
 
 @InternalApi
 actual val PlatformIoDispatcher: CoroutineDispatcher = Dispatchers.IO
+
+private val jvmSecureRandom = SecureRandom()
+
+@InternalApi
+actual fun secureRandomBytes(size: Int): ByteArray {
+    require(size >= 0) { "size must be non-negative: $size" }
+    if (size == 0) return ByteArray(0)
+    return ByteArray(size).also { jvmSecureRandom.nextBytes(it) }
+}
 
 @InternalApi
 actual class ConcurrentMap<K : Any, V : Any> private constructor(
@@ -94,3 +104,9 @@ actual class TransactionContextElement actual constructor(
         TransactionsHolderProvider.holder.removeTransaction()
     }
 }
+
+@InternalApi
+actual fun transactionCoroutineContext(
+    transaction: Transaction,
+    parentContext: CoroutineContext
+): CoroutineContext = TransactionContextElement(transaction)

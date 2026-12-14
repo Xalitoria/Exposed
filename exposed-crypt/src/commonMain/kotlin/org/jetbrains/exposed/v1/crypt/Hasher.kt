@@ -7,10 +7,10 @@ package org.jetbrains.exposed.v1.crypt
  * hash is checking whether some plaintext produces it. Use this for values that never need to be read back,
  * such as passwords.
  *
- * [BCryptHasher], [Argon2Hasher], [Pbkdf2Hasher], and [SCryptHasher] cover the algorithms recommended by the
+ * [Pbkdf2Hasher] provides pure Kotlin Multiplatform PBKDF2-HMAC-SHA256 hashing with per-hash CSPRNG salts
+ * and constant-time verification following the
  * [OWASP password storage cheat sheet](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html).
- * To hash with something else, wrap any Spring Security `PasswordEncoder` in a [PasswordEncoderHasher], or
- * implement the two operations declared here:
+ * To hash with another algorithm, implement the two operations declared here:
  *
  * ```kotlin
  * class CustomHasher : Hasher {

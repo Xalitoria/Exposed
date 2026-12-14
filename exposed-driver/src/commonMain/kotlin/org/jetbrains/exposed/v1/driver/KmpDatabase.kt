@@ -25,7 +25,7 @@ class KmpDatabase internal constructor(
     override val url: String get() = driver.url
     override val vendor: String get() = driver.vendor
     override val dialect: DatabaseDialect get() = config.explicitDialect ?: driver.dialect
-    override val dialectMode: String? = null
+    override val dialectMode: String? get() = driver.dialectMode
     override val version: Version get() = driver.version
     override val fullVersion: String get() = driver.fullVersion
     override val supportsAlterTableWithAddColumn: Boolean get() = driver.supportsAlterTableWithAddColumn

@@ -18,6 +18,7 @@ import kotlin.time.Instant
 class KotlinLocalDateColumnType : LocalDateColumnType<LocalDate>() {
     override fun toLocalDate(value: LocalDate) = value
     override fun fromLocalDate(value: LocalDate) = value
+    override fun clone(): KotlinLocalDateColumnType = KotlinLocalDateColumnType().also { it.nullable = nullable }
 
     companion object {
         internal val INSTANCE = KotlinLocalDateColumnType()
@@ -28,6 +29,7 @@ class KotlinLocalDateColumnType : LocalDateColumnType<LocalDate>() {
 class KotlinLocalDateTimeColumnType : LocalDateTimeColumnType<LocalDateTime>() {
     override fun toLocalDateTime(value: LocalDateTime) = value
     override fun fromLocalDateTime(value: LocalDateTime) = value
+    override fun clone(): KotlinLocalDateTimeColumnType = KotlinLocalDateTimeColumnType().also { it.nullable = nullable }
 
     override fun valueFromDB(value: Any): LocalDateTime? = when (value) {
         is LocalDateTime -> value
@@ -43,6 +45,7 @@ class KotlinLocalDateTimeColumnType : LocalDateTimeColumnType<LocalDateTime>() {
 class KotlinLocalTimeColumnType : LocalTimeColumnType<LocalTime>() {
     override fun toLocalTime(value: LocalTime): LocalTime = value
     override fun fromLocalTime(value: LocalTime) = value
+    override fun clone(): KotlinLocalTimeColumnType = KotlinLocalTimeColumnType().also { it.nullable = nullable }
 
     override fun valueFromDB(value: Any): LocalTime? = when (value) {
         is LocalTime -> value
@@ -58,6 +61,7 @@ class KotlinLocalTimeColumnType : LocalTimeColumnType<LocalTime>() {
 class KotlinInstantColumnType : InstantColumnType<Instant>() {
     override fun toInstant(value: Instant) = value
     override fun fromInstant(instant: Instant) = instant
+    override fun clone(): KotlinInstantColumnType = KotlinInstantColumnType().also { it.nullable = nullable }
 
     companion object {
         internal val INSTANCE = KotlinInstantColumnType()
@@ -68,6 +72,7 @@ class KotlinInstantColumnType : InstantColumnType<Instant>() {
 class KotlinOffsetDateTimeColumnType : OffsetDateTimeColumnType<OffsetDateTime>() {
     override fun toOffsetDateTime(value: OffsetDateTime) = value
     override fun fromOffsetDateTime(datetime: OffsetDateTime) = datetime
+    override fun clone(): KotlinOffsetDateTimeColumnType = KotlinOffsetDateTimeColumnType().also { it.nullable = nullable }
 
     companion object {
         internal val INSTANCE = KotlinOffsetDateTimeColumnType()
@@ -78,6 +83,7 @@ class KotlinOffsetDateTimeColumnType : OffsetDateTimeColumnType<OffsetDateTime>(
 class KotlinDurationColumnType : DurationColumnType<Duration>() {
     override fun toDuration(value: Duration): Duration = value
     override fun fromDuration(value: Duration): Duration = value
+    override fun clone(): KotlinDurationColumnType = KotlinDurationColumnType().also { it.nullable = nullable }
 
     companion object {
         internal val INSTANCE = KotlinDurationColumnType()

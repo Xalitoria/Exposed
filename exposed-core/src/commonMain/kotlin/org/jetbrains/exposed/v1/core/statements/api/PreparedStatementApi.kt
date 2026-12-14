@@ -6,15 +6,17 @@ import org.jetbrains.exposed.v1.core.*
 interface PreparedStatementApi {
     /**
      * Sets the value for each column or expression in [args] into the appropriate statement parameter and
-     * returns the number of parameters filled.
+     * returns the next 1-based parameter index (`count + 1`).
      */
     fun fillParameters(args: Iterable<Pair<IColumnType<*>, Any?>>): Int {
-        args.forEachIndexed { index, (c, v) ->
+        var index = 0
+        for ((c, v) in args) {
+            index++
             @Suppress("UNCHECKED_CAST")
-            c.setParameter(this, index + 1, (c as IColumnType<Any>).valueToDB(v))
+            c.setParameter(this, index, (c as IColumnType<Any>).valueToDB(v))
         }
 
-        return args.count() + 1
+        return index + 1
     }
 
     /**

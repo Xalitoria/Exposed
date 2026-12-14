@@ -1,5 +1,6 @@
 package org.jetbrains.exposed.v1.core
 
+import org.jetbrains.exposed.v1.core.internal.platform.ConcurrentMap
 import kotlin.concurrent.atomics.AtomicReference
 
 /**
@@ -72,14 +73,27 @@ class DefaultExposedLogger(
  * Pluggable logger factory for Exposed. Applications can override [factory] to route Exposed logs
  * into any logging framework on any platform.
  */
+@OptIn(InternalApi::class)
 object ExposedLoggerFactory {
-    private val factoryRef = AtomicReference<(String) -> ExposedLogger>({ name -> DefaultExposedLogger(name) })
+    private val defaultLoggers = ConcurrentMap<String, ExposedLogger>()
+    private val factoryRef = AtomicReference<((String) -> ExposedLogger)?>(null)
 
     var factory: (String) -> ExposedLogger
-        get() = factoryRef.load()
+        get() = factoryRef.load() ?: { name ->
+            defaultLoggers[name] ?: run {
+                val created = DefaultExposedLogger(name)
+                defaultLoggers.putIfAbsent(name, created) ?: created
+            }
+        }
         set(value) {
             factoryRef.store(value)
         }
 
-    fun getLogger(name: String): ExposedLogger = factoryRef.load()(name)
+    fun getLogger(name: String): ExposedLogger {
+        val custom = factoryRef.load()
+        if (custom != null) return custom(name)
+        defaultLoggers[name]?.let { return it }
+        val created = DefaultExposedLogger(name)
+        return defaultLoggers.putIfAbsent(name, created) ?: created
+    }
 }

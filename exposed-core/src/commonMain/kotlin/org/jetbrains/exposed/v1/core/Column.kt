@@ -45,6 +45,9 @@ class Column<T>(
     /** Comment for this column, stored in database schema */
     internal var columnComment: String? = null
 
+    /** Returns the comment defined for this column, if any. */
+    fun comment(): String? = columnComment
+
     /** Appends the SQL representation of this column to the specified [queryBuilder]. */
     override fun toQueryBuilder(queryBuilder: QueryBuilder) {
         @OptIn(InternalApi::class)

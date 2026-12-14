@@ -1,8 +1,14 @@
 package org.jetbrains.exposed.v1.core.internal.platform
 
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Delay
+import kotlinx.coroutines.InternalCoroutinesApi
 import org.jetbrains.exposed.v1.core.InternalApi
 import org.jetbrains.exposed.v1.core.Transaction
+import org.jetbrains.exposed.v1.core.transactions.withThreadLocalTransaction
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.Continuation
+import kotlin.coroutines.ContinuationInterceptor
 import kotlin.coroutines.CoroutineContext
 
 /**
@@ -11,6 +17,13 @@ import kotlin.coroutines.CoroutineContext
  */
 @InternalApi
 expect val PlatformIoDispatcher: CoroutineDispatcher
+
+/**
+ * Generates [size] cryptographically secure random bytes using the platform's OS/runtime CSPRNG.
+ * @suppress
+ */
+@InternalApi
+expect fun secureRandomBytes(size: Int): ByteArray
 
 /**
  * Multiplatform thread-safe mutable map.
@@ -52,7 +65,7 @@ expect class PlatformThreadLocal<T : Any>() {
 }
 
 /**
- * Multiplatform mutual exclusion lock.
+ * Multiplatform reentrant mutual exclusion lock.
  * @suppress
  */
 @InternalApi
@@ -90,6 +103,72 @@ object TransactionContextElementKey : CoroutineContext.Key<TransactionContextEle
 @InternalApi
 expect class TransactionContextElement(transaction: Transaction) : CoroutineContext.Element {
     val transaction: Transaction
+}
+
+/**
+ * Builds the [CoroutineContext] needed to propagate [transaction] cleanly across suspension points,
+ * thread hops, and concurrent coroutines on the current platform.
+ * @suppress
+ */
+@InternalApi
+expect fun transactionCoroutineContext(
+    transaction: Transaction,
+    parentContext: CoroutineContext
+): CoroutineContext
+
+/**
+ * Continuation interceptor used on non-JVM targets (Native, JS, WasmJS, WasmWasi) to bind
+ * [transaction] onto the thread/turn-local stack strictly around each synchronous coroutine resume
+ * and pop it immediately on suspension or completion.
+ * @suppress
+ */
+@InternalApi
+internal open class TransactionContinuationInterceptor(
+    val delegate: ContinuationInterceptor?,
+    val transaction: Transaction
+) : AbstractCoroutineContextElement(ContinuationInterceptor), ContinuationInterceptor {
+
+    override fun <T> interceptContinuation(continuation: Continuation<T>): Continuation<T> {
+        val wrapped = object : Continuation<T> {
+            override val context: CoroutineContext get() = continuation.context
+            override fun resumeWith(result: Result<T>) {
+                withThreadLocalTransaction(transaction) {
+                    continuation.resumeWith(result)
+                }
+            }
+        }
+        return delegate?.interceptContinuation(wrapped) ?: wrapped
+    }
+
+    override fun releaseInterceptedContinuation(continuation: Continuation<*>) {
+        delegate?.releaseInterceptedContinuation(continuation)
+    }
+}
+
+@InternalApi
+@OptIn(InternalCoroutinesApi::class)
+private class DelayTransactionContinuationInterceptor(
+    delegate: ContinuationInterceptor,
+    private val delayDelegate: Delay,
+    transaction: Transaction
+) : TransactionContinuationInterceptor(delegate, transaction), Delay by delayDelegate
+
+@InternalApi
+@OptIn(InternalCoroutinesApi::class)
+internal fun nonJvmTransactionCoroutineContext(
+    transaction: Transaction,
+    parentContext: CoroutineContext
+): CoroutineContext {
+    val baseInterceptor = when (val existing = parentContext[ContinuationInterceptor]) {
+        is TransactionContinuationInterceptor -> existing.delegate
+        else -> existing
+    }
+    val interceptor = if (baseInterceptor is Delay) {
+        DelayTransactionContinuationInterceptor(baseInterceptor, baseInterceptor, transaction)
+    } else {
+        TransactionContinuationInterceptor(baseInterceptor, transaction)
+    }
+    return TransactionContextElement(transaction) + interceptor
 }
 
 /**

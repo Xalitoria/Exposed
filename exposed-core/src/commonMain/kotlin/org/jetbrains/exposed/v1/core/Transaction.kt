@@ -33,7 +33,11 @@ open class UserDataHolder {
      * Returns the value for the specified [key]. If the [key] is not found, the [init] function is called,
      * then its result is mapped to the [key] and returned.
      */
-    fun <T : Any> getOrCreate(key: Key<T>, init: () -> T): T = userdata.getOrPut(key, init) as T
+    fun <T : Any> getOrCreate(key: Key<T>, init: () -> T): T {
+        (userdata[key] as T?)?.let { return it }
+        val created = init()
+        return (userdata.putIfAbsent(key, created) as T?) ?: created
+    }
 }
 
 /** Base class representing a unit block of work that is performed on a database. */

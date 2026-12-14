@@ -10,6 +10,7 @@ import org.jetbrains.exposed.v1.core.Table
 import org.jetbrains.exposed.v1.core.statements.api.PreparedStatementApi
 import org.jetbrains.exposed.v1.core.statements.api.RowApi
 import org.jetbrains.exposed.v1.core.vendors.H2Dialect
+import org.jetbrains.exposed.v1.core.vendors.MysqlDialect
 import org.jetbrains.exposed.v1.core.vendors.PostgreSQLDialect
 import org.jetbrains.exposed.v1.core.vendors.currentDialect
 
@@ -27,6 +28,10 @@ open class JsonColumnType<T : Any>(
     override val usesBinaryFormat: Boolean = false
 
     override val needsBinaryFormatCast: Boolean = false
+
+    override fun clone(): JsonColumnType<T> = JsonColumnType(serialize, deserialize).also {
+        it.nullable = this.nullable
+    }
 
     override fun sqlType(): String = currentDialect.dataTypeProvider.jsonType()
 
@@ -58,10 +63,21 @@ open class JsonColumnType<T : Any>(
     }
 
     override fun nonNullValueToString(value: T): String {
+        val raw = notNullValueToDB(value).toString()
+        val escaped = escapeJsonSqlLiteral(raw)
         return when (currentDialect) {
-            is H2Dialect -> "JSON '${notNullValueToDB(value)}'"
-            else -> "'${notNullValueToDB(value)}'"
+            is H2Dialect -> "JSON '$escaped'"
+            else -> "'$escaped'"
         }
+    }
+
+    private fun escapeJsonSqlLiteral(rawJson: String): String {
+        val backslashEscaped = if (currentDialect is MysqlDialect) {
+            rawJson.replace("\\", "\\\\")
+        } else {
+            rawJson
+        }
+        return backslashEscaped.replace("'", "''")
     }
 
     override fun setParameter(stmt: PreparedStatementApi, index: Int, value: Any?) {

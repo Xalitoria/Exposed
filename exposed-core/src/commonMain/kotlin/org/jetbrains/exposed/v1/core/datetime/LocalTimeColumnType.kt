@@ -67,16 +67,29 @@ abstract class LocalTimeColumnType<T> : ColumnType<T>(), IDateColumnType {
     private fun localTimeValueFromDB(value: Any): LocalTime = when (value) {
         is LocalTime -> value
         is LocalDateTime -> value.time
-        is Instant -> value.toLocalDateTime(TimeZone.currentSystemDefault()).time
+        is OffsetDateTime -> value.time
+        is Instant -> value.toLocalDateTime(TimeZone.UTC).time
         is Int -> longToLocalTime(value.toLong())
         is Long -> longToLocalTime(value)
-        is String -> LocalTime.parse(value.trim(), LocalTime.Formats.ISO)
-        else -> LocalTime.parse(value.toString().trim(), LocalTime.Formats.ISO)
+        is String -> parseLocalTimeFlexible(value)
+        else -> parseLocalTimeFlexible(value.toString())
+    }
+
+    private fun parseLocalTimeFlexible(raw: String): LocalTime {
+        val trimmed = raw.trim()
+        val sepIdx = findDateTimeSeparator(trimmed)
+        val timeSection = if (sepIdx >= 0) trimmed.substring(sepIdx + 1).trimStart() else trimmed
+        val offsetIdx = when {
+            timeSection.endsWith('Z', ignoreCase = true) -> timeSection.length - 1
+            else -> timeSection.indexOfAny(charArrayOf('+', '-'))
+        }
+        val clean = if (offsetIdx >= 0) timeSection.substring(0, offsetIdx).trimEnd() else timeSection
+        return LocalTime.parse(clean, LocalTime.Formats.ISO)
     }
 
     private fun longToLocalTime(millis: Long): LocalTime =
         Instant.fromEpochMilliseconds(millis)
-            .toLocalDateTime(TimeZone.currentSystemDefault()).time
+            .toLocalDateTime(TimeZone.UTC).time
 
     override fun valueFromDB(value: Any): T? {
         return fromLocalTime(localTimeValueFromDB(value))
@@ -87,7 +100,7 @@ abstract class LocalTimeColumnType<T> : ColumnType<T>(), IDateColumnType {
         return when {
             currentDialect is SQLiteDialect -> formatDefaultTime(localTimeValue)
             currentDialect.h2Mode == H2Dialect.H2CompatibilityMode.Oracle ->
-                LocalDateTime(LocalDate(1970, 1, 1), localTimeValue).toInstant(TimeZone.currentSystemDefault())
+                LocalDateTime(LocalDate(1970, 1, 1), localTimeValue).toInstant(TimeZone.UTC)
             else -> localTimeValue
         }
     }
@@ -101,12 +114,5 @@ abstract class LocalTimeColumnType<T> : ColumnType<T>(), IDateColumnType {
         }
     }
 
-    override fun readObject(rs: RowApi, index: Int): Any? {
-        val dialect = currentDialect
-        return if (dialect is OracleDialect || dialect.h2Mode == H2Dialect.H2CompatibilityMode.Oracle) {
-            rs.getObject(index, Instant::class, this)
-        } else {
-            rs.getObject(index, LocalTime::class, this)
-        }
-    }
+    override fun readObject(rs: RowApi, index: Int): Any? = rs.getObject(index)
 }

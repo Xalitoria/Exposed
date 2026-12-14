@@ -10,16 +10,14 @@ allprojects {
     version = rootProject.version
 
     repositories {
-        mavenLocal()
         mavenCentral()
     }
 }
 
 subprojects {
-    if (name == "exposed-bom" || name == "exposed-version-catalog") return@subprojects
-
     pluginManager.withPlugin("com.vanniktech.maven.publish") {
         extensions.configure<MavenPublishBaseExtension>("mavenPublishing") {
+            publishToMavenCentral()
             pom {
                 configureMavenCentralMetadata(this@subprojects)
             }
@@ -29,9 +27,9 @@ subprojects {
 }
 
 fun signPublicationIfKeyPresent(project: Project, publication: MavenPublishBaseExtension) {
-    val keyId = System.getenv("SIGNING_KEY_ID")
-    val signingKey = System.getenv("SIGNING_KEY")
-    val signingKeyPassphrase = System.getenv("SIGNING_PASSWORD")
+    val keyId = project.providers.environmentVariable("SIGNING_KEY_ID").orNull
+    val signingKey = project.providers.environmentVariable("SIGNING_KEY").orNull
+    val signingKeyPassphrase = project.providers.environmentVariable("SIGNING_PASSWORD").orNull
     if (!signingKey.isNullOrBlank()) {
         project.pluginManager.apply("signing")
         project.extensions.configure<SigningExtension>("signing") {
@@ -42,11 +40,19 @@ fun signPublicationIfKeyPresent(project: Project, publication: MavenPublishBaseE
 }
 
 private fun preprocessPrivateGpgKey(key: String): String {
+    val normalized = key.trim().replace("\\r\\n", "\n").replace("\\n", "\n")
+    if ('\n' in normalized) {
+        return normalized
+    }
     val prefix = "-----BEGIN PGP PRIVATE KEY BLOCK-----"
     val suffix = "-----END PGP PRIVATE KEY BLOCK-----"
-    val delimiter = "\r\n"
-    return prefix + delimiter + key
-        .replace(prefix, "")
-        .replace(suffix, "")
-        .replace(" ", "\r\n") + delimiter + suffix
+    if (normalized.startsWith(prefix) && normalized.endsWith(suffix)) {
+        val body = normalized
+            .removePrefix(prefix)
+            .removeSuffix(suffix)
+            .trim()
+            .replace(" ", "\n")
+        return "$prefix\n\n$body\n$suffix"
+    }
+    return normalized
 }

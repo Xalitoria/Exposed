@@ -1,10 +1,12 @@
 # Exposed KMP (`Xalitoria/Exposed`)
 
-A pure **Kotlin Multiplatform** fork of [JetBrains/Exposed](https://github.com/JetBrains/Exposed) with **zero reliance on the JVM**, JDBC, R2DBC, SLF4J, or `kotlin-reflect`.
+A pure **Kotlin Multiplatform** fork of [JetBrains/Exposed](https://github.com/JetBrains/Exposed) with **zero reliance on the JVM** (`java.*`, `javax.*`, JDBC, R2DBC, SLF4J, or `kotlin-reflect`) in any `commonMain` source set or non-JVM target.
+
+Maven group: `com.xalitoria.exposed`
 
 ## Supported Targets
 
-Every library module builds with the `exposed-kmp` Gradle convention plugin (Kotlin `2.4.21`, Gradle `9.9.2`) targeting:
+Every KMP library module builds with the `exposed-kmp` Gradle convention plugin (Kotlin `2.4.21`, Gradle `9.9.2`) targeting:
 
 - **Native**: `linuxX64`, `linuxArm64`, `macosArm64`, `iosArm64`, `iosSimulatorArm64`, `mingwX64`
 - **WebAssembly**: `wasmWasi` (for standalone/embedded WASM runtimes such as Chasm), `wasmJs`
@@ -15,17 +17,17 @@ Every library module builds with the `exposed-kmp` Gradle convention plugin (Kot
 
 | Module | Description |
 | --- | --- |
-| `exposed-core` | SQL DSL, Tables, Columns, ColumnTypes, Expressions, Functions, Window Functions, Statements, 7 Vendor Dialects, pure-Kotlin `BigDecimal`/`BigInteger`, `OffsetDateTime`, `SqlTypes`, `ExposedBlob`, `ExposedLogger`. Zero `java.*`, zero `kotlin-reflect`. |
-| `exposed-driver` | Pure-KMP Driver SPI (`SqlDriver`, `SqlConnection`, `SqlPreparedStatement`, `SqlResult`, `SqlRow`, `IsolationLevel`, `PooledSqlDriver`) and full suspending DSL execution engine (`KmpDatabase`, `KmpTransaction`, `suspendTransaction`, `Query`, `SchemaUtils`). |
-| `exposed-driver-sqlite` | Pure-KMP SQLite driver: direct `libsqlite3` C-interop on Native (`linux*`, `macos*`, `ios*`, `mingw*`), built-in `node:sqlite` on JS, `sqlite-jdbc` on JVM, and pluggable `SqliteHostBridge` on `wasmJs` / `wasmWasi`. |
-| `exposed-driver-postgres` | Pure-KMP PostgreSQL Wire Protocol v3.0 driver (Startup, Cleartext, MD5, SCRAM-SHA-256, Simple & Extended Query, `?` → `$1..$N` rewriter, OID codecs, transactions, savepoints) over Ktor TCP sockets (JVM & Native), Node `net` (JS), and pluggable `PgTransportFactory` (WasmJS / WasmWasi). |
-| `exposed-dao` | Pure-KMP, reflection-free suspending DAO (`Entity`, `IntEntity`, `LongEntity`, `UuidEntity`, `EntityClass`, `EntityCache`, column delegates, relationships). |
-| `exposed-kotlin-datetime` | Multiplatform `kotlinx-datetime` & `kotlin.time.Instant`/`Duration` column types and SQL date/time functions. |
-| `exposed-json` | Multiplatform `kotlinx-serialization-json` `json` and `jsonb` column types, conditions, and functions. |
-| `exposed-crypt` | Pure-KMP authenticated encryption (`ChaCha20 + HMAC-SHA256`, PBKDF2-HMAC-SHA256 key derivation) and `Pbkdf2Hasher` password hashing with zero external crypto dependencies. |
-| `exposed-migration-core` | Multiplatform migration utilities backed by `kotlinx-io`. |
-| `exposed-bom` | Bill of Materials for version alignment across modules. |
-| `exposed-version-catalog` | Gradle Version Catalog publishing all modules. |
+| `exposed-core` | SQL DSL, Tables, Columns, ColumnTypes, Expressions, Functions, Window Functions, Statements, 9 registered vendor dialects (`H2`, `MySQL`, `MariaDB`, `PostgreSQL`, `PostgreSQLNG`, `Redshift`, `SQLite`, `Oracle`, `SQLServer`), pure-Kotlin `BigDecimal`/`BigInteger`, `OffsetDateTime`, `SqlTypes`, `ExposedBlob`, `ExposedLogger`, OS CSPRNG (`secureRandomBytes`), OS recursive locks, and coroutine-safe transaction context propagation. Zero `java.*`, zero `kotlin-reflect`. |
+| `exposed-driver` | Pure-KMP Driver SPI (`SqlDriver`, `SqlConnection`, `SqlPreparedStatement`, `SqlResult`, `SqlRow`, `IsolationLevel`, `PooledSqlDriver`) and full suspending DSL execution engine (`KmpDatabase`, `KmpTransaction`, `suspendTransaction`, `Query`, `Queries`, `SchemaUtils`). |
+| `exposed-driver-sqlite` | Multiplatform SQLite driver: direct `libsqlite3` C-interop on Native (`linux*`, `macos*`, `ios*`, `mingw*`), built-in `node:sqlite` (with 64-bit `BigInt` & positional row arrays) on JS, pluggable `SqliteHostBridge` on `wasmJs` / `wasmWasi`, and `org.xerial:sqlite-jdbc` on the `jvm` target. |
+| `exposed-driver-postgres` | Pure-KMP PostgreSQL Wire Protocol v3.0 driver (SSL/TLS `SSLRequest` negotiation via `PgSslMode`, strict Cleartext / MD5 / SCRAM-SHA-256 auth state machine, Simple & Extended Query, `?` → `$1..$N` rewriter, scalar/bytea/array OID codecs, transactions, savepoints) over JDK `Socket`/`SSLSocket` (JVM), Ktor TCP sockets (Native), Node `node:net` + `node:tls` (JS), and pluggable `PgTransportFactory` (WasmJS / WasmWasi). |
+| `exposed-dao` | Pure-KMP, reflection-free suspending DAO (`Entity`, `IntEntity`, `UIntEntity`, `LongEntity`, `ULongEntity`, `UuidEntity`, `CompositeEntity`, `EntityClass`, `EntityCache` with automatic pre-commit flush, rollback clearing, and raw-DSL invalidation). |
+| `exposed-kotlin-datetime` | Multiplatform `kotlinx-datetime` & `kotlin.time.Instant`/`Duration` column types (UTC-standardized `Instant`) and null-safe SQL date/time functions. |
+| `exposed-json` | Multiplatform `kotlinx-serialization-json` `json` and `jsonb` column types, conditions, and functions (`extract`, `castToJson`). |
+| `exposed-crypt` | Pure-KMP authenticated encryption with OS CSPRNG nonces: NIST SP 800-38D **AES-256-GCM** (`Algorithms.AES_256_PBE_GCM`), domain-separated **ChaCha20-HMAC-SHA256** (`Algorithms.CHACHA20_HMAC_SHA256`), raw-byte encryption for `encryptedBinary`, and hardened `Pbkdf2Hasher`. |
+| `exposed-migration-core` | Multiplatform migration utilities (`MigrationUtilityApi` and concrete `MigrationUtils`) backed by `exposed-driver` and `kotlinx-io`. |
+| `exposed-bom` | Bill of Materials (`java-platform`) for version alignment across all modules. |
+| `exposed-version-catalog` | Gradle Version Catalog (`version-catalog`) publishing all modules. |
 
 ## Quick Start
 
@@ -61,7 +63,7 @@ suspend fun main() {
 }
 ```
 
-### Pure-KMP PostgreSQL Wire Protocol v3.0
+### Pure-KMP PostgreSQL Wire Protocol v3.0 (with TLS)
 
 ```kotlin
 import org.jetbrains.exposed.v1.driver.KmpDatabase
@@ -69,7 +71,7 @@ import org.jetbrains.exposed.v1.driver.postgres.PostgresDriver
 import org.jetbrains.exposed.v1.driver.spi.PooledSqlDriver
 
 val driver = PooledSqlDriver(
-    PostgresDriver("postgresql://user:password@localhost:5432/mydb"),
+    PostgresDriver("postgresql://user:password@db.example.com:5432/mydb?sslmode=verify-full"),
     maxConnections = 10
 )
 val db = KmpDatabase.connect(driver)
@@ -77,24 +79,30 @@ val db = KmpDatabase.connect(driver)
 
 ### WebAssembly (`wasmWasi` / `wasmJs`) Host Bridge
 
-WASM modules can plug in a host-provided SQLite bridge or TCP socket transport:
+WASM modules can plug in a host-provided SQLite bridge or TCP/TLS socket transport:
 
 ```kotlin
-// SQLite host bridge
+// SQLite host bridge (global registry or per-driver via SqliteDriverConfig(bridge = ...))
 SqliteHostRegistry.bridge = myHostSqliteBridge
 
-// PostgreSQL host transport
+// PostgreSQL host transport (implement PgTransport.upgradeToTls for TLS support)
 PgTransportRegistry.factory = myHostSocketTransportFactory
 ```
 
 ## Building & Testing
 
 ```bash
-# Run tests across JVM, Linux Native, JS, WasmJS, and WasmWasi
-./gradlew :exposed-core:jvmTest :exposed-core:linuxX64Test :exposed-core:jsNodeTest :exposed-core:wasmJsNodeTest :exposed-core:wasmWasiNodeTest
-./gradlew :exposed-driver-sqlite:jvmTest :exposed-driver-sqlite:linuxX64Test :exposed-driver-sqlite:jsNodeTest
-./gradlew :exposed-driver-postgres:jvmTest :exposed-driver-postgres:linuxX64Test :exposed-driver-postgres:jsNodeTest :exposed-driver-postgres:wasmJsNodeTest :exposed-driver-postgres:wasmWasiNodeTest
-./gradlew :exposed-dao:jvmTest :exposed-dao:linuxX64Test :exposed-dao:jsNodeTest
+# Run tests across JVM, Linux Native, Node.js JS, WasmJS, and WasmWasi
+./gradlew \
+  :exposed-core:jvmTest :exposed-core:linuxX64Test :exposed-core:jsNodeTest :exposed-core:wasmJsNodeTest :exposed-core:wasmWasiNodeTest \
+  :exposed-driver:jvmTest :exposed-driver:linuxX64Test :exposed-driver:jsNodeTest :exposed-driver:wasmJsNodeTest :exposed-driver:wasmWasiNodeTest \
+  :exposed-driver-sqlite:jvmTest :exposed-driver-sqlite:linuxX64Test :exposed-driver-sqlite:jsNodeTest \
+  :exposed-driver-postgres:jvmTest :exposed-driver-postgres:linuxX64Test :exposed-driver-postgres:jsNodeTest :exposed-driver-postgres:wasmJsNodeTest :exposed-driver-postgres:wasmWasiNodeTest \
+  :exposed-dao:jvmTest :exposed-dao:linuxX64Test :exposed-dao:jsNodeTest \
+  :exposed-crypt:jvmTest :exposed-crypt:linuxX64Test :exposed-crypt:jsNodeTest \
+  :exposed-json:jvmTest :exposed-json:linuxX64Test :exposed-json:jsNodeTest \
+  :exposed-kotlin-datetime:jvmTest :exposed-kotlin-datetime:linuxX64Test :exposed-kotlin-datetime:jsNodeTest \
+  :exposed-migration-core:jvmTest :exposed-migration-core:linuxX64Test :exposed-migration-core:jsNodeTest
 ```
 
 ## License

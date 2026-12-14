@@ -32,7 +32,7 @@ fun Table.encryptedBinary(name: String, cipherByteLength: Int, encryptor: Encryp
  * Transforms this character column into one that stores one-way hashed values, using the provided [hasher].
  *
  * ```kotlin
- * val passwordHasher = BCryptHasher()
+ * val passwordHasher = Pbkdf2Hasher()
  *
  * object Users : IntIdTable() {
  *     val password = text("password").hashed(passwordHasher)
@@ -63,7 +63,7 @@ fun Table.encryptedBinary(name: String, cipherByteLength: Int, encryptor: Encryp
  * already holds data stops the values written before the change from matching.
  *
  * @param hasher [Hasher] responsible for hashing values and for verifying them against stored hashes. Defaults
- * to [BCryptHasher], the provided algorithm that needs nothing beyond `exposed-crypt` itself.
+ * to [Pbkdf2Hasher], the pure-KMP algorithm built into `exposed-crypt`.
  * @return A new column holding [Hashed] values.
  */
 fun Column<String>.hashed(hasher: Hasher = Pbkdf2Hasher()): Column<Hashed> =
@@ -74,7 +74,7 @@ fun Column<String>.hashed(hasher: Hasher = Pbkdf2Hasher()): Column<Hashed> =
  * [hasher], and leaving `null` values untouched.
  *
  * ```kotlin
- * val recoveryCodeHasher = BCryptHasher()
+ * val recoveryCodeHasher = Pbkdf2Hasher()
  *
  * object Users : IntIdTable() {
  *     val recoveryCode = text("recovery_code").nullable().hashed(recoveryCodeHasher)
@@ -105,7 +105,7 @@ fun Column<String>.hashed(hasher: Hasher = Pbkdf2Hasher()): Column<Hashed> =
  * already holds data stops the values written before the change from matching.
  *
  * @param hasher [Hasher] responsible for hashing values and for verifying them against stored hashes. Defaults
- * to [BCryptHasher], the provided algorithm that needs nothing beyond `exposed-crypt` itself.
+ * to [Pbkdf2Hasher], the pure-KMP algorithm built into `exposed-crypt`.
  * @return A new nullable column holding [Hashed] values.
  */
 @JvmName("hashedNullable")

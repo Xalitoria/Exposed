@@ -1,5 +1,7 @@
 package org.jetbrains.exposed.v1.driver
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.first as flowFirst
@@ -7,22 +9,27 @@ import kotlinx.coroutines.flow.firstOrNull as flowFirstOrNull
 import kotlinx.coroutines.flow.single as flowSingle
 import kotlinx.coroutines.flow.singleOrNull as flowSingleOrNull
 import kotlinx.coroutines.flow.toList as flowToList
+import kotlinx.coroutines.withContext
 import org.jetbrains.exposed.v1.core.AbstractQuery
 import org.jetbrains.exposed.v1.core.ColumnSet
 import org.jetbrains.exposed.v1.core.Expression
 import org.jetbrains.exposed.v1.core.FieldSet
 import org.jetbrains.exposed.v1.core.InternalApi
 import org.jetbrains.exposed.v1.core.Op
+import org.jetbrains.exposed.v1.core.QueryBuilder
 import org.jetbrains.exposed.v1.core.ResultRow
 import org.jetbrains.exposed.v1.core.Slice
 import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.or
-import org.jetbrains.exposed.v1.core.targetTables
-import org.jetbrains.exposed.v1.core.vendors.ForUpdateOption
 import org.jetbrains.exposed.v1.core.statements.StatementContext
 import org.jetbrains.exposed.v1.core.statements.api.ResultApi
+import org.jetbrains.exposed.v1.core.statements.api.RowApi
+import org.jetbrains.exposed.v1.core.targetTables
+import org.jetbrains.exposed.v1.core.transactions.withThreadLocalTransaction
+import org.jetbrains.exposed.v1.core.vendors.ForUpdateOption
 import org.jetbrains.exposed.v1.exceptions.ExposedSQLException
+import org.jetbrains.exposed.v1.exceptions.UnsupportedByDialectException
 import kotlin.time.Clock
 
 /**
@@ -49,6 +56,7 @@ open class Query(
     }
 
     fun where(predicate: () -> Op<Boolean>): Query = apply {
+        check(where == null) { "WHERE clause is already defined. Use andWhere, orWhere, or adjustWhere instead." }
         where = predicate()
     }
 
@@ -69,10 +77,12 @@ open class Query(
     }
 
     fun limit(count: Int): Query = apply {
+        require(count >= 0) { "LIMIT count must be non-negative: $count" }
         limit = count
     }
 
     fun offset(start: Long): Query = apply {
+        require(start >= 0L) { "OFFSET must be non-negative: $start" }
         offset = start
     }
 
@@ -86,25 +96,64 @@ open class Query(
 
     @OptIn(InternalApi::class)
     override suspend fun collect(collector: FlowCollector<ResultRow>) {
-        val tx = currentKmpTransaction()
-        val sql = prepareSQL(tx, prepared = true)
-        val argsList = arguments().firstOrNull() ?: emptyList()
+        val tx = currentCoroutineKmpTransaction()
+        if (forUpdate != null && !tx.db.supportsSelectForUpdate) {
+            throw UnsupportedByDialectException(
+                "FOR UPDATE is not supported by ${tx.db.dialect.name}",
+                tx.db.dialect
+            )
+        }
+
+        val (sql, argsList) = withThreadLocalTransaction(tx) {
+            val qb = QueryBuilder(prepared = true)
+            val rendered = prepareSQL(qb)
+            rendered to qb.args
+        }
         val ctx = StatementContext(this, argsList)
         tx.logAndNotifyBefore(ctx)
 
-        val fieldIndex: Map<Expression<*>, Int> = set.realFields.toSet().mapIndexed { idx, expr -> expr to idx }.toMap()
+        val mapping = buildExpressionColumnMapping(set.realFields)
         val conn = tx.connection()
-        val stmt = conn.prepareStatement(sql, returnKeys = false)
+        val stmt = try {
+            conn.prepareStatement(sql, returnKeys = false)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            throw ExposedSQLException(t, listOf(ctx), tx)
+        }
+
         val start = Clock.System.now().toEpochMilliseconds()
         try {
-            stmt.fillParameters(argsList)
-            val result: ResultApi = stmt.executeQuery()
+            val result: ResultApi = try {
+                tx.queryTimeout?.let { stmt.queryTimeoutSeconds = it }
+                (fetchSize ?: tx.db.defaultFetchSize)?.let { stmt.fetchSize = it }
+                stmt.fillParameters(argsList)
+                tx.notifyStatementPrepared(stmt)
+                stmt.executeQuery()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                throw ExposedSQLException(t, listOf(ctx), tx)
+            }
+
             val elapsed = Clock.System.now().toEpochMilliseconds() - start
             tx.logAndNotifyAfter(listOf(ctx), stmt, elapsed)
+
             try {
-                result.mapRows { row ->
-                    ResultRow.create(row, fieldIndex)
-                }.collect { resultRow ->
+                // Keep collector.emit OUTSIDE SQL exception wrapping so AbortFlowException
+                // (from first/firstOrNull/empty/singleOrNull/take) and user exceptions propagate intact.
+                val mappedFlow = result.mapRows { row ->
+                    try {
+                        withThreadLocalTransaction(tx) {
+                            mapping.createResultRow(row)
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (t: Throwable) {
+                        throw ExposedSQLException(t, listOf(ctx), tx)
+                    }
+                }
+                mappedFlow.collect { resultRow ->
                     if (resultRow != null) {
                         collector.emit(resultRow)
                     }
@@ -112,41 +161,81 @@ open class Query(
             } finally {
                 result.close()
             }
-        } catch (t: Throwable) {
-            throw ExposedSQLException(t, listOf(ctx), tx)
         } finally {
-            stmt.close()
+            withContext(NonCancellable) {
+                runCatching { stmt.close() }
+            }
         }
     }
 
-    /** Returns the number of rows matching this query. */
+    /** Returns the number of rows matching this query (honoring DISTINCT, GROUP BY, HAVING, LIMIT, and OFFSET). */
+    @OptIn(InternalApi::class)
     suspend fun count(): Long {
-        val tx = currentKmpTransaction()
+        val tx = currentCoroutineKmpTransaction()
+        val needsSubquery = distinct || distinctOn != null || groupedByColumns.isNotEmpty() || limit != null || offset > 0L
         val countQuery = copy().apply {
-            count = true
+            forUpdate = null
+            if (!needsSubquery) {
+                count = true
+            } else if (limit == null && offset == 0L) {
+                (orderByExpressions as MutableList).clear()
+            }
         }
-        val sql = countQuery.prepareSQL(tx, prepared = true)
-        val argsList = countQuery.arguments().firstOrNull() ?: emptyList()
+
+        val (sql, argsList) = withThreadLocalTransaction(tx) {
+            val qb = QueryBuilder(prepared = true)
+            val innerSql = countQuery.prepareSQL(qb)
+            val finalSql = if (needsSubquery) {
+                "SELECT COUNT(*) FROM ($innerSql) AS _exposed_count_subquery"
+            } else {
+                innerSql
+            }
+            finalSql to qb.args
+        }
+        val ctx = StatementContext(countQuery, argsList)
+        tx.logAndNotifyBefore(ctx)
+
         val conn = tx.connection()
-        val stmt = conn.prepareStatement(sql, returnKeys = false)
+        val stmt = try {
+            conn.prepareStatement(sql, returnKeys = false)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            throw ExposedSQLException(t, listOf(ctx), tx)
+        }
+        val start = Clock.System.now().toEpochMilliseconds()
         return try {
+            tx.queryTimeout?.let { stmt.queryTimeoutSeconds = it }
             stmt.fillParameters(argsList)
+            tx.notifyStatementPrepared(stmt)
             val result = stmt.executeQuery()
+            val elapsed = Clock.System.now().toEpochMilliseconds() - start
+            tx.logAndNotifyAfter(listOf(ctx), stmt, elapsed)
             try {
                 val rows = result.mapRows { row -> row.getObject(1, Long::class) ?: 0L }.flowToList()
                 rows.firstOrNull() ?: 0L
             } finally {
                 result.close()
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (t: Throwable) {
-            throw ExposedSQLException(t, listOf(StatementContext(countQuery, argsList)), tx)
+            throw ExposedSQLException(t, listOf(ctx), tx)
         } finally {
-            stmt.close()
+            withContext(NonCancellable) {
+                runCatching { stmt.close() }
+            }
         }
     }
 
     /** Returns `true` if this query returns no rows. */
-    suspend fun empty(): Boolean = copy().apply { limit = 1 }.firstOrNull() == null
+    suspend fun empty(): Boolean {
+        if (limit == 0) return true
+        return copy().apply {
+            limit = 1
+            forUpdate = null
+        }.firstOrNull() == null
+    }
 
     /** Executes this query and collects all rows into a [List]. */
     suspend fun toList(): List<ResultRow> = (this as Flow<ResultRow>).flowToList()
@@ -162,4 +251,42 @@ open class Query(
 
     /** Executes this query and returns the first result row, or `null` if empty. */
     suspend fun firstOrNull(): ResultRow? = (this as Flow<ResultRow>).flowFirstOrNull()
+}
+
+/**
+ * Maps distinct selected/returned expressions to dense [ResultRow] slots alongside their exact 1-based SQL
+ * column positions, preventing column-shift bugs when expressions appear multiple times in a projection.
+ */
+internal class ExpressionColumnMapping(
+    val fieldIndex: Map<Expression<*>, Int>,
+    private val distinctExpressions: List<Expression<*>>,
+    private val sqlPositions: IntArray
+) {
+    @OptIn(InternalApi::class)
+    fun createResultRow(row: RowApi): ResultRow {
+        val values = linkedMapOf<Expression<*>, Any?>()
+        for (i in distinctExpressions.indices) {
+            val expr = distinctExpressions[i]
+            val sqlIndex = sqlPositions[i]
+            val raw = (expr as? org.jetbrains.exposed.v1.core.ExpressionWithColumnType<*>)
+                ?.columnType?.readObject(row, sqlIndex)
+                ?: row.getObject(sqlIndex)
+            values[expr] = raw
+        }
+        return ResultRow.createAndFillValues(values)
+    }
+}
+
+internal fun buildExpressionColumnMapping(expressions: List<Expression<*>>): ExpressionColumnMapping {
+    val fieldIndex = LinkedHashMap<Expression<*>, Int>(expressions.size)
+    val distinctExprs = ArrayList<Expression<*>>(expressions.size)
+    val sqlPositions = ArrayList<Int>(expressions.size)
+    expressions.forEachIndexed { idx, expr ->
+        if (expr !in fieldIndex) {
+            fieldIndex[expr] = distinctExprs.size
+            distinctExprs.add(expr)
+            sqlPositions.add(idx + 1)
+        }
+    }
+    return ExpressionColumnMapping(fieldIndex, distinctExprs, sqlPositions.toIntArray())
 }

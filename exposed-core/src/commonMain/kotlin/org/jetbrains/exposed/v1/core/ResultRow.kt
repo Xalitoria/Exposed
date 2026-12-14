@@ -95,8 +95,10 @@ class ResultRow private constructor(
 
         if (checkNullability) {
             if (rawValue == null && expression is Column<*> && expression.dbDefaultValue != null && !expression.columnType.nullable) {
+                val colIdentity = currentTransactionOrNull()?.fullIdentity(expression)
+                    ?: "${expression.table.tableName}.${expression.name}"
                 exposedLogger.warn(
-                    "Column ${currentTransaction().fullIdentity(expression)} is marked as not null, " +
+                    "Column $colIdentity is marked as not null, " +
                         "has default db value, but returns null. Possible have to re-read it from DB."
                 )
             }

@@ -212,7 +212,7 @@ internal open class MysqlFunctionProvider : FunctionProvider() {
         prepared: Boolean
     ): String {
         val insertStatement = super.insert(false, table, columns, expression, transaction)
-        return insertStatement.replace("INSERT", "REPLACE")
+        return insertStatement.replaceFirst("INSERT", "REPLACE")
     }
 
     private object CharColumnType : StringColumnType() {

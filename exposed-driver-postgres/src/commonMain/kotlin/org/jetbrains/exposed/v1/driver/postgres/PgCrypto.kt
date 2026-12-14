@@ -1,8 +1,9 @@
 package org.jetbrains.exposed.v1.driver.postgres
 
+import org.jetbrains.exposed.v1.core.InternalApi
+import org.jetbrains.exposed.v1.core.internal.platform.secureRandomBytes
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
-import kotlin.random.Random
 
 /**
  * Pure Kotlin Multiplatform cryptographic primitives (MD5, SHA-256, HMAC-SHA-256, PBKDF2-HMAC-SHA-256, SCRAM-SHA-256)
@@ -116,6 +117,7 @@ internal object PgCrypto {
 
     /** Computes PostgreSQL MD5 password response: `"md5" + md5(md5(password + user) + salt)`. */
     fun pgMd5Password(user: String, password: String, salt: ByteArray): String {
+        require(salt.size == 4) { "PostgreSQL MD5 salt must be 4 bytes, got ${salt.size}" }
         val inner = md5Hex((password + user).encodeToByteArray()).encodeToByteArray()
         val combined = ByteArray(inner.size + salt.size)
         inner.copyInto(combined, 0)
@@ -228,6 +230,7 @@ internal object PgCrypto {
     }
 
     fun pbkdf2HmacSha256(password: ByteArray, salt: ByteArray, iterations: Int): ByteArray {
+        require(iterations >= 1) { "PBKDF2 iterations must be >= 1, got $iterations" }
         val saltBlock = ByteArray(salt.size + 4)
         salt.copyInto(saltBlock, 0)
         saltBlock[salt.size + 3] = 1
@@ -247,6 +250,15 @@ internal object PgCrypto {
         return ByteArray(a.size) { i -> (a[i].toInt() xor b[i].toInt()).toByte() }
     }
 
+    fun constantTimeEquals(a: ByteArray, b: ByteArray): Boolean {
+        if (a.size != b.size) return false
+        var diff = 0
+        for (i in a.indices) {
+            diff = diff or (a[i].toInt() xor b[i].toInt())
+        }
+        return diff == 0
+    }
+
     fun toHex(bytes: ByteArray): String {
         val hex = "0123456789abcdef"
         val out = CharArray(bytes.size * 2)
@@ -262,13 +274,18 @@ internal object PgCrypto {
 /**
  * Pure Kotlin Multiplatform SCRAM-SHA-256 client authentication state machine (RFC 5802 / RFC 7677).
  */
-@OptIn(ExperimentalEncodingApi::class)
+@OptIn(ExperimentalEncodingApi::class, InternalApi::class)
 internal class ScramSha256Client(
     private val user: String,
     private val password: String,
     nonceOverride: String? = null
 ) {
-    private val clientNonce: String = nonceOverride ?: Base64.encode(Random.nextBytes(18))
+    companion object {
+        internal const val MIN_ITERATIONS = 4096
+        internal const val MAX_ITERATIONS = 1_000_000
+    }
+
+    private val clientNonce: String = nonceOverride ?: Base64.encode(secureRandomBytes(18))
     private val gs2Header = "n,,"
     private val clientFirstBare = "n=${escapeUsername(user)},r=$clientNonce"
     private var expectedServerSignature: ByteArray? = null
@@ -277,44 +294,78 @@ internal class ScramSha256Client(
 
     fun processServerFirstAndBuildClientFinal(serverFirstMessage: String): String {
         val attrs = parseAttributes(serverFirstMessage)
+        if ("m" in attrs) {
+            error("Unsupported SCRAM mandatory extension: ${attrs["m"]}")
+        }
         val serverNonce = attrs["r"] ?: error("SCRAM server-first missing nonce (r)")
-        require(serverNonce.startsWith(clientNonce)) { "SCRAM server nonce does not start with client nonce" }
+        require(serverNonce.startsWith(clientNonce) && serverNonce.length > clientNonce.length) {
+            "SCRAM server nonce must extend client nonce with server entropy"
+        }
         val saltBase64 = attrs["s"] ?: error("SCRAM server-first missing salt (s)")
         val iterations = attrs["i"]?.toIntOrNull() ?: error("SCRAM server-first missing iteration count (i)")
+        require(iterations in MIN_ITERATIONS..MAX_ITERATIONS) {
+            "SCRAM iteration count $iterations out of safe bounds ($MIN_ITERATIONS..$MAX_ITERATIONS)"
+        }
 
         val salt = Base64.decode(saltBase64)
-        val saltedPassword = PgCrypto.pbkdf2HmacSha256(password.encodeToByteArray(), salt, iterations)
+        require(salt.isNotEmpty()) { "SCRAM server-first salt must not be empty" }
+
+        val passwordBytes = password.encodeToByteArray()
+        val saltedPassword = PgCrypto.pbkdf2HmacSha256(passwordBytes, salt, iterations)
         val clientKey = PgCrypto.hmacSha256(saltedPassword, "Client Key".encodeToByteArray())
         val storedKey = PgCrypto.sha256(clientKey)
-
-        val channelBinding = Base64.encode(gs2Header.encodeToByteArray())
-        val clientFinalWithoutProof = "c=$channelBinding,r=$serverNonce"
-        val authMessage = "$clientFirstBare,$serverFirstMessage,$clientFinalWithoutProof"
-        val clientSignature = PgCrypto.hmacSha256(storedKey, authMessage.encodeToByteArray())
-        val clientProof = PgCrypto.xorBytes(clientKey, clientSignature)
-
         val serverKey = PgCrypto.hmacSha256(saltedPassword, "Server Key".encodeToByteArray())
-        expectedServerSignature = PgCrypto.hmacSha256(serverKey, authMessage.encodeToByteArray())
 
-        return "$clientFinalWithoutProof,p=${Base64.encode(clientProof)}"
+        try {
+            val channelBinding = Base64.encode(gs2Header.encodeToByteArray())
+            val clientFinalWithoutProof = "c=$channelBinding,r=$serverNonce"
+            val authMessage = "$clientFirstBare,$serverFirstMessage,$clientFinalWithoutProof"
+            val authMessageBytes = authMessage.encodeToByteArray()
+            val clientSignature = PgCrypto.hmacSha256(storedKey, authMessageBytes)
+            val clientProof = PgCrypto.xorBytes(clientKey, clientSignature)
+            expectedServerSignature = PgCrypto.hmacSha256(serverKey, authMessageBytes)
+            return "$clientFinalWithoutProof,p=${Base64.encode(clientProof)}"
+        } finally {
+            passwordBytes.fill(0)
+            saltedPassword.fill(0)
+            clientKey.fill(0)
+            storedKey.fill(0)
+            serverKey.fill(0)
+        }
     }
 
     fun verifyServerFinal(serverFinalMessage: String) {
-        val attrs = parseAttributes(serverFinalMessage)
-        attrs["e"]?.let { error("SCRAM authentication error from server: $it") }
-        val serverSigBase64 = attrs["v"] ?: error("SCRAM server-final missing verifier (v)")
-        val serverSig = Base64.decode(serverSigBase64)
         val expected = expectedServerSignature ?: error("SCRAM state error: missing expected signature")
-        require(serverSig.contentEquals(expected)) { "SCRAM server signature verification failed" }
+        try {
+            val attrs = parseAttributes(serverFinalMessage)
+            if ("m" in attrs) {
+                error("Unsupported SCRAM mandatory extension: ${attrs["m"]}")
+            }
+            attrs["e"]?.let { error("SCRAM authentication error from server: $it") }
+            val serverSigBase64 = attrs["v"] ?: error("SCRAM server-final missing verifier (v)")
+            val serverSig = Base64.decode(serverSigBase64)
+            require(PgCrypto.constantTimeEquals(serverSig, expected)) {
+                "SCRAM server signature verification failed"
+            }
+        } finally {
+            expected.fill(0)
+            expectedServerSignature = null
+        }
     }
 
     private fun escapeUsername(name: String): String =
         name.replace("=", "=3D").replace(",", "=2C")
 
-    private fun parseAttributes(msg: String): Map<String, String> =
-        msg.split(',').associate { part ->
+    private fun parseAttributes(msg: String): Map<String, String> {
+        require(msg.isNotEmpty()) { "Empty SCRAM message" }
+        val result = LinkedHashMap<String, String>()
+        for (part in msg.split(',')) {
             val eq = part.indexOf('=')
-            require(eq > 0) { "Malformed SCRAM attribute: $part" }
-            part.substring(0, eq) to part.substring(eq + 1)
+            require(eq == 1) { "Malformed SCRAM attribute: '$part'" }
+            val key = part.substring(0, 1)
+            require(key !in result) { "Duplicate SCRAM attribute '$key'" }
+            result[key] = part.substring(2)
         }
+        return result
+    }
 }

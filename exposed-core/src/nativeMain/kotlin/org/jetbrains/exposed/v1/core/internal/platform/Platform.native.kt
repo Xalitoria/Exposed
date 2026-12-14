@@ -1,3 +1,8 @@
+@file:OptIn(
+    kotlin.experimental.ExperimentalNativeApi::class,
+    org.jetbrains.exposed.v1.core.InternalApi::class
+)
+
 package org.jetbrains.exposed.v1.core.internal.platform
 
 import kotlinx.coroutines.CoroutineDispatcher
@@ -5,34 +10,39 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import org.jetbrains.exposed.v1.core.InternalApi
 import org.jetbrains.exposed.v1.core.Transaction
-import kotlin.concurrent.atomics.AtomicInt
 import kotlin.concurrent.atomics.AtomicLong
 import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
+import kotlin.native.ref.WeakReference
 
 @InternalApi
 actual val PlatformIoDispatcher: CoroutineDispatcher = Dispatchers.IO
 
+private class ThreadLocalSlot(
+    val owner: WeakReference<Any>,
+    var value: Any?
+)
+
 @kotlin.native.concurrent.ThreadLocal
 private object NativeThreadLocalRegistry {
-    val values = HashMap<Long, Any?>()
+    val slots = HashMap<Long, ThreadLocalSlot>()
+    var opsSinceExpunge: Int = 0
+
+    fun expungeStaleIfNeeded() {
+        opsSinceExpunge++
+        if (opsSinceExpunge >= 64) {
+            opsSinceExpunge = 0
+            val iter = slots.entries.iterator()
+            while (iter.hasNext()) {
+                if (iter.next().value.owner.get() == null) {
+                    iter.remove()
+                }
+            }
+        }
+    }
 }
 
 private val nextThreadLocalId = AtomicLong(1L)
-
-@InternalApi
-actual class PlatformLock actual constructor() {
-    private val state = AtomicInt(0)
-
-    actual fun lock() {
-        while (!state.compareAndSet(0, 1)) {
-            // Spin until lock is released
-        }
-    }
-
-    actual fun unlock() {
-        state.store(0)
-    }
-}
 
 @InternalApi
 actual class ConcurrentMap<K : Any, V : Any> actual constructor() : MutableMap<K, V> {
@@ -59,9 +69,99 @@ actual class ConcurrentMap<K : Any, V : Any> actual constructor() : MutableMap<K
         }
     }
 
-    override val keys: MutableSet<K> get() = lock.withLock { map.keys.toMutableSet() }
-    override val values: MutableCollection<V> get() = lock.withLock { map.values.toMutableList() }
-    override val entries: MutableSet<MutableMap.MutableEntry<K, V>> get() = lock.withLock { map.entries.toMutableSet() }
+    private inner class SnapshotEntry(
+        override val key: K,
+        private var cachedValue: V
+    ) : MutableMap.MutableEntry<K, V> {
+        override val value: V get() = cachedValue
+        override fun setValue(newValue: V): V {
+            val prev = lock.withLock { map.put(key, newValue) } ?: cachedValue
+            cachedValue = newValue
+            return prev
+        }
+        override fun equals(other: Any?): Boolean =
+            other is Map.Entry<*, *> && other.key == key && other.value == cachedValue
+        override fun hashCode(): Int = key.hashCode() xor cachedValue.hashCode()
+        override fun toString(): String = "$key=$cachedValue"
+    }
+
+    override val keys: MutableSet<K>
+        get() = object : AbstractMutableSet<K>() {
+            override val size: Int get() = this@ConcurrentMap.size
+            override fun add(element: K): Boolean = throw UnsupportedOperationException()
+            override fun contains(element: K): Boolean = containsKey(element)
+            override fun remove(element: K): Boolean = this@ConcurrentMap.remove(element) != null
+            override fun clear() = this@ConcurrentMap.clear()
+            override fun iterator(): MutableIterator<K> {
+                val snapshot = lock.withLock { map.keys.toList() }.iterator()
+                return object : MutableIterator<K> {
+                    private var last: K? = null
+                    override fun hasNext(): Boolean = snapshot.hasNext()
+                    override fun next(): K = snapshot.next().also { last = it }
+                    override fun remove() {
+                        val k = last ?: throw IllegalStateException()
+                        this@ConcurrentMap.remove(k)
+                        last = null
+                    }
+                }
+            }
+        }
+
+    override val values: MutableCollection<V>
+        get() = object : AbstractMutableCollection<V>() {
+            override val size: Int get() = this@ConcurrentMap.size
+            override fun add(element: V): Boolean = throw UnsupportedOperationException()
+            override fun contains(element: V): Boolean = containsValue(element)
+            override fun clear() = this@ConcurrentMap.clear()
+            override fun iterator(): MutableIterator<V> {
+                val snapshot = lock.withLock { map.entries.map { it.key to it.value } }.iterator()
+                return object : MutableIterator<V> {
+                    private var lastKey: K? = null
+                    override fun hasNext(): Boolean = snapshot.hasNext()
+                    override fun next(): V = snapshot.next().let { (k, v) ->
+                        lastKey = k
+                        v
+                    }
+                    override fun remove() {
+                        val k = lastKey ?: throw IllegalStateException()
+                        this@ConcurrentMap.remove(k)
+                        lastKey = null
+                    }
+                }
+            }
+        }
+
+    override val entries: MutableSet<MutableMap.MutableEntry<K, V>>
+        get() = object : AbstractMutableSet<MutableMap.MutableEntry<K, V>>() {
+            override val size: Int get() = this@ConcurrentMap.size
+            override fun add(element: MutableMap.MutableEntry<K, V>): Boolean = throw UnsupportedOperationException()
+            override fun contains(element: MutableMap.MutableEntry<K, V>): Boolean =
+                lock.withLock { map[element.key] == element.value && map.containsKey(element.key) }
+            override fun remove(element: MutableMap.MutableEntry<K, V>): Boolean = lock.withLock {
+                if (map.containsKey(element.key) && map[element.key] == element.value) {
+                    map.remove(element.key)
+                    true
+                } else {
+                    false
+                }
+            }
+            override fun clear() = this@ConcurrentMap.clear()
+            override fun iterator(): MutableIterator<MutableMap.MutableEntry<K, V>> {
+                val snapshot = lock.withLock {
+                    map.entries.map { (k, v) -> SnapshotEntry(k, v) }
+                }.iterator()
+                return object : MutableIterator<MutableMap.MutableEntry<K, V>> {
+                    private var last: SnapshotEntry? = null
+                    override fun hasNext(): Boolean = snapshot.hasNext()
+                    override fun next(): MutableMap.MutableEntry<K, V> = snapshot.next().also { last = it }
+                    override fun remove() {
+                        val e = last ?: throw IllegalStateException()
+                        this@ConcurrentMap.remove(e.key)
+                        last = null
+                    }
+                }
+            }
+        }
 }
 
 @InternalApi
@@ -86,20 +186,30 @@ actual class ConcurrentDeque<T : Any> actual constructor() : Iterable<T> {
 @InternalApi
 actual class PlatformThreadLocal<T : Any> actual constructor() {
     private val id = nextThreadLocalId.fetchAndAdd(1L)
+    private val weakSelf: WeakReference<Any> = WeakReference(this)
 
     @Suppress("UNCHECKED_CAST")
-    actual fun get(): T? = NativeThreadLocalRegistry.values[id] as T?
+    actual fun get(): T? {
+        val slot = NativeThreadLocalRegistry.slots[id] ?: return null
+        if (slot.owner.get() !== this) {
+            NativeThreadLocalRegistry.slots.remove(id)
+            return null
+        }
+        return slot.value as T?
+    }
 
     actual fun set(value: T?) {
+        NativeThreadLocalRegistry.expungeStaleIfNeeded()
         if (value == null) {
-            NativeThreadLocalRegistry.values.remove(id)
+            NativeThreadLocalRegistry.slots.remove(id)
         } else {
-            NativeThreadLocalRegistry.values[id] = value
+            NativeThreadLocalRegistry.slots[id] = ThreadLocalSlot(weakSelf, value)
         }
     }
 
     actual fun remove() {
-        NativeThreadLocalRegistry.values.remove(id)
+        NativeThreadLocalRegistry.slots.remove(id)
+        NativeThreadLocalRegistry.expungeStaleIfNeeded()
     }
 }
 
@@ -107,3 +217,9 @@ actual class PlatformThreadLocal<T : Any> actual constructor() {
 actual class TransactionContextElement actual constructor(
     actual val transaction: Transaction
 ) : AbstractCoroutineContextElement(TransactionContextElementKey)
+
+@InternalApi
+actual fun transactionCoroutineContext(
+    transaction: Transaction,
+    parentContext: CoroutineContext
+): CoroutineContext = nonJvmTransactionCoroutineContext(transaction, parentContext)

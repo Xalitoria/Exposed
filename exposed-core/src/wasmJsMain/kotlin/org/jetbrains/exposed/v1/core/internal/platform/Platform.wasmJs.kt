@@ -1,3 +1,5 @@
+@file:OptIn(kotlin.js.ExperimentalWasmJsInterop::class)
+
 package org.jetbrains.exposed.v1.core.internal.platform
 
 import kotlinx.coroutines.CoroutineDispatcher
@@ -5,9 +7,34 @@ import kotlinx.coroutines.Dispatchers
 import org.jetbrains.exposed.v1.core.InternalApi
 import org.jetbrains.exposed.v1.core.Transaction
 import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
+import kotlin.js.JsAny
+import kotlin.js.js
+
+private fun wasmJsCryptoRandomBytes(len: Int): JsAny =
+    js("(() => { const a = new Uint8Array(len); globalThis.crypto.getRandomValues(a); return a; })()")
+
+private fun wasmJsUint8Get(arr: JsAny, i: Int): Int = js("arr[i]")
 
 @InternalApi
 actual val PlatformIoDispatcher: CoroutineDispatcher = Dispatchers.Default
+
+@InternalApi
+actual fun secureRandomBytes(size: Int): ByteArray {
+    require(size >= 0) { "size must be non-negative: $size" }
+    if (size == 0) return ByteArray(0)
+    val out = ByteArray(size)
+    var offset = 0
+    while (offset < size) {
+        val chunkLen = minOf(65536, size - offset)
+        val arr = wasmJsCryptoRandomBytes(chunkLen)
+        for (i in 0 until chunkLen) {
+            out[offset + i] = wasmJsUint8Get(arr, i).toByte()
+        }
+        offset += chunkLen
+    }
+    return out
+}
 
 @InternalApi
 actual class PlatformLock actual constructor() {
@@ -65,3 +92,9 @@ actual class PlatformThreadLocal<T : Any> actual constructor() {
 actual class TransactionContextElement actual constructor(
     actual val transaction: Transaction
 ) : AbstractCoroutineContextElement(TransactionContextElementKey)
+
+@InternalApi
+actual fun transactionCoroutineContext(
+    transaction: Transaction,
+    parentContext: CoroutineContext
+): CoroutineContext = nonJvmTransactionCoroutineContext(transaction, parentContext)

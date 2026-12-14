@@ -11,6 +11,7 @@ import org.jetbrains.exposed.v1.core.datetime.OffsetDateTime
 import org.jetbrains.exposed.v1.core.vendors.H2Dialect
 import org.jetbrains.exposed.v1.core.vendors.MariaDBDialect
 import org.jetbrains.exposed.v1.core.vendors.MysqlDialect
+import org.jetbrains.exposed.v1.core.vendors.PostgreSQLDialect
 import org.jetbrains.exposed.v1.core.vendors.SQLServerDialect
 import org.jetbrains.exposed.v1.core.vendors.currentDialect
 import org.jetbrains.exposed.v1.core.vendors.h2Mode
@@ -18,25 +19,47 @@ import kotlin.jvm.JvmName
 import kotlin.time.Duration
 import kotlin.time.Instant
 
-internal class DateInternal(val expr: Expression<*>) : Function<LocalDate>(KotlinLocalDateColumnType.INSTANCE) {
+private fun nullableIntColumnType(): IColumnType<Int> = IntegerColumnType().apply { nullable = true }
+private fun nullableDateColumnType(): IColumnType<LocalDate> = KotlinLocalDateColumnType().apply { nullable = true }
+private fun nullableTimeColumnType(): IColumnType<LocalTime> = KotlinLocalTimeColumnType().apply { nullable = true }
+
+internal class DateInternal<R : LocalDate?>(
+    val expr: Expression<*>,
+    columnType: IColumnType<R & Any>
+) : Function<R>(columnType) {
     override fun toQueryBuilder(queryBuilder: QueryBuilder) = queryBuilder {
         currentDialect.functionProvider.date(expr, queryBuilder)
     }
 }
 
 @JvmName("LocalDateDateFunction")
-fun <T : LocalDate?> Date(expr: Expression<T>): Function<LocalDate> = DateInternal(expr)
+fun Date(expr: Expression<LocalDate>): Function<LocalDate> = DateInternal(expr, KotlinLocalDateColumnType.INSTANCE)
+
+@JvmName("NullableLocalDateDateFunction")
+fun Date(expr: Expression<LocalDate?>): Function<LocalDate?> = DateInternal(expr, nullableDateColumnType())
 
 @JvmName("LocalDateTimeDateFunction")
-fun <T : LocalDateTime?> Date(expr: Expression<T>): Function<LocalDate> = DateInternal(expr)
+fun Date(expr: Expression<LocalDateTime>): Function<LocalDate> = DateInternal(expr, KotlinLocalDateColumnType.INSTANCE)
+
+@JvmName("NullableLocalDateTimeDateFunction")
+fun Date(expr: Expression<LocalDateTime?>): Function<LocalDate?> = DateInternal(expr, nullableDateColumnType())
 
 @JvmName("InstantDateFunction")
-fun <T : Instant?> Date(expr: Expression<T>): Function<LocalDate> = DateInternal(expr)
+fun Date(expr: Expression<Instant>): Function<LocalDate> = DateInternal(expr, KotlinLocalDateColumnType.INSTANCE)
+
+@JvmName("NullableInstantDateFunction")
+fun Date(expr: Expression<Instant?>): Function<LocalDate?> = DateInternal(expr, nullableDateColumnType())
 
 @JvmName("OffsetDateTimeDateFunction")
-fun <T : OffsetDateTime?> Date(expr: Expression<T>): Function<LocalDate> = DateInternal(expr)
+fun Date(expr: Expression<OffsetDateTime>): Function<LocalDate> = DateInternal(expr, KotlinLocalDateColumnType.INSTANCE)
 
-internal class TimeInternal(val expr: Expression<*>) : Function<LocalTime>(KotlinLocalTimeColumnType.INSTANCE) {
+@JvmName("NullableOffsetDateTimeDateFunction")
+fun Date(expr: Expression<OffsetDateTime?>): Function<LocalDate?> = DateInternal(expr, nullableDateColumnType())
+
+internal class TimeInternal<R : LocalTime?>(
+    val expr: Expression<*>,
+    columnType: IColumnType<R & Any>
+) : Function<R>(columnType) {
     override fun toQueryBuilder(queryBuilder: QueryBuilder) = queryBuilder {
         val dialect = currentDialect
         val functionProvider = when (dialect.h2Mode) {
@@ -49,16 +72,28 @@ internal class TimeInternal(val expr: Expression<*>) : Function<LocalTime>(Kotli
 }
 
 @JvmName("LocalDateTimeFunction")
-fun <T : LocalDate?> Time(expr: Expression<T>): Function<LocalTime> = TimeInternal(expr)
+fun Time(expr: Expression<LocalDate>): Function<LocalTime> = TimeInternal(expr, KotlinLocalTimeColumnType.INSTANCE)
+
+@JvmName("NullableLocalDateTimeFunction")
+fun Time(expr: Expression<LocalDate?>): Function<LocalTime?> = TimeInternal(expr, nullableTimeColumnType())
 
 @JvmName("LocalDateTimeTimeFunction")
-fun <T : LocalDateTime?> Time(expr: Expression<T>): Function<LocalTime> = TimeInternal(expr)
+fun Time(expr: Expression<LocalDateTime>): Function<LocalTime> = TimeInternal(expr, KotlinLocalTimeColumnType.INSTANCE)
+
+@JvmName("NullableLocalDateTimeTimeFunction")
+fun Time(expr: Expression<LocalDateTime?>): Function<LocalTime?> = TimeInternal(expr, nullableTimeColumnType())
 
 @JvmName("InstantTimeFunction")
-fun <T : Instant?> Time(expr: Expression<T>): Function<LocalTime> = TimeInternal(expr)
+fun Time(expr: Expression<Instant>): Function<LocalTime> = TimeInternal(expr, KotlinLocalTimeColumnType.INSTANCE)
+
+@JvmName("NullableInstantTimeFunction")
+fun Time(expr: Expression<Instant?>): Function<LocalTime?> = TimeInternal(expr, nullableTimeColumnType())
 
 @JvmName("OffsetDateTimeTimeFunction")
-fun <T : OffsetDateTime?> Time(expr: Expression<T>): Function<LocalTime> = TimeInternal(expr)
+fun Time(expr: Expression<OffsetDateTime>): Function<LocalTime> = TimeInternal(expr, KotlinLocalTimeColumnType.INSTANCE)
+
+@JvmName("NullableOffsetDateTimeTimeFunction")
+fun Time(expr: Expression<OffsetDateTime?>): Function<LocalTime?> = TimeInternal(expr, nullableTimeColumnType())
 
 sealed class CurrentTimestampBase<T>(columnType: IColumnType<T & Any>) : Function<T>(columnType) {
     override fun toQueryBuilder(queryBuilder: QueryBuilder) = queryBuilder {
@@ -69,7 +104,16 @@ sealed class CurrentTimestampBase<T>(columnType: IColumnType<T & Any>) : Functio
     }
 }
 
-object CurrentDateTime : CurrentTimestampBase<LocalDateTime>(KotlinLocalDateTimeColumnType.INSTANCE)
+object CurrentDateTime : CurrentTimestampBase<LocalDateTime>(KotlinLocalDateTimeColumnType.INSTANCE) {
+    override fun toQueryBuilder(queryBuilder: QueryBuilder) = queryBuilder {
+        +when {
+            currentDialect is PostgreSQLDialect -> "LOCALTIMESTAMP"
+            (currentDialect as? MysqlDialect)?.isFractionDateTimeSupported() == true -> "CURRENT_TIMESTAMP(6)"
+            else -> "CURRENT_TIMESTAMP"
+        }
+    }
+}
+
 object CurrentTimestamp : CurrentTimestampBase<Instant>(KotlinInstantColumnType.INSTANCE)
 object CurrentTimestampWithTimeZone : CurrentTimestampBase<OffsetDateTime>(KotlinOffsetDateTimeColumnType.INSTANCE)
 
@@ -84,7 +128,10 @@ object CurrentDate : Function<LocalDate>(KotlinLocalDateColumnType.INSTANCE) {
     }
 }
 
-class YearInternal(val expr: Expression<*>) : Function<Int>(IntegerColumnType()) {
+class YearInternal<R : Int?>(
+    val expr: Expression<*>,
+    columnType: IColumnType<R & Any>
+) : Function<R>(columnType) {
     override fun toQueryBuilder(queryBuilder: QueryBuilder) = queryBuilder {
         val dialect = currentDialect
         val functionProvider = when (dialect.h2Mode) {
@@ -96,18 +143,33 @@ class YearInternal(val expr: Expression<*>) : Function<Int>(IntegerColumnType())
 }
 
 @JvmName("LocalDateYearFunction")
-fun <T : LocalDate?> Year(expr: Expression<T>): Function<Int> = YearInternal(expr)
+fun Year(expr: Expression<LocalDate>): Function<Int> = YearInternal(expr, IntegerColumnType())
+
+@JvmName("NullableLocalDateYearFunction")
+fun Year(expr: Expression<LocalDate?>): Function<Int?> = YearInternal(expr, nullableIntColumnType())
 
 @JvmName("LocalDateTimeYearFunction")
-fun <T : LocalDateTime?> Year(expr: Expression<T>): Function<Int> = YearInternal(expr)
+fun Year(expr: Expression<LocalDateTime>): Function<Int> = YearInternal(expr, IntegerColumnType())
+
+@JvmName("NullableLocalDateTimeYearFunction")
+fun Year(expr: Expression<LocalDateTime?>): Function<Int?> = YearInternal(expr, nullableIntColumnType())
 
 @JvmName("InstantYearFunction")
-fun <T : Instant?> Year(expr: Expression<T>): Function<Int> = YearInternal(expr)
+fun Year(expr: Expression<Instant>): Function<Int> = YearInternal(expr, IntegerColumnType())
+
+@JvmName("NullableInstantYearFunction")
+fun Year(expr: Expression<Instant?>): Function<Int?> = YearInternal(expr, nullableIntColumnType())
 
 @JvmName("OffsetDateTimeYearFunction")
-fun <T : OffsetDateTime?> Year(expr: Expression<T>): Function<Int> = YearInternal(expr)
+fun Year(expr: Expression<OffsetDateTime>): Function<Int> = YearInternal(expr, IntegerColumnType())
 
-internal class MonthInternal(val expr: Expression<*>) : Function<Int>(IntegerColumnType()) {
+@JvmName("NullableOffsetDateTimeYearFunction")
+fun Year(expr: Expression<OffsetDateTime?>): Function<Int?> = YearInternal(expr, nullableIntColumnType())
+
+internal class MonthInternal<R : Int?>(
+    val expr: Expression<*>,
+    columnType: IColumnType<R & Any>
+) : Function<R>(columnType) {
     override fun toQueryBuilder(queryBuilder: QueryBuilder) = queryBuilder {
         val dialect = currentDialect
         val functionProvider = when (dialect.h2Mode) {
@@ -119,18 +181,33 @@ internal class MonthInternal(val expr: Expression<*>) : Function<Int>(IntegerCol
 }
 
 @JvmName("LocalDateMonthFunction")
-fun <T : LocalDate?> Month(expr: Expression<T>): Function<Int> = MonthInternal(expr)
+fun Month(expr: Expression<LocalDate>): Function<Int> = MonthInternal(expr, IntegerColumnType())
+
+@JvmName("NullableLocalDateMonthFunction")
+fun Month(expr: Expression<LocalDate?>): Function<Int?> = MonthInternal(expr, nullableIntColumnType())
 
 @JvmName("LocalDateTimeMonthFunction")
-fun <T : LocalDateTime?> Month(expr: Expression<T>): Function<Int> = MonthInternal(expr)
+fun Month(expr: Expression<LocalDateTime>): Function<Int> = MonthInternal(expr, IntegerColumnType())
+
+@JvmName("NullableLocalDateTimeMonthFunction")
+fun Month(expr: Expression<LocalDateTime?>): Function<Int?> = MonthInternal(expr, nullableIntColumnType())
 
 @JvmName("InstantMonthFunction")
-fun <T : Instant?> Month(expr: Expression<T>): Function<Int> = MonthInternal(expr)
+fun Month(expr: Expression<Instant>): Function<Int> = MonthInternal(expr, IntegerColumnType())
+
+@JvmName("NullableInstantMonthFunction")
+fun Month(expr: Expression<Instant?>): Function<Int?> = MonthInternal(expr, nullableIntColumnType())
 
 @JvmName("OffsetDateTimeMonthFunction")
-fun <T : OffsetDateTime?> Month(expr: Expression<T>): Function<Int> = MonthInternal(expr)
+fun Month(expr: Expression<OffsetDateTime>): Function<Int> = MonthInternal(expr, IntegerColumnType())
 
-internal class DayInternal(val expr: Expression<*>) : Function<Int>(IntegerColumnType()) {
+@JvmName("NullableOffsetDateTimeMonthFunction")
+fun Month(expr: Expression<OffsetDateTime?>): Function<Int?> = MonthInternal(expr, nullableIntColumnType())
+
+internal class DayInternal<R : Int?>(
+    val expr: Expression<*>,
+    columnType: IColumnType<R & Any>
+) : Function<R>(columnType) {
     override fun toQueryBuilder(queryBuilder: QueryBuilder) = queryBuilder {
         val dialect = currentDialect
         val functionProvider = when (dialect.h2Mode) {
@@ -142,18 +219,33 @@ internal class DayInternal(val expr: Expression<*>) : Function<Int>(IntegerColum
 }
 
 @JvmName("LocalDateDayFunction")
-fun <T : LocalDate?> Day(expr: Expression<T>): Function<Int> = DayInternal(expr)
+fun Day(expr: Expression<LocalDate>): Function<Int> = DayInternal(expr, IntegerColumnType())
+
+@JvmName("NullableLocalDateDayFunction")
+fun Day(expr: Expression<LocalDate?>): Function<Int?> = DayInternal(expr, nullableIntColumnType())
 
 @JvmName("LocalDateTimeDayFunction")
-fun <T : LocalDateTime?> Day(expr: Expression<T>): Function<Int> = DayInternal(expr)
+fun Day(expr: Expression<LocalDateTime>): Function<Int> = DayInternal(expr, IntegerColumnType())
+
+@JvmName("NullableLocalDateTimeDayFunction")
+fun Day(expr: Expression<LocalDateTime?>): Function<Int?> = DayInternal(expr, nullableIntColumnType())
 
 @JvmName("InstantDayFunction")
-fun <T : Instant?> Day(expr: Expression<T>): Function<Int> = DayInternal(expr)
+fun Day(expr: Expression<Instant>): Function<Int> = DayInternal(expr, IntegerColumnType())
+
+@JvmName("NullableInstantDayFunction")
+fun Day(expr: Expression<Instant?>): Function<Int?> = DayInternal(expr, nullableIntColumnType())
 
 @JvmName("OffsetDateTimeDayFunction")
-fun <T : OffsetDateTime?> Day(expr: Expression<T>): Function<Int> = DayInternal(expr)
+fun Day(expr: Expression<OffsetDateTime>): Function<Int> = DayInternal(expr, IntegerColumnType())
 
-internal class HourInternal(val expr: Expression<*>) : Function<Int>(IntegerColumnType()) {
+@JvmName("NullableOffsetDateTimeDayFunction")
+fun Day(expr: Expression<OffsetDateTime?>): Function<Int?> = DayInternal(expr, nullableIntColumnType())
+
+internal class HourInternal<R : Int?>(
+    val expr: Expression<*>,
+    columnType: IColumnType<R & Any>
+) : Function<R>(columnType) {
     override fun toQueryBuilder(queryBuilder: QueryBuilder) = queryBuilder {
         val dialect = currentDialect
         val functionProvider = when (dialect.h2Mode) {
@@ -164,19 +256,40 @@ internal class HourInternal(val expr: Expression<*>) : Function<Int>(IntegerColu
     }
 }
 
+@JvmName("LocalTimeHourFunction")
+fun Hour(expr: Expression<LocalTime>): Function<Int> = HourInternal(expr, IntegerColumnType())
+
+@JvmName("NullableLocalTimeHourFunction")
+fun Hour(expr: Expression<LocalTime?>): Function<Int?> = HourInternal(expr, nullableIntColumnType())
+
 @JvmName("LocalDateHourFunction")
-fun <T : LocalDate?> Hour(expr: Expression<T>): Function<Int> = HourInternal(expr)
+fun Hour(expr: Expression<LocalDate>): Function<Int> = HourInternal(expr, IntegerColumnType())
+
+@JvmName("NullableLocalDateHourFunction")
+fun Hour(expr: Expression<LocalDate?>): Function<Int?> = HourInternal(expr, nullableIntColumnType())
 
 @JvmName("LocalDateTimeHourFunction")
-fun <T : LocalDateTime?> Hour(expr: Expression<T>): Function<Int> = HourInternal(expr)
+fun Hour(expr: Expression<LocalDateTime>): Function<Int> = HourInternal(expr, IntegerColumnType())
+
+@JvmName("NullableLocalDateTimeHourFunction")
+fun Hour(expr: Expression<LocalDateTime?>): Function<Int?> = HourInternal(expr, nullableIntColumnType())
 
 @JvmName("InstantHourFunction")
-fun <T : Instant?> Hour(expr: Expression<T>): Function<Int> = HourInternal(expr)
+fun Hour(expr: Expression<Instant>): Function<Int> = HourInternal(expr, IntegerColumnType())
+
+@JvmName("NullableInstantHourFunction")
+fun Hour(expr: Expression<Instant?>): Function<Int?> = HourInternal(expr, nullableIntColumnType())
 
 @JvmName("OffsetDateTimeHourFunction")
-fun <T : OffsetDateTime?> Hour(expr: Expression<T>): Function<Int> = HourInternal(expr)
+fun Hour(expr: Expression<OffsetDateTime>): Function<Int> = HourInternal(expr, IntegerColumnType())
 
-internal class MinuteInternal(val expr: Expression<*>) : Function<Int>(IntegerColumnType()) {
+@JvmName("NullableOffsetDateTimeHourFunction")
+fun Hour(expr: Expression<OffsetDateTime?>): Function<Int?> = HourInternal(expr, nullableIntColumnType())
+
+internal class MinuteInternal<R : Int?>(
+    val expr: Expression<*>,
+    columnType: IColumnType<R & Any>
+) : Function<R>(columnType) {
     override fun toQueryBuilder(queryBuilder: QueryBuilder) = queryBuilder {
         val dialect = currentDialect
         val functionProvider = when (dialect.h2Mode) {
@@ -187,19 +300,40 @@ internal class MinuteInternal(val expr: Expression<*>) : Function<Int>(IntegerCo
     }
 }
 
+@JvmName("LocalTimeMinuteFunction")
+fun Minute(expr: Expression<LocalTime>): Function<Int> = MinuteInternal(expr, IntegerColumnType())
+
+@JvmName("NullableLocalTimeMinuteFunction")
+fun Minute(expr: Expression<LocalTime?>): Function<Int?> = MinuteInternal(expr, nullableIntColumnType())
+
 @JvmName("LocalDateMinuteFunction")
-fun <T : LocalDate?> Minute(expr: Expression<T>): Function<Int> = MinuteInternal(expr)
+fun Minute(expr: Expression<LocalDate>): Function<Int> = MinuteInternal(expr, IntegerColumnType())
+
+@JvmName("NullableLocalDateMinuteFunction")
+fun Minute(expr: Expression<LocalDate?>): Function<Int?> = MinuteInternal(expr, nullableIntColumnType())
 
 @JvmName("LocalDateTimeMinuteFunction")
-fun <T : LocalDateTime?> Minute(expr: Expression<T>): Function<Int> = MinuteInternal(expr)
+fun Minute(expr: Expression<LocalDateTime>): Function<Int> = MinuteInternal(expr, IntegerColumnType())
+
+@JvmName("NullableLocalDateTimeMinuteFunction")
+fun Minute(expr: Expression<LocalDateTime?>): Function<Int?> = MinuteInternal(expr, nullableIntColumnType())
 
 @JvmName("InstantMinuteFunction")
-fun <T : Instant?> Minute(expr: Expression<T>): Function<Int> = MinuteInternal(expr)
+fun Minute(expr: Expression<Instant>): Function<Int> = MinuteInternal(expr, IntegerColumnType())
+
+@JvmName("NullableInstantMinuteFunction")
+fun Minute(expr: Expression<Instant?>): Function<Int?> = MinuteInternal(expr, nullableIntColumnType())
 
 @JvmName("OffsetDateTimeMinuteFunction")
-fun <T : OffsetDateTime?> Minute(expr: Expression<T>): Function<Int> = MinuteInternal(expr)
+fun Minute(expr: Expression<OffsetDateTime>): Function<Int> = MinuteInternal(expr, IntegerColumnType())
 
-internal class SecondInternal(val expr: Expression<*>) : Function<Int>(IntegerColumnType()) {
+@JvmName("NullableOffsetDateTimeMinuteFunction")
+fun Minute(expr: Expression<OffsetDateTime?>): Function<Int?> = MinuteInternal(expr, nullableIntColumnType())
+
+internal class SecondInternal<R : Int?>(
+    val expr: Expression<*>,
+    columnType: IColumnType<R & Any>
+) : Function<R>(columnType) {
     override fun toQueryBuilder(queryBuilder: QueryBuilder) = queryBuilder {
         val dialect = currentDialect
         val functionProvider = when (dialect.h2Mode) {
@@ -210,115 +344,247 @@ internal class SecondInternal(val expr: Expression<*>) : Function<Int>(IntegerCo
     }
 }
 
+@JvmName("LocalTimeSecondFunction")
+fun Second(expr: Expression<LocalTime>): Function<Int> = SecondInternal(expr, IntegerColumnType())
+
+@JvmName("NullableLocalTimeSecondFunction")
+fun Second(expr: Expression<LocalTime?>): Function<Int?> = SecondInternal(expr, nullableIntColumnType())
+
 @JvmName("LocalDateSecondFunction")
-fun <T : LocalDate?> Second(expr: Expression<T>): Function<Int> = SecondInternal(expr)
+fun Second(expr: Expression<LocalDate>): Function<Int> = SecondInternal(expr, IntegerColumnType())
+
+@JvmName("NullableLocalDateSecondFunction")
+fun Second(expr: Expression<LocalDate?>): Function<Int?> = SecondInternal(expr, nullableIntColumnType())
 
 @JvmName("LocalDateTimeSecondFunction")
-fun <T : LocalDateTime?> Second(expr: Expression<T>): Function<Int> = SecondInternal(expr)
+fun Second(expr: Expression<LocalDateTime>): Function<Int> = SecondInternal(expr, IntegerColumnType())
+
+@JvmName("NullableLocalDateTimeSecondFunction")
+fun Second(expr: Expression<LocalDateTime?>): Function<Int?> = SecondInternal(expr, nullableIntColumnType())
 
 @JvmName("InstantSecondFunction")
-fun <T : Instant?> Second(expr: Expression<T>): Function<Int> = SecondInternal(expr)
+fun Second(expr: Expression<Instant>): Function<Int> = SecondInternal(expr, IntegerColumnType())
+
+@JvmName("NullableInstantSecondFunction")
+fun Second(expr: Expression<Instant?>): Function<Int?> = SecondInternal(expr, nullableIntColumnType())
 
 @JvmName("OffsetDateTimeSecondFunction")
-fun <T : OffsetDateTime?> Second(expr: Expression<T>): Function<Int> = SecondInternal(expr)
+fun Second(expr: Expression<OffsetDateTime>): Function<Int> = SecondInternal(expr, IntegerColumnType())
+
+@JvmName("NullableOffsetDateTimeSecondFunction")
+fun Second(expr: Expression<OffsetDateTime?>): Function<Int?> = SecondInternal(expr, nullableIntColumnType())
 
 // Extension functions
 
 @JvmName("LocalDateDateExt")
-fun <T : LocalDate?> Expression<T>.date() = Date(this)
+fun Expression<LocalDate>.date(): Function<LocalDate> = Date(this)
+
+@JvmName("NullableLocalDateDateExt")
+fun Expression<LocalDate?>.date(): Function<LocalDate?> = Date(this)
 
 @JvmName("LocalDateTimeDateExt")
-fun <T : LocalDateTime?> Expression<T>.date() = Date(this)
+fun Expression<LocalDateTime>.date(): Function<LocalDate> = Date(this)
+
+@JvmName("NullableLocalDateTimeDateExt")
+fun Expression<LocalDateTime?>.date(): Function<LocalDate?> = Date(this)
 
 @JvmName("InstantDateExt")
-fun <T : Instant?> Expression<T>.date() = Date(this)
+fun Expression<Instant>.date(): Function<LocalDate> = Date(this)
+
+@JvmName("NullableInstantDateExt")
+fun Expression<Instant?>.date(): Function<LocalDate?> = Date(this)
 
 @JvmName("OffsetDateTimeDateExt")
-fun <T : OffsetDateTime?> Expression<T>.date() = Date(this)
+fun Expression<OffsetDateTime>.date(): Function<LocalDate> = Date(this)
+
+@JvmName("NullableOffsetDateTimeDateExt")
+fun Expression<OffsetDateTime?>.date(): Function<LocalDate?> = Date(this)
 
 @JvmName("LocalDateTimeExt")
-fun <T : LocalDate?> Expression<T>.time() = Time(this)
+fun Expression<LocalDate>.time(): Function<LocalTime> = Time(this)
+
+@JvmName("NullableLocalDateTimeExt")
+fun Expression<LocalDate?>.time(): Function<LocalTime?> = Time(this)
 
 @JvmName("LocalDateTimeTimeExt")
-fun <T : LocalDateTime?> Expression<T>.time() = Time(this)
+fun Expression<LocalDateTime>.time(): Function<LocalTime> = Time(this)
+
+@JvmName("NullableLocalDateTimeTimeExt")
+fun Expression<LocalDateTime?>.time(): Function<LocalTime?> = Time(this)
 
 @JvmName("InstantTimeExt")
-fun <T : Instant?> Expression<T>.time() = Time(this)
+fun Expression<Instant>.time(): Function<LocalTime> = Time(this)
+
+@JvmName("NullableInstantTimeExt")
+fun Expression<Instant?>.time(): Function<LocalTime?> = Time(this)
 
 @JvmName("OffsetDateTimeTimeExt")
-fun <T : OffsetDateTime?> Expression<T>.time() = Time(this)
+fun Expression<OffsetDateTime>.time(): Function<LocalTime> = Time(this)
+
+@JvmName("NullableOffsetDateTimeTimeExt")
+fun Expression<OffsetDateTime?>.time(): Function<LocalTime?> = Time(this)
 
 @JvmName("LocalDateYearExt")
-fun <T : LocalDate?> Expression<T>.year() = Year(this)
+fun Expression<LocalDate>.year(): Function<Int> = Year(this)
+
+@JvmName("NullableLocalDateYearExt")
+fun Expression<LocalDate?>.year(): Function<Int?> = Year(this)
 
 @JvmName("LocalDateTimeYearExt")
-fun <T : LocalDateTime?> Expression<T>.year() = Year(this)
+fun Expression<LocalDateTime>.year(): Function<Int> = Year(this)
+
+@JvmName("NullableLocalDateTimeYearExt")
+fun Expression<LocalDateTime?>.year(): Function<Int?> = Year(this)
 
 @JvmName("InstantYearExt")
-fun <T : Instant?> Expression<T>.year() = Year(this)
+fun Expression<Instant>.year(): Function<Int> = Year(this)
+
+@JvmName("NullableInstantYearExt")
+fun Expression<Instant?>.year(): Function<Int?> = Year(this)
 
 @JvmName("OffsetDateTimeYearExt")
-fun <T : OffsetDateTime?> Expression<T>.year() = Year(this)
+fun Expression<OffsetDateTime>.year(): Function<Int> = Year(this)
+
+@JvmName("NullableOffsetDateTimeYearExt")
+fun Expression<OffsetDateTime?>.year(): Function<Int?> = Year(this)
 
 @JvmName("LocalDateMonthExt")
-fun <T : LocalDate?> Expression<T>.month() = Month(this)
+fun Expression<LocalDate>.month(): Function<Int> = Month(this)
+
+@JvmName("NullableLocalDateMonthExt")
+fun Expression<LocalDate?>.month(): Function<Int?> = Month(this)
 
 @JvmName("LocalDateTimeMonthExt")
-fun <T : LocalDateTime?> Expression<T>.month() = Month(this)
+fun Expression<LocalDateTime>.month(): Function<Int> = Month(this)
+
+@JvmName("NullableLocalDateTimeMonthExt")
+fun Expression<LocalDateTime?>.month(): Function<Int?> = Month(this)
 
 @JvmName("InstantMonthExt")
-fun <T : Instant?> Expression<T>.month() = Month(this)
+fun Expression<Instant>.month(): Function<Int> = Month(this)
+
+@JvmName("NullableInstantMonthExt")
+fun Expression<Instant?>.month(): Function<Int?> = Month(this)
 
 @JvmName("OffsetDateTimeMonthExt")
-fun <T : OffsetDateTime?> Expression<T>.month() = Month(this)
+fun Expression<OffsetDateTime>.month(): Function<Int> = Month(this)
+
+@JvmName("NullableOffsetDateTimeMonthExt")
+fun Expression<OffsetDateTime?>.month(): Function<Int?> = Month(this)
 
 @JvmName("LocalDateDayExt")
-fun <T : LocalDate?> Expression<T>.day() = Day(this)
+fun Expression<LocalDate>.day(): Function<Int> = Day(this)
+
+@JvmName("NullableLocalDateDayExt")
+fun Expression<LocalDate?>.day(): Function<Int?> = Day(this)
 
 @JvmName("LocalDateTimeDayExt")
-fun <T : LocalDateTime?> Expression<T>.day() = Day(this)
+fun Expression<LocalDateTime>.day(): Function<Int> = Day(this)
+
+@JvmName("NullableLocalDateTimeDayExt")
+fun Expression<LocalDateTime?>.day(): Function<Int?> = Day(this)
 
 @JvmName("InstantDayExt")
-fun <T : Instant?> Expression<T>.day() = Day(this)
+fun Expression<Instant>.day(): Function<Int> = Day(this)
+
+@JvmName("NullableInstantDayExt")
+fun Expression<Instant?>.day(): Function<Int?> = Day(this)
 
 @JvmName("OffsetDateTimeDayExt")
-fun <T : OffsetDateTime?> Expression<T>.day() = Day(this)
+fun Expression<OffsetDateTime>.day(): Function<Int> = Day(this)
+
+@JvmName("NullableOffsetDateTimeDayExt")
+fun Expression<OffsetDateTime?>.day(): Function<Int?> = Day(this)
+
+@JvmName("LocalTimeHourExt")
+fun Expression<LocalTime>.hour(): Function<Int> = Hour(this)
+
+@JvmName("NullableLocalTimeHourExt")
+fun Expression<LocalTime?>.hour(): Function<Int?> = Hour(this)
 
 @JvmName("LocalDateHourExt")
-fun <T : LocalDate?> Expression<T>.hour() = Hour(this)
+fun Expression<LocalDate>.hour(): Function<Int> = Hour(this)
+
+@JvmName("NullableLocalDateHourExt")
+fun Expression<LocalDate?>.hour(): Function<Int?> = Hour(this)
 
 @JvmName("LocalDateTimeHourExt")
-fun <T : LocalDateTime?> Expression<T>.hour() = Hour(this)
+fun Expression<LocalDateTime>.hour(): Function<Int> = Hour(this)
+
+@JvmName("NullableLocalDateTimeHourExt")
+fun Expression<LocalDateTime?>.hour(): Function<Int?> = Hour(this)
 
 @JvmName("InstantHourExt")
-fun <T : Instant?> Expression<T>.hour() = Hour(this)
+fun Expression<Instant>.hour(): Function<Int> = Hour(this)
+
+@JvmName("NullableInstantHourExt")
+fun Expression<Instant?>.hour(): Function<Int?> = Hour(this)
 
 @JvmName("OffsetDateTimeHourExt")
-fun <T : OffsetDateTime?> Expression<T>.hour() = Hour(this)
+fun Expression<OffsetDateTime>.hour(): Function<Int> = Hour(this)
+
+@JvmName("NullableOffsetDateTimeHourExt")
+fun Expression<OffsetDateTime?>.hour(): Function<Int?> = Hour(this)
+
+@JvmName("LocalTimeMinuteExt")
+fun Expression<LocalTime>.minute(): Function<Int> = Minute(this)
+
+@JvmName("NullableLocalTimeMinuteExt")
+fun Expression<LocalTime?>.minute(): Function<Int?> = Minute(this)
 
 @JvmName("LocalDateMinuteExt")
-fun <T : LocalDate?> Expression<T>.minute() = Minute(this)
+fun Expression<LocalDate>.minute(): Function<Int> = Minute(this)
+
+@JvmName("NullableLocalDateMinuteExt")
+fun Expression<LocalDate?>.minute(): Function<Int?> = Minute(this)
 
 @JvmName("LocalDateTimeMinuteExt")
-fun <T : LocalDateTime?> Expression<T>.minute() = Minute(this)
+fun Expression<LocalDateTime>.minute(): Function<Int> = Minute(this)
+
+@JvmName("NullableLocalDateTimeMinuteExt")
+fun Expression<LocalDateTime?>.minute(): Function<Int?> = Minute(this)
 
 @JvmName("InstantMinuteExt")
-fun <T : Instant?> Expression<T>.minute() = Minute(this)
+fun Expression<Instant>.minute(): Function<Int> = Minute(this)
+
+@JvmName("NullableInstantMinuteExt")
+fun Expression<Instant?>.minute(): Function<Int?> = Minute(this)
 
 @JvmName("OffsetDateTimeMinuteExt")
-fun <T : OffsetDateTime?> Expression<T>.minute() = Minute(this)
+fun Expression<OffsetDateTime>.minute(): Function<Int> = Minute(this)
+
+@JvmName("NullableOffsetDateTimeMinuteExt")
+fun Expression<OffsetDateTime?>.minute(): Function<Int?> = Minute(this)
+
+@JvmName("LocalTimeSecondExt")
+fun Expression<LocalTime>.second(): Function<Int> = Second(this)
+
+@JvmName("NullableLocalTimeSecondExt")
+fun Expression<LocalTime?>.second(): Function<Int?> = Second(this)
 
 @JvmName("LocalDateSecondExt")
-fun <T : LocalDate?> Expression<T>.second() = Second(this)
+fun Expression<LocalDate>.second(): Function<Int> = Second(this)
+
+@JvmName("NullableLocalDateSecondExt")
+fun Expression<LocalDate?>.second(): Function<Int?> = Second(this)
 
 @JvmName("LocalDateTimeSecondExt")
-fun <T : LocalDateTime?> Expression<T>.second() = Second(this)
+fun Expression<LocalDateTime>.second(): Function<Int> = Second(this)
+
+@JvmName("NullableLocalDateTimeSecondExt")
+fun Expression<LocalDateTime?>.second(): Function<Int?> = Second(this)
 
 @JvmName("InstantSecondExt")
-fun <T : Instant?> Expression<T>.second() = Second(this)
+fun Expression<Instant>.second(): Function<Int> = Second(this)
+
+@JvmName("NullableInstantSecondExt")
+fun Expression<Instant?>.second(): Function<Int?> = Second(this)
 
 @JvmName("OffsetDateTimeSecondExt")
-fun <T : OffsetDateTime?> Expression<T>.second() = Second(this)
+fun Expression<OffsetDateTime>.second(): Function<Int> = Second(this)
+
+@JvmName("NullableOffsetDateTimeSecondExt")
+fun Expression<OffsetDateTime?>.second(): Function<Int?> = Second(this)
 
 // Query Parameters & Literals
 
@@ -339,21 +605,22 @@ fun timestampWithTimeZoneLiteral(value: OffsetDateTime): LiteralOp<OffsetDateTim
 fun durationLiteral(value: Duration): LiteralOp<Duration> = LiteralOp(KotlinDurationColumnType.INSTANCE, value)
 
 fun CustomDateFunction(functionName: String, vararg params: Expression<*>): CustomFunction<LocalDate?> =
-    CustomFunction(functionName, KotlinLocalDateColumnType.INSTANCE, *params)
+    CustomFunction(functionName, KotlinLocalDateColumnType().apply { nullable = true }, *params)
 
 fun CustomTimeFunction(functionName: String, vararg params: Expression<*>): CustomFunction<LocalTime?> =
-    CustomFunction(functionName, KotlinLocalTimeColumnType.INSTANCE, *params)
+    CustomFunction(functionName, KotlinLocalTimeColumnType().apply { nullable = true }, *params)
 
 fun CustomDateTimeFunction(functionName: String, vararg params: Expression<*>): CustomFunction<LocalDateTime?> =
-    CustomFunction(functionName, KotlinLocalDateTimeColumnType.INSTANCE, *params)
+    CustomFunction(functionName, KotlinLocalDateTimeColumnType().apply { nullable = true }, *params)
 
 fun CustomTimeStampFunction(functionName: String, vararg params: Expression<*>): CustomFunction<Instant?> =
-    CustomFunction(functionName, KotlinInstantColumnType.INSTANCE, *params)
+    CustomFunction(functionName, KotlinInstantColumnType().apply { nullable = true }, *params)
 
 fun CustomTimestampWithTimeZoneFunction(
     functionName: String,
     vararg params: Expression<*>
-): CustomFunction<OffsetDateTime?> = CustomFunction(functionName, KotlinOffsetDateTimeColumnType.INSTANCE, *params)
+): CustomFunction<OffsetDateTime?> =
+    CustomFunction(functionName, KotlinOffsetDateTimeColumnType().apply { nullable = true }, *params)
 
 fun CustomDurationFunction(functionName: String, vararg params: Expression<*>): CustomFunction<Duration?> =
-    CustomFunction(functionName, KotlinDurationColumnType.INSTANCE, *params)
+    CustomFunction(functionName, KotlinDurationColumnType().apply { nullable = true }, *params)

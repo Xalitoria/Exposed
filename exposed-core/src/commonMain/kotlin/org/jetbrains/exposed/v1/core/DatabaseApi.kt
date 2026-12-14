@@ -69,6 +69,7 @@ abstract class DatabaseApi protected constructor(
             put(OracleDialect.dialectName.lowercase(), ::OracleDialect)
             put(SQLServerDialect.dialectName.lowercase(), ::SQLServerDialect)
             put(MariaDBDialect.dialectName.lowercase(), ::MariaDBDialect)
+            put(RedshiftDialect.dialectName.lowercase(), ::RedshiftDialect)
         }
 
         /** Registers a new [DatabaseDialect] with the identifier [prefix]. */

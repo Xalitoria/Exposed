@@ -74,14 +74,9 @@ abstract class IdentifierManagerApi {
         keywords.any { this.equals(it, true) }
     }
 
-    @Deprecated(
-        message = "This will be removed in future releases when the opt-out flag is removed in DatabaseConfig",
-        level = DeprecationLevel.WARNING
-    )
     @OptIn(InternalApi::class)
-    private val shouldPreserveKeywordCasing by lazy {
-        currentTransactionOrNull()?.db?.config?.preserveKeywordCasing == true
-    }
+    private val shouldPreserveKeywordCasing: Boolean
+        get() = currentTransactionOrNull()?.db?.config?.preserveKeywordCasing ?: true
 
     @OptIn(InternalApi::class)
     private val shouldPreserveIdentifierCasing: Boolean

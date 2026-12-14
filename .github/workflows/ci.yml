@@ -1,0 +1,71 @@
+name: KMP Build & Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  kmp-check:
+    name: Pure KMP Build, Test & Cross-Compile
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system SQLite3 development library
+        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Verify zero JVM imports in commonMain
+        run: |
+          if grep -rnE "^import (java|javax|org\.slf4j|kotlin\.reflect\.full)\." */src/commonMain/ --include="*.kt"; then
+            echo "ERROR: Forbidden JVM-only import found in commonMain!"
+            exit 1
+          fi
+          echo "Verified: zero JVM-only imports in commonMain across all modules."
+
+      - name: Run multi-target test suites (JVM, Linux Native, Node.js JS, WasmJS, WasmWasi)
+        run: |
+          ./gradlew \
+            :exposed-core:jvmTest :exposed-core:linuxX64Test :exposed-core:jsNodeTest :exposed-core:wasmJsNodeTest :exposed-core:wasmWasiNodeTest \
+            :exposed-driver:jvmTest :exposed-driver:linuxX64Test :exposed-driver:jsNodeTest :exposed-driver:wasmJsNodeTest :exposed-driver:wasmWasiNodeTest \
+            :exposed-driver-sqlite:jvmTest :exposed-driver-sqlite:linuxX64Test :exposed-driver-sqlite:jsNodeTest \
+            :exposed-driver-postgres:jvmTest :exposed-driver-postgres:linuxX64Test :exposed-driver-postgres:jsNodeTest :exposed-driver-postgres:wasmJsNodeTest :exposed-driver-postgres:wasmWasiNodeTest \
+            :exposed-dao:jvmTest :exposed-dao:linuxX64Test :exposed-dao:jsNodeTest \
+            :exposed-crypt:jvmTest :exposed-crypt:linuxX64Test :exposed-crypt:jsNodeTest \
+            :exposed-json:jvmTest :exposed-json:linuxX64Test :exposed-json:jsNodeTest \
+            :exposed-kotlin-datetime:jvmTest :exposed-kotlin-datetime:linuxX64Test :exposed-kotlin-datetime:jsNodeTest \
+            :exposed-migration-core:jvmTest :exposed-migration-core:linuxX64Test :exposed-migration-core:jsNodeTest \
+            --console=plain
+
+      - name: Verify cross-compilation (WasmJS, WasmWasi, LinuxArm64, MingwX64, Apple targets)
+        run: |
+          ./gradlew \
+            :exposed-core:compileKotlinLinuxArm64 :exposed-core:compileKotlinMingwX64 :exposed-core:compileKotlinMacosArm64 :exposed-core:compileKotlinIosArm64 :exposed-core:compileKotlinIosSimulatorArm64 \
+            :exposed-driver:compileKotlinLinuxArm64 :exposed-driver:compileKotlinMingwX64 :exposed-driver:compileKotlinMacosArm64 :exposed-driver:compileKotlinIosArm64 :exposed-driver:compileKotlinIosSimulatorArm64 \
+            :exposed-driver-sqlite:compileKotlinLinuxArm64 :exposed-driver-sqlite:compileKotlinMingwX64 :exposed-driver-sqlite:compileKotlinWasmJs :exposed-driver-sqlite:compileKotlinWasmWasi \
+            :exposed-driver-postgres:compileKotlinLinuxArm64 :exposed-driver-postgres:compileKotlinMingwX64 :exposed-driver-postgres:compileKotlinMacosArm64 :exposed-driver-postgres:compileKotlinIosArm64 :exposed-driver-postgres:compileKotlinIosSimulatorArm64 \
+            :exposed-dao:compileKotlinWasmJs :exposed-dao:compileKotlinWasmWasi :exposed-dao:compileKotlinLinuxArm64 :exposed-dao:compileKotlinMingwX64 \
+            :exposed-crypt:compileKotlinWasmJs :exposed-crypt:compileKotlinWasmWasi :exposed-crypt:compileKotlinLinuxArm64 :exposed-crypt:compileKotlinMingwX64 \
+            :exposed-json:compileKotlinWasmJs :exposed-json:compileKotlinWasmWasi :exposed-json:compileKotlinLinuxArm64 :exposed-json:compileKotlinMingwX64 \
+            :exposed-kotlin-datetime:compileKotlinWasmJs :exposed-kotlin-datetime:compileKotlinWasmWasi :exposed-kotlin-datetime:compileKotlinLinuxArm64 :exposed-kotlin-datetime:compileKotlinMingwX64 \
+            :exposed-migration-core:compileKotlinWasmJs :exposed-migration-core:compileKotlinWasmWasi :exposed-migration-core:compileKotlinLinuxArm64 :exposed-migration-core:compileKotlinMingwX64 \
+            --console=plain
+
+      - name: Verify Maven Central POM generation for BOM and Version Catalog
+        run: |
+          ./gradlew :exposed-bom:generatePomFileForMavenPublication :exposed-version-catalog:generatePomFileForMavenPublication --console=plain
