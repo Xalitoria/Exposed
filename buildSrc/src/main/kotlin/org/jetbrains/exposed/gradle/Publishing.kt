@@ -1,18 +1,17 @@
-
 package org.jetbrains.exposed.gradle
 
 import org.gradle.api.Project
 import org.gradle.api.provider.Property
 import org.gradle.api.publish.maven.MavenPom
 
-infix fun <T> Property<T>.by(value: T) {
+infix fun <T : Any> Property<T>.by(value: T) {
     set(value)
 }
 
 fun MavenPom.configureMavenCentralMetadata(project: Project) {
     name by project.name
-    description by "Exposed, an ORM framework for Kotlin"
-    url by "https://github.com/JetBrains/Exposed"
+    description by "Exposed KMP, a pure Kotlin Multiplatform SQL & ORM framework"
+    url by "https://github.com/Xalitoria/Exposed"
 
     licenses {
         license {
@@ -24,6 +23,12 @@ fun MavenPom.configureMavenCentralMetadata(project: Project) {
 
     developers {
         developer {
+            id by "Xalitoria"
+            name by "Xalitoria Team"
+            organization by "Xalitoria"
+            organizationUrl by "https://github.com/Xalitoria"
+        }
+        developer {
             id by "JetBrains"
             name by "JetBrains Team"
             organization by "JetBrains"
@@ -32,8 +37,8 @@ fun MavenPom.configureMavenCentralMetadata(project: Project) {
     }
 
     scm {
-        url by "https://github.com/JetBrains/Exposed"
-        connection by "scm:git:git://github.com/JetBrains/Exposed.git"
-        developerConnection by "scm:git:git@github.com:JetBrains/Exposed.git"
+        url by "https://github.com/Xalitoria/Exposed"
+        connection by "scm:git:git://github.com/Xalitoria/Exposed.git"
+        developerConnection by "scm:git:git@github.com:Xalitoria/Exposed.git"
     }
 }

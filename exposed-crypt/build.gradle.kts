@@ -1,40 +1,17 @@
-import org.jetbrains.kotlin.gradle.dsl.JvmTarget
-import org.jetbrains.kotlin.gradle.tasks.KotlinCompile
-
 plugins {
-    kotlin("jvm")
-    alias(libs.plugins.dokka)
-}
-
-repositories {
-    mavenCentral()
+    id("exposed-kmp")
+    alias(libs.plugins.maven.publish)
 }
 
 kotlin {
-    jvmToolchain(17)
-}
-
-dependencies {
-    api(project(":exposed-core"))
-    api(libs.spring.security.crypto)
-    runtimeOnly(libs.commons.logging)
-
-    testImplementation(project(":exposed-dao"))
-    testImplementation(project(":exposed-tests"))
-    testImplementation(project(":exposed-jdbc"))
-    testImplementation(libs.junit6)
-    testRuntimeOnly(libs.junit.platform.launcher)
-    testImplementation(kotlin("test"))
-    testImplementation(libs.logcaptor)
-    testImplementation(libs.bouncycastle)
-}
-
-tasks.withType<KotlinCompile>().configureEach {
-    compilerOptions {
-        jvmTarget.set(JvmTarget.JVM_17)
+    sourceSets {
+        commonMain.dependencies {
+            api(project(":exposed-core"))
+        }
+        commonTest.dependencies {
+            implementation(project(":exposed-driver"))
+            implementation(project(":exposed-driver-sqlite"))
+            implementation(libs.kotlinx.coroutines.test)
+        }
     }
-}
-
-tasks.withType<Test>().configureEach {
-    useJUnitPlatform()
 }

@@ -1,44 +1,19 @@
-import org.gradle.kotlin.dsl.withType
-import org.jetbrains.kotlin.gradle.dsl.JvmTarget
-import org.jetbrains.kotlin.gradle.tasks.KotlinCompile
-
 plugins {
-    kotlin("jvm")
+    id("exposed-kmp")
     alias(libs.plugins.serialization)
-
-    alias(libs.plugins.dokka)
-}
-
-repositories {
-    mavenCentral()
+    alias(libs.plugins.maven.publish)
 }
 
 kotlin {
-    jvmToolchain(17)
-}
-
-dependencies {
-    api(project(":exposed-core"))
-    api(libs.kotlinx.serialization)
-
-    testImplementation(project(":exposed-dao"))
-    testImplementation(project(":exposed-tests"))
-    testImplementation(project(":exposed-jdbc"))
-    testImplementation(libs.junit5)
-    testRuntimeOnly(libs.junit.platform.launcher)
-    testImplementation(kotlin("test-junit5"))
-}
-
-tasks.withType<KotlinCompile>().configureEach {
-    compilerOptions {
-        jvmTarget.set(JvmTarget.JVM_1_8)
+    sourceSets {
+        commonMain.dependencies {
+            api(project(":exposed-core"))
+            api(libs.kotlinx.serialization.json)
+        }
+        commonTest.dependencies {
+            implementation(project(":exposed-driver"))
+            implementation(project(":exposed-driver-sqlite"))
+            implementation(libs.kotlinx.coroutines.test)
+        }
     }
-}
-
-tasks.withType<JavaCompile>().configureEach {
-    targetCompatibility = "8"
-}
-
-tasks.withType<Test>().configureEach {
-    useJUnitPlatform()
 }

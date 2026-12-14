@@ -3,13 +3,7 @@ plugins {
     alias(libs.plugins.maven.publish)
 }
 
-group = "org.jetbrains.exposed"
-
 val excludedFromCatalog = setOf(
-    "exposed-tests",
-    "exposed-r2dbc-tests",
-    "exposed-jdbc-r2dbc-tests",
-    "exposed-dao-r2dbc-tests",
     "exposed-version-catalog",
 )
 
@@ -22,7 +16,7 @@ catalog {
             .sorted()
             .forEach { moduleName ->
                 val alias = moduleName.removePrefix("exposed-")
-                library(alias, "org.jetbrains.exposed", moduleName).versionRef("exposed")
+                library(alias, project.group.toString(), moduleName).versionRef("exposed")
             }
     }
 }

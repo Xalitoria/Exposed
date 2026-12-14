@@ -1,3 +1,7 @@
+plugins {
+    `kotlin-dsl`
+}
+
 repositories {
     mavenCentral()
     gradlePluginPortal()
@@ -5,21 +9,15 @@ repositories {
 
 dependencies {
     gradleApi()
-    implementation(libs.jvm)
-    implementation(libs.docker.compose)
-    implementation(libs.detekt)
+    implementation(libs.kotlin.gradle.plugin)
     implementation(libs.maven.publish)
-}
-
-plugins {
-    `kotlin-dsl` apply true
 }
 
 gradlePlugin {
     plugins {
-        create("testWithDBs") {
-            id = "testWithDBs"
-            implementationClass = "org.jetbrains.exposed.gradle.DBTestingPlugin"
+        create("exposedKmp") {
+            id = "exposed-kmp"
+            implementationClass = "org.jetbrains.exposed.gradle.ExposedKmpPlugin"
         }
     }
 }

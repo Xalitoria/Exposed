@@ -1,31 +1,16 @@
-import org.gradle.kotlin.dsl.withType
-import org.jetbrains.kotlin.gradle.dsl.JvmTarget
-import org.jetbrains.kotlin.gradle.tasks.KotlinCompile
-
 plugins {
-    kotlin("jvm")
-
-    alias(libs.plugins.dokka)
-}
-
-repositories {
-    mavenCentral()
+    id("exposed-kmp")
+    alias(libs.plugins.maven.publish)
 }
 
 kotlin {
-    jvmToolchain(17)
-}
-
-dependencies {
-    api(project(":exposed-core"))
-}
-
-tasks.withType<KotlinCompile>().configureEach {
-    compilerOptions {
-        jvmTarget.set(JvmTarget.JVM_1_8)
+    sourceSets {
+        commonMain.dependencies {
+            api(project(":exposed-core"))
+            api(libs.kotlinx.io.core)
+        }
+        commonTest.dependencies {
+            implementation(libs.kotlinx.coroutines.test)
+        }
     }
-}
-
-tasks.withType<JavaCompile>().configureEach {
-    targetCompatibility = "8"
 }
