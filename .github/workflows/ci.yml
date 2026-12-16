@@ -2,9 +2,10 @@ name: KMP Build & Test
 
 on:
   push:
-    branches: [main]
+    branches: [kmp]
   pull_request:
-    branches: [main]
+    branches: [kmp]
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
