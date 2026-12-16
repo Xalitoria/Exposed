@@ -72,7 +72,12 @@ open class InsertStatement<Key : Any>(
     protected fun valuesAndClientDefaults(values: Map<Column<*>, Any?> = this.values): Map<Column<*>, Any?> {
         val clientDefaultValues = clientDefaultColumns()
             .filter { column -> column !in values.keys }
-            .map { column -> column to column.defaultValueFun!!() }
+            .map { column ->
+                val defaultValue = column.defaultValueFun!!()
+                @Suppress("UNCHECKED_CAST")
+                (column.columnType as IColumnType<Any?>).validateValueBeforeUpdate(defaultValue)
+                column to defaultValue
+            }
 
         return clientDefaultValues.toMap() + values
     }

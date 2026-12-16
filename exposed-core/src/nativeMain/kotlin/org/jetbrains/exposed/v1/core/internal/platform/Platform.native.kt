@@ -49,15 +49,15 @@ actual class ConcurrentMap<K : Any, V : Any> actual constructor() : MutableMap<K
     private val lock = PlatformLock()
     private val map = HashMap<K, V>()
 
-    override val size: Int get() = lock.withLock { map.size }
-    override fun isEmpty(): Boolean = lock.withLock { map.isEmpty() }
-    override fun containsKey(key: K): Boolean = lock.withLock { map.containsKey(key) }
-    override fun containsValue(value: V): Boolean = lock.withLock { map.containsValue(value) }
-    override operator fun get(key: K): V? = lock.withLock { map[key] }
-    override fun put(key: K, value: V): V? = lock.withLock { map.put(key, value) }
-    override fun remove(key: K): V? = lock.withLock { map.remove(key) }
-    override fun putAll(from: Map<out K, V>) = lock.withLock { map.putAll(from) }
-    override fun clear() = lock.withLock { map.clear() }
+    actual override val size: Int get() = lock.withLock { map.size }
+    actual override fun isEmpty(): Boolean = lock.withLock { map.isEmpty() }
+    actual override fun containsKey(key: K): Boolean = lock.withLock { map.containsKey(key) }
+    actual override fun containsValue(value: V): Boolean = lock.withLock { map.containsValue(value) }
+    actual override operator fun get(key: K): V? = lock.withLock { map[key] }
+    actual override fun put(key: K, value: V): V? = lock.withLock { map.put(key, value) }
+    actual override fun remove(key: K): V? = lock.withLock { map.remove(key) }
+    actual override fun putAll(from: Map<out K, V>) = lock.withLock { map.putAll(from) }
+    actual override fun clear() = lock.withLock { map.clear() }
 
     actual fun putIfAbsent(key: K, value: V): V? = lock.withLock {
         val existing = map[key]
@@ -85,7 +85,7 @@ actual class ConcurrentMap<K : Any, V : Any> actual constructor() : MutableMap<K
         override fun toString(): String = "$key=$cachedValue"
     }
 
-    override val keys: MutableSet<K>
+    actual override val keys: MutableSet<K>
         get() = object : AbstractMutableSet<K>() {
             override val size: Int get() = this@ConcurrentMap.size
             override fun add(element: K): Boolean = throw UnsupportedOperationException()
@@ -107,7 +107,7 @@ actual class ConcurrentMap<K : Any, V : Any> actual constructor() : MutableMap<K
             }
         }
 
-    override val values: MutableCollection<V>
+    actual override val values: MutableCollection<V>
         get() = object : AbstractMutableCollection<V>() {
             override val size: Int get() = this@ConcurrentMap.size
             override fun add(element: V): Boolean = throw UnsupportedOperationException()
@@ -131,7 +131,7 @@ actual class ConcurrentMap<K : Any, V : Any> actual constructor() : MutableMap<K
             }
         }
 
-    override val entries: MutableSet<MutableMap.MutableEntry<K, V>>
+    actual override val entries: MutableSet<MutableMap.MutableEntry<K, V>>
         get() = object : AbstractMutableSet<MutableMap.MutableEntry<K, V>>() {
             override val size: Int get() = this@ConcurrentMap.size
             override fun add(element: MutableMap.MutableEntry<K, V>): Boolean = throw UnsupportedOperationException()
@@ -180,7 +180,7 @@ actual class ConcurrentDeque<T : Any> actual constructor() : Iterable<T> {
     actual fun remove(element: T): Boolean = lock.withLock { deque.remove(element) }
     actual operator fun contains(element: T): Boolean = lock.withLock { deque.contains(element) }
     actual fun clear() = lock.withLock { deque.clear() }
-    override fun iterator(): Iterator<T> = lock.withLock { deque.toList().iterator() }
+    actual override fun iterator(): Iterator<T> = lock.withLock { deque.toList().iterator() }
 }
 
 @InternalApi
@@ -200,10 +200,16 @@ actual class PlatformThreadLocal<T : Any> actual constructor() {
 
     actual fun set(value: T?) {
         NativeThreadLocalRegistry.expungeStaleIfNeeded()
+        val slots = NativeThreadLocalRegistry.slots
         if (value == null) {
-            NativeThreadLocalRegistry.slots.remove(id)
+            slots.remove(id)
         } else {
-            NativeThreadLocalRegistry.slots[id] = ThreadLocalSlot(weakSelf, value)
+            val existing = slots[id]
+            if (existing != null && existing.owner.get() === this) {
+                existing.value = value
+            } else {
+                slots[id] = ThreadLocalSlot(weakSelf, value)
+            }
         }
     }
 

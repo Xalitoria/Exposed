@@ -30,10 +30,10 @@ interface DatabaseConfig {
     val preserveIdentifierCasing: Boolean
 
     /**
-     * The [CoroutineDispatcher] to be used when determining the scope of Exposed transaction if
-     * It is run in a context with no dispatcher. It could be, for instance, a Ktor route or a standalone Kotlin script.
+     * The [CoroutineDispatcher] to be used when determining the scope of an Exposed transaction if
+     * it is run in a context with no dispatcher.
      *
-     * Default dispatcher is [Dispatchers.IO].
+     * Defaults to the platform I/O dispatcher (`Dispatchers.IO` on JVM/Native, `Dispatchers.Default` on JS/Wasm).
      */
     val dispatcher: CoroutineDispatcher
 
@@ -42,7 +42,7 @@ interface DatabaseConfig {
      */
     open class Builder {
         /**
-         * SQLLogger to be used to log all SQL statements. [Slf4jSqlDebugLogger] by default.
+         * [SqlLogger] used to log all SQL statements. Defaults to [Slf4jSqlDebugLogger], which delegates to [exposedLogger] at DEBUG level.
          */
         var sqlLogger: SqlLogger? = null
 
@@ -57,13 +57,8 @@ interface DatabaseConfig {
         var defaultFetchSize: Int? = null
 
         /**
-         * Default transaction isolation level. If not specified, the database-specific level will be used.
-         * This can be overridden on a per-transaction level by specifying the `transactionIsolation` parameter of
-         * the `transaction` function.
-         *
-         * Check `Database.getDefaultIsolationLevel()` for the database defaults.
-         *
-         * If using Exposed with an R2DBC driver, `defaultR2dbcIsolationLevel` should be used directly instead.
+         * Default transaction isolation level. If not specified (`-1`), the database-specific level will be used.
+         * This can be overridden on a per-transaction level when starting a transaction.
          */
         open var defaultIsolationLevel: Int = -1
 
@@ -116,17 +111,14 @@ interface DatabaseConfig {
         var warnLongQueriesDuration: Long? = null
 
         /**
-         * Amount of entities to keep in an EntityCache per an Entity class.
-         * Applicable only when `exposed-dao` module is used.
-         * This can be overridden on a per-transaction basis via `EntityCache.maxEntitiesToStore`.
+         * Amount of entities to keep in an `EntityCache` per entity class when `exposed-dao` is used.
          * All entities will be kept by default.
          */
         var maxEntitiesToStoreInCachePerEntity: Int = Int.MAX_VALUE
 
         /**
-         * Turns on "mode" for Exposed DAO to store relations (after they were loaded) within the entity that will
-         * allow access to them outside the transaction.
-         * Useful when [eager loading](https://github.com/JetBrains/Exposed/wiki/DAO#eager-loading) is used.
+         * Reserved configuration flag controlling whether loaded DAO references are retained outside a transaction.
+         * Note: check the `exposed-dao` documentation for current support status.
          */
         var keepLoadedReferencesOutOfTransaction: Boolean = false
 
@@ -164,8 +156,8 @@ interface DatabaseConfig {
          *
          * Example usage:
          * ```kotlin
-         * Database.connect(
-         *     url = "...",
+         * KmpDatabase.connect(
+         *     driver = driver,
          *     databaseConfig = DatabaseConfig {
          *         preserveIdentifierCasing = true
          *     }
@@ -184,10 +176,10 @@ interface DatabaseConfig {
         var preserveIdentifierCasing: Boolean = false
 
         /**
-         * The [CoroutineDispatcher] to be used when determining the scope of Exposed transaction if
-         * It is run in a context with no dispatcher. It could be, for instance, a Ktor route or a standalone Kotlin script.
+         * The [CoroutineDispatcher] to be used when determining the scope of an Exposed transaction if
+         * it is run in a context with no dispatcher.
          *
-         * Default dispatcher is [Dispatchers.IO].
+         * Defaults to the platform I/O dispatcher (`Dispatchers.IO` on JVM/Native, `Dispatchers.Default` on JS/Wasm).
          */
         @OptIn(InternalApi::class)
         var dispatcher: CoroutineDispatcher = PlatformIoDispatcher
@@ -206,44 +198,26 @@ interface DatabaseConfig {
 
 /** @suppress */
 @InternalApi
-open class DatabaseConfigImpl(private val builder: DatabaseConfig.Builder) : DatabaseConfig {
-    override val sqlLogger: SqlLogger
-        get() = builder.sqlLogger ?: Slf4jSqlDebugLogger
-    override val useNestedTransactions: Boolean
-        get() = builder.useNestedTransactions
-    override val defaultFetchSize: Int?
-        get() = builder.defaultFetchSize
-    override val defaultIsolationLevel: Int
-        get() = builder.defaultIsolationLevel
-    override val defaultMaxAttempts: Int
-        get() = builder.defaultMaxAttempts
-    override val defaultMinRetryDelay: Long
-        get() = builder.defaultMinRetryDelay
-    override val defaultMaxRetryDelay: Long
-        get() = builder.defaultMaxRetryDelay
-    override val defaultReadOnly: Boolean
-        get() = builder.defaultReadOnly
-    override val defaultQueryTimeout: Int
-        get() = builder.defaultQueryTimeout
-    override val warnLongQueriesDuration: Long?
-        get() = builder.warnLongQueriesDuration
-    override val maxEntitiesToStoreInCachePerEntity: Int
-        get() = builder.maxEntitiesToStoreInCachePerEntity
-    override val keepLoadedReferencesOutOfTransaction: Boolean
-        get() = builder.keepLoadedReferencesOutOfTransaction
-    override val explicitDialect: DatabaseDialect?
-        get() = builder.explicitDialect
-    override val defaultSchema: Schema?
-        get() = builder.defaultSchema
-    override val logTooMuchResultSetsThreshold: Int
-        get() = builder.logTooMuchResultSetsThreshold
-    override val dispatcher: CoroutineDispatcher
-        get() = builder.dispatcher
+open class DatabaseConfigImpl(builder: DatabaseConfig.Builder) : DatabaseConfig {
+    override val sqlLogger: SqlLogger = builder.sqlLogger ?: Slf4jSqlDebugLogger
+    override val useNestedTransactions: Boolean = builder.useNestedTransactions
+    override val defaultFetchSize: Int? = builder.defaultFetchSize
+    override val defaultIsolationLevel: Int = builder.defaultIsolationLevel
+    override val defaultMaxAttempts: Int = builder.defaultMaxAttempts
+    override val defaultMinRetryDelay: Long = builder.defaultMinRetryDelay
+    override val defaultMaxRetryDelay: Long = builder.defaultMaxRetryDelay
+    override val defaultReadOnly: Boolean = builder.defaultReadOnly
+    override val defaultQueryTimeout: Int = builder.defaultQueryTimeout
+    override val warnLongQueriesDuration: Long? = builder.warnLongQueriesDuration
+    override val maxEntitiesToStoreInCachePerEntity: Int = builder.maxEntitiesToStoreInCachePerEntity
+    override val keepLoadedReferencesOutOfTransaction: Boolean = builder.keepLoadedReferencesOutOfTransaction
+    override val explicitDialect: DatabaseDialect? = builder.explicitDialect
+    override val defaultSchema: Schema? = builder.defaultSchema
+    override val logTooMuchResultSetsThreshold: Int = builder.logTooMuchResultSetsThreshold
+    override val dispatcher: CoroutineDispatcher = builder.dispatcher
 
     @OptIn(ExperimentalKeywordApi::class)
-    override val preserveKeywordCasing: Boolean
-        get() = builder.preserveKeywordCasing
+    override val preserveKeywordCasing: Boolean = builder.preserveKeywordCasing
 
-    override val preserveIdentifierCasing: Boolean
-        get() = builder.preserveIdentifierCasing
+    override val preserveIdentifierCasing: Boolean = builder.preserveIdentifierCasing
 }

@@ -2,6 +2,7 @@
 
 package org.jetbrains.exposed.v1.driver.sqlite
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -41,22 +42,41 @@ private fun openNodeSqliteDb(path: String): dynamic {
     return js("new ctor(path, { readBigInts: true })")
 }
 
+private const val JS_MIN_SAFE_INTEGER = -9007199254740991L
+private const val JS_MAX_SAFE_INTEGER = 9007199254740991L
+
+private fun wrapJsSqliteError(t: Throwable): SqlException {
+    if (t is SqlException) return t
+    val code = (t.asDynamic().errcode as? Int) ?: 0
+    return SqlException(t.message, t, errorCode = code)
+}
+
 private fun byteArrayToUint8Array(bytes: ByteArray): Uint8Array {
     val arr = Uint8Array(bytes.size)
-    val dyn: dynamic = arr
-    for (i in bytes.indices) {
-        dyn[i] = bytes[i].toInt() and 0xFF
+    if (bytes.isNotEmpty()) {
+        val src: dynamic = bytes.asDynamic()
+        val view = js("new Uint8Array(src.buffer, src.byteOffset, src.byteLength)") as Uint8Array
+        arr.set(view)
     }
     return arr
+}
+
+private fun jsBigIntToLong(value: dynamic): Long {
+    val isSafe = js("value >= -9007199254740991 && value <= 9007199254740991") as Boolean
+    return if (isSafe) {
+        (js("Number(value)") as Double).toLong()
+    } else {
+        (value.toString() as String).toLong()
+    }
 }
 
 private fun jsNumericToLong(value: dynamic): Long {
     if (value == null || value === undefined) return 0L
     val t = js("typeof value") as String
     return when (t) {
-        "bigint" -> value.toString().toLong()
+        "bigint" -> jsBigIntToLong(value)
         "number" -> (value as Number).toLong()
-        else -> value.toString().toLong()
+        else -> (value.toString() as String).toLong()
     }
 }
 
@@ -64,13 +84,17 @@ private fun jsValueToKotlin(value: dynamic): Any? {
     if (value == null || value === undefined) return null
     val isView = js("ArrayBuffer.isView(value)") as Boolean
     if (isView) {
-        val bytes = js("new Uint8Array(value.buffer, value.byteOffset, value.byteLength)")
-        val len = bytes.length as Int
-        return ByteArray(len) { i -> (bytes[i] as Int).toByte() }
+        val len = value.byteLength as Int
+        val result = ByteArray(len)
+        if (len > 0) {
+            val src: dynamic = js("new Int8Array(value.buffer, value.byteOffset, value.byteLength)")
+            result.asDynamic().set(src)
+        }
+        return result
     }
     val t = js("typeof value") as String
     return when (t) {
-        "bigint" -> value.toString().toLong()
+        "bigint" -> jsBigIntToLong(value)
         "number" -> (value as Number).toDouble()
         "string" -> value as String
         "boolean" -> value as Boolean
@@ -81,7 +105,12 @@ private fun jsValueToKotlin(value: dynamic): Any? {
 private fun kotlinToJsParam(value: Any?): dynamic = when (value) {
     null -> null
     is ByteArray -> byteArrayToUint8Array(value)
-    is Long -> {
+    is Long -> if (value in JS_MIN_SAFE_INTEGER..JS_MAX_SAFE_INTEGER) {
+        // Construct BigInt directly from an exact JS Number (no decimal string allocation)
+        // while keeping SQLITE_INTEGER binding semantics in node:sqlite.
+        val n = value.toDouble()
+        js("BigInt(n)")
+    } else {
         val s = value.toString()
         js("BigInt(s)")
     }
@@ -92,55 +121,44 @@ actual class SqliteDriver actual constructor(
     private val config: SqliteDriverConfig
 ) : SqlDriver {
 
+    private val isMemory: Boolean = isSqliteMemoryPath(config.path)
     private val mutex = Mutex()
     private var sharedDb: dynamic = null
     private val closed = AtomicBoolean(false)
 
-    override val url: String = "sqlite:${config.path}"
-    override val vendor: String = "sqlite"
-    override val dialect: DatabaseDialect = SQLiteDialect()
-    override val fullVersion: String by lazy { detectVersion() }
-    override val version: Version by lazy { Version.from(fullVersion) }
-    override val identifierManager: IdentifierManagerApi = DefaultIdentifierManager.sqlite()
+    actual override val url: String = "sqlite:${config.path}"
+    actual override val vendor: String = "sqlite"
+    actual override val dialect: DatabaseDialect = SQLiteDialect()
+    actual override val fullVersion: String get() = cachedVersion
+    actual override val version: Version get() = cachedParsedVersion
+    actual override val identifierManager: IdentifierManagerApi = DefaultIdentifierManager.sqlite()
     override val supportsAlterTableWithDropColumn: Boolean get() = version.covers(3, 35, 0)
     override val supportsSelectForUpdate: Boolean = false
-    override val supportsConnectionPooling: Boolean = config.path != ":memory:"
-
-    private fun detectVersion(): String {
-        val db = openNodeSqliteDb(":memory:")
-        return try {
-            val stmt = db.prepare("SELECT sqlite_version() AS v")
-            val row = stmt.get()
-            (row?.v as? String) ?: "3.45.0"
-        } finally {
-            db.close()
-        }
-    }
+    override val supportsConnectionPooling: Boolean = !isMemory
 
     private fun createNodeDb(): dynamic {
         val db = try {
             openNodeSqliteDb(config.path)
         } catch (t: Throwable) {
-            throw SqlException("Failed to open SQLite database '${config.path}': ${t.message}", t)
+            throw wrapJsSqliteError(t)
         }
         try {
             if (config.busyTimeoutMs > 0) {
                 db.exec("PRAGMA busy_timeout = ${config.busyTimeoutMs}")
             }
             db.exec("PRAGMA foreign_keys = ${if (config.foreignKeys) "ON" else "OFF"}")
-            if (config.walMode && config.path != ":memory:") {
+            if (config.walMode && !isMemory) {
                 db.exec("PRAGMA journal_mode = WAL")
             }
             return db
         } catch (t: Throwable) {
             runCatching { db.close() }
-            throw SqlException("Failed to initialize SQLite database '${config.path}': ${t.message}", t)
+            throw wrapJsSqliteError(t)
         }
     }
 
-    override suspend fun openConnection(): SqlConnection {
+    actual override suspend fun openConnection(): SqlConnection {
         check(!closed.load()) { "SqliteDriver is closed" }
-        val isMemory = config.path == ":memory:"
         return if (isMemory) {
             mutex.lock()
             try {
@@ -185,7 +203,7 @@ actual class SqliteDriver actual constructor(
         releaseConnection(connection)
     }
 
-    override suspend fun close() {
+    actual override suspend fun close() {
         withContext(NonCancellable) {
             mutex.withLock {
                 if (!closed.compareAndSet(false, true)) return@withLock
@@ -196,6 +214,20 @@ actual class SqliteDriver actual constructor(
                 }
             }
         }
+    }
+
+    companion object {
+        private val cachedVersion: String by lazy {
+            val db = openNodeSqliteDb(":memory:")
+            try {
+                val stmt = db.prepare("SELECT sqlite_version() AS v")
+                val row = stmt.get()
+                (row?.v as? String) ?: "3.45.0"
+            } finally {
+                db.close()
+            }
+        }
+        private val cachedParsedVersion: Version by lazy { Version.from(cachedVersion) }
     }
 }
 
@@ -210,18 +242,35 @@ private class JsSqliteConnection(
     private val closedFlag = AtomicBoolean(false)
     private val releasedFlag = AtomicBoolean(false)
     private val inTxFlag = AtomicBoolean(false)
+    private val readOnlyFlag = AtomicBoolean(false)
+    private val taintedFlag = AtomicBoolean(false)
 
     override val isClosed: Boolean get() = closedFlag.load()
     override val isInTransaction: Boolean get() = !closedFlag.load() && inTxFlag.load()
+    override suspend fun isValid(): Boolean = !closedFlag.load() && !inTxFlag.load() && !taintedFlag.load()
+
+    private fun resetReadOnly(handle: dynamic) {
+        if (readOnlyFlag.exchange(false)) {
+            if (runCatching { handle.exec("PRAGMA query_only = OFF") }.isFailure) {
+                taintedFlag.store(true)
+            }
+        }
+    }
 
     internal suspend fun <R> withDb(block: (dynamic) -> R): R = connMutex.withLock {
         check(!closedFlag.load()) { "SQLite connection is closed" }
         try {
             block(db)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: SqlException) {
             throw e
+        } catch (e: IllegalStateException) {
+            throw e
+        } catch (e: IllegalArgumentException) {
+            throw e
         } catch (t: Throwable) {
-            throw SqlException(t.message, t)
+            throw wrapJsSqliteError(t)
         }
     }
 
@@ -244,8 +293,19 @@ private class JsSqliteConnection(
 
     override suspend fun beginTransaction(isolation: IsolationLevel, readOnly: Boolean) {
         withDb { handle ->
-            handle.exec(sqliteBeginSql(readOnly, isMemory))
-            inTxFlag.store(true)
+            if (readOnly) {
+                handle.exec("PRAGMA query_only = ON")
+                readOnlyFlag.store(true)
+            }
+            try {
+                handle.exec(sqliteBeginSql(readOnly, isMemory))
+                inTxFlag.store(true)
+            } catch (t: Throwable) {
+                if (readOnly) {
+                    resetReadOnly(handle)
+                }
+                throw t
+            }
         }
     }
 
@@ -253,6 +313,7 @@ private class JsSqliteConnection(
         withDb { handle ->
             handle.exec("COMMIT")
             inTxFlag.store(false)
+            resetReadOnly(handle)
         }
     }
 
@@ -260,9 +321,12 @@ private class JsSqliteConnection(
         withDb { handle ->
             try {
                 handle.exec("ROLLBACK")
-            } finally {
                 inTxFlag.store(false)
+            } catch (t: Throwable) {
+                taintedFlag.store(true)
+                throw t
             }
+            resetReadOnly(handle)
         }
     }
 
@@ -329,6 +393,7 @@ private class JsSqliteConnection(
                 if (inTxFlag.exchange(false)) {
                     runCatching { db.exec("ROLLBACK") }
                 }
+                resetReadOnly(db)
             }
             unlockOnRelease?.invoke()
         }
@@ -367,26 +432,26 @@ private class JsSqlitePreparedStatement(
 
     override fun set(index: Int, value: Any, columnType: IColumnType<*>) {
         checkOpen()
-        require(index >= 1) { "Parameter index must be >= 1, got $index" }
+        requireValidSqliteParamIndex(index)
         currentParams[index] = normalizeSqliteParam(value)
     }
 
     override fun setNull(index: Int, columnType: IColumnType<*>) {
         checkOpen()
-        require(index >= 1) { "Parameter index must be >= 1, got $index" }
+        requireValidSqliteParamIndex(index)
         currentParams[index] = null
     }
 
     override fun setBlob(index: Int, bytes: ByteArray, setAsBlobObject: Boolean) {
         checkOpen()
-        require(index >= 1) { "Parameter index must be >= 1, got $index" }
+        requireValidSqliteParamIndex(index)
         currentParams[index] = bytes
     }
 
     override fun setArray(index: Int, type: ArrayColumnType<*, *>, array: Array<*>) {
         checkOpen()
-        require(index >= 1) { "Parameter index must be >= 1, got $index" }
-        currentParams[index] = array.joinToString(prefix = "[", postfix = "]") { it?.toString() ?: "null" }
+        requireValidSqliteParamIndex(index)
+        currentParams[index] = encodeSqliteArray(array)
     }
 
     private fun orderedJsParams(params: Map<Int, Any?>): dynamic {
@@ -409,13 +474,14 @@ private class JsSqlitePreparedStatement(
             val colsDyn = stmt.columns()
             val colCount = colsDyn.length as Int
             val colNames = List(colCount) { i -> colsDyn[i].name as String }
+            val indexMap = ListSqlRow.buildColumnIndexMap(colNames)
             val jsArgs = orderedJsParams(paramsSnapshot)
             val rowsDyn = stmt.all.apply(stmt, jsArgs)
             val rowCount = rowsDyn.length as Int
             val rows = List(rowCount) { rIdx ->
                 val rowArr = rowsDyn[rIdx]
                 val values = List(colCount) { cIdx -> jsValueToKotlin(rowArr[cIdx]) }
-                ListSqlRow(colNames, values)
+                ListSqlRow(colNames, values, indexMap)
             }
             ListSqlResult(rows)
         }
@@ -470,7 +536,9 @@ private class JsSqlitePreparedStatement(
 
     override suspend fun generatedKeys(): SqlResult? {
         if (lastInsertedIds.isEmpty()) return null
-        val rows = lastInsertedIds.map { id -> ListSqlRow(listOf("last_insert_rowid()"), listOf(id)) }
+        val cols = listOf("last_insert_rowid()")
+        val indexMap = ListSqlRow.buildColumnIndexMap(cols)
+        val rows = lastInsertedIds.map { id -> ListSqlRow(cols, listOf(id), indexMap) }
         return ListSqlResult(rows)
     }
 

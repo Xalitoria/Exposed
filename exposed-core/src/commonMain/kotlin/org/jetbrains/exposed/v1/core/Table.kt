@@ -434,7 +434,6 @@ open class Table(name: String = "") : ColumnSet(), DdlAware {
      * Used for two purposes:
      * 1. Forming primary and foreign key names
      * 2. Comparing table names from database metadata (except MySQL and MariaDB)
-     * @see org.jetbrains.exposed.v1.sql.vendors.VendorDialect.metadataMatchesTable
      * @suppress
      */
     @InternalApi
@@ -1455,7 +1454,7 @@ open class Table(name: String = "") : ColumnSet(), DdlAware {
 
     /** Marks this column as nullable. */
     fun <T : Any> Column<T>.nullable(): Column<T?> {
-        val newColumn = Column<T?>(table, name, columnType)
+        val newColumn = Column<T?>(table, name, columnType.clone())
         newColumn.foreignKey = foreignKey
         newColumn.defaultValueFun = defaultValueFun
         @Suppress("UNCHECKED_CAST")
@@ -1472,7 +1471,11 @@ open class Table(name: String = "") : ColumnSet(), DdlAware {
     @LowPriorityInOverloadResolution
     fun <T : Any, C : CompositeColumn<T>> C.nullable(): CompositeColumn<T?> = apply {
         nullable = true
-        getRealColumns().filter { !it.columnType.nullable }.forEach { (it as Column<Any>).nullable() }
+        getRealColumns().filter { !it.columnType.nullable }.forEach {
+            val col = it as Column<Any>
+            col.nullable()
+            col.columnType.nullable = true
+        }
     } as CompositeColumn<T?>
 
     /**
@@ -1481,6 +1484,9 @@ open class Table(name: String = "") : ColumnSet(), DdlAware {
      * The specified [definition] is appended after the column's name, type, and default value (if any),
      * but before any column constraint definitions. If multiple definition arguments are passed, they
      * will be joined as string representations separated by a single space character.
+     *
+     * **Security note:** [definition] fragments are emitted verbatim into DDL without parameter binding.
+     * Never pass untrusted user input.
      */
     fun <T> Column<T>.withDefinition(vararg definition: Any): Column<T> = apply {
         extraDefinitions.addAll(definition)
@@ -2098,6 +2104,13 @@ open class Table(name: String = "") : ColumnSet(), DdlAware {
         private val charset: String,
         private val collation: String? = null
     ) : TableOption() {
+        init {
+            require(CHARSET_IDENTIFIER_REGEX.matches(charset)) { "Invalid SQL charset identifier: $charset" }
+            if (collation != null) {
+                require(CHARSET_IDENTIFIER_REGEX.matches(collation)) { "Invalid SQL collation identifier: $collation" }
+            }
+        }
+
         override fun toSQL(): String = buildString {
             append("DEFAULT CHARSET=$charset")
             if (collation != null) {
@@ -2110,6 +2123,9 @@ open class Table(name: String = "") : ColumnSet(), DdlAware {
      * Generic table option for database-specific settings not covered by specific option types.
      *
      * Use this for vendor-specific options that don't have a dedicated option class.
+     *
+     * **Security note:** [sql] is emitted verbatim into DDL without validation or parameter binding.
+     * Never pass untrusted user input.
      *
      * Example:
      * ```kotlin
@@ -2269,6 +2285,8 @@ fun ColumnSet.targetTables(): List<Table> = when (this) {
     is Join -> this.table.targetTables() + this.joinParts.flatMap { it.joinPart.targetTables() }
     else -> error("No target provided for update")
 }
+
+private val CHARSET_IDENTIFIER_REGEX = Regex("^[A-Za-z0-9_]+$")
 
 private fun String.isAlreadyQuoted(): Boolean =
     listOf("\"", "'", "`").any { quoteString ->

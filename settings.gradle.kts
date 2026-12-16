@@ -1,5 +1,4 @@
 rootProject.name = "exposed"
-enableFeaturePreview("TYPESAFE_PROJECT_ACCESSORS")
 
 include("exposed-core")
 include("exposed-driver")
@@ -15,7 +14,6 @@ include("exposed-version-catalog")
 
 pluginManagement {
     repositories {
-        google()
         mavenCentral()
         gradlePluginPortal()
     }
@@ -23,7 +21,6 @@ pluginManagement {
 
 dependencyResolutionManagement {
     repositories {
-        google()
         mavenCentral()
     }
 }

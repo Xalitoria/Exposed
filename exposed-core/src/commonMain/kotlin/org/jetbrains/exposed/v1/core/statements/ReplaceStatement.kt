@@ -23,7 +23,7 @@ open class ReplaceStatement<Key : Any>(table: Table) : InsertStatement<Key>(tabl
             H2Dialect.H2CompatibilityMode.MySQL, H2Dialect.H2CompatibilityMode.MariaDB -> MysqlFunctionProvider.INSTANCE
             else -> dialect.functionProvider
         }
-        return functionProvider.replace(table, values.unzip().first, valuesSql, transaction, prepared)
+        return functionProvider.replace(table, values.map { it.first }, valuesSql, transaction, prepared)
     }
 }
 

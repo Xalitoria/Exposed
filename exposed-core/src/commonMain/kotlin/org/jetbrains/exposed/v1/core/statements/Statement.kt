@@ -4,6 +4,8 @@ import org.jetbrains.exposed.v1.core.IColumnType
 import org.jetbrains.exposed.v1.core.Table
 import org.jetbrains.exposed.v1.core.Transaction
 import org.jetbrains.exposed.v1.core.statements.api.ResultApi
+import org.jetbrains.exposed.v1.core.vendors.MysqlDialect
+import org.jetbrains.exposed.v1.core.vendors.PostgreSQLDialect
 
 /**
  * Base class representing an SQL statement that can be executed.
@@ -40,7 +42,11 @@ fun StatementContext.expandArgs(transaction: Transaction): String {
 
     if (!iterator.hasNext()) return sql
 
-    return buildString {
+    val dialect = transaction.db.dialect
+    val isMysql = dialect is MysqlDialect
+    val isPostgres = dialect is PostgreSQLDialect
+
+    return buildString(sql.length + 32) {
         var activeQuote: Char? = null
         var lastPos = 0
 
@@ -48,6 +54,10 @@ fun StatementContext.expandArgs(transaction: Transaction): String {
         while (i < sql.length) {
             val char = sql[i]
             if (activeQuote != null) {
+                if (isMysql && activeQuote == '\'' && char == '\\') {
+                    i += 2
+                    continue
+                }
                 if (char == activeQuote) {
                     if (sql.getOrNull(i + 1) == activeQuote) {
                         i += 2
@@ -61,8 +71,9 @@ fun StatementContext.expandArgs(transaction: Transaction): String {
 
             when {
                 char == '-' && sql.getOrNull(i + 1) == '-' -> {
-                    val nl = sql.indexOfAny(charArrayOf('\n', '\r'), i + 2)
-                    i = if (nl < 0) sql.length else nl + 1
+                    i += 2
+                    while (i < sql.length && sql[i] != '\n' && sql[i] != '\r') i++
+                    if (i < sql.length) i++
                 }
                 char == '/' && sql.getOrNull(i + 1) == '*' -> {
                     var depth = 1
@@ -79,7 +90,17 @@ fun StatementContext.expandArgs(transaction: Transaction): String {
                         }
                     }
                 }
-                char == '\'' || char == '"' -> {
+                isPostgres && char == '$' -> {
+                    val tagEnd = findDollarQuoteTagEnd(sql, i)
+                    if (tagEnd > i) {
+                        val tag = sql.substring(i, tagEnd + 1)
+                        val closeIdx = sql.indexOf(tag, tagEnd + 1)
+                        i = if (closeIdx < 0) sql.length else closeIdx + tag.length
+                    } else {
+                        i++
+                    }
+                }
+                char == '\'' || char == '"' || (isMysql && char == '`') -> {
                     activeQuote = char
                     i++
                 }
@@ -92,7 +113,7 @@ fun StatementContext.expandArgs(transaction: Transaction): String {
                         i++
                         continue
                     }
-                    append(sql.substring(lastPos, i))
+                    append(sql, lastPos, i)
                     lastPos = i + 1
                     @Suppress("UNCHECKED_CAST")
                     val (col, value) = iterator.next()
@@ -104,9 +125,25 @@ fun StatementContext.expandArgs(transaction: Transaction): String {
         }
 
         if (lastPos < sql.length) {
-            append(sql.substring(lastPos))
+            append(sql, lastPos, sql.length)
         }
     }
+}
+
+private fun findDollarQuoteTagEnd(sql: String, start: Int): Int {
+    var j = start + 1
+    if (j >= sql.length) return -1
+    if (sql[j] == '$') return j
+    val first = sql[j]
+    if (first !in 'a'..'z' && first !in 'A'..'Z' && first != '_') return -1
+    j++
+    while (j < sql.length) {
+        val c = sql[j]
+        if (c == '$') return j
+        if (c !in 'a'..'z' && c !in 'A'..'Z' && c !in '0'..'9' && c != '_') return -1
+        j++
+    }
+    return -1
 }
 
 /** Represents the groups that are used to classify the purpose of an SQL statement. */

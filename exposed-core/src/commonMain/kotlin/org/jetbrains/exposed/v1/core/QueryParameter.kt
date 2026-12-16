@@ -110,11 +110,11 @@ inline fun <reified T : Any, R : List<Any>> arrayParam(value: R, dimensions: Int
     return QueryParameter(value, ArrayColumnType(delegateType ?: resolveColumnType(T::class), dimensions = dimensions))
 }
 
-/** Returns the specified [value] as a string query parameter. */
+/** Returns the specified [value] as a floating-point vector query parameter. */
 fun vectorParam(value: FloatArray): Expression<FloatArray> =
     QueryParameter(value, FloatVectorColumnType(value.size, VectorFormat.FLOAT32))
 
-/** Returns the specified [value] as a string query parameter. */
+/** Returns the specified [value] as an integer vector query parameter. */
 fun vectorParam(value: IntArray): Expression<IntArray> =
     QueryParameter(value, IntVectorColumnType(value.size, VectorFormat.INT8))
 

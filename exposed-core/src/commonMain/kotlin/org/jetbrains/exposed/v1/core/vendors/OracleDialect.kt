@@ -153,7 +153,9 @@ internal object OracleFunctionProvider : FunctionProvider() {
         }
         +")"
         expr.orderBy.singleOrNull()?.let { (col, order) ->
-            append(" WITHIN GROUP (ORDER BY ", col, " ", order.name, ")")
+            append(" WITHIN GROUP (ORDER BY ")
+            currentDialect.dataTypeProvider.precessOrderByClause(this, col, order)
+            append(")")
         }
     }
 
@@ -262,7 +264,10 @@ internal object OracleFunctionProvider : FunctionProvider() {
             // Oracle rejects a bound path with ORA-40454: path expression not a literal
             appendStringLiteral("\$" + path.firstOrNull().orEmpty())
             optional?.let {
-                append(" $it")
+                require(ORACLE_JSON_EXISTS_OPTIONAL_REGEX.matches(it)) {
+                    "Invalid Oracle JSON_EXISTS optional clause"
+                }
+                append(" ${it.trim()}")
             }
             append(")")
         }
@@ -364,8 +369,11 @@ internal object OracleFunctionProvider : FunctionProvider() {
         }.toString()
 
         val (leftReserved, rightReserved) = " USING " to " ON "
-        val leftBoundary = statement.indexOf(leftReserved) + leftReserved.length
-        val rightBoundary = statement.indexOf(rightReserved)
+        val leftIndex = statement.indexOf(leftReserved)
+        check(leftIndex >= 0) { "Expected '$leftReserved' clause in UPSERT statement" }
+        val leftBoundary = leftIndex + leftReserved.length
+        val rightBoundary = statement.indexOf(rightReserved, startIndex = leftBoundary)
+        check(rightBoundary >= 0) { "Expected '$rightReserved' clause in UPSERT statement" }
         return statement.replaceRange(leftBoundary, rightBoundary, dualTable)
     }
 
@@ -440,7 +448,7 @@ internal object OracleFunctionProvider : FunctionProvider() {
         transaction: Transaction
     ): String {
         transaction.throwUnsupportedException(
-            "EXPLAIN queries are not currently supported for Oracle. Please log a YouTrack feature extension request."
+            "EXPLAIN queries are not currently supported for Oracle."
         )
     }
 
@@ -489,7 +497,7 @@ open class OracleDialect : VendorDialect(dialectName, OracleDataTypeProvider, Or
     override val supportsSetDefaultReferenceOption: Boolean = false
 
     @Deprecated(
-        "The parameter was moved to JdbcExposedDatabaseMetadata/R2dbcExposedDatabaseMetadata classes",
+        "The parameter was moved to ExposedDatabaseMetadata.",
         ReplaceWith("TransactionManager.current().db.supportsSelectForUpdate")
     )
     override val supportsSelectForUpdate: Boolean = true
@@ -514,9 +522,17 @@ open class OracleDialect : VendorDialect(dialectName, OracleDataTypeProvider, Or
             }
             .let { statements ->
                 if (!columnDiff.nullability) {
-                    val nullableState = if (column.columnType.nullable) "NULL " else "NOT NULL"
-                    statements.map {
-                        it.replace(nullableState, "")
+                    statements.map { stmt ->
+                        if (column.columnType.nullable) {
+                            val stripped = stmt.replace(" NULL ", " ")
+                            if (stripped.endsWith(" NULL") && !stripped.endsWith(" NOT NULL")) {
+                                stripped.removeSuffix(" NULL")
+                            } else {
+                                stripped
+                            }
+                        } else {
+                            stmt.replace(" NOT NULL", "")
+                        }
                     }
                 } else {
                     statements
@@ -529,7 +545,7 @@ open class OracleDialect : VendorDialect(dialectName, OracleDataTypeProvider, Or
 
     override fun createDatabase(name: String): String {
         @OptIn(InternalApi::class)
-        return "CREATE DATABASE ${name.inProperCase()}"
+        return "CREATE DATABASE ${identifierManager.quoteIfNecessary(name.inProperCase())}"
     }
 
     override fun listDatabases(): String = error("This operation is not supported by Oracle dialect")
@@ -543,13 +559,22 @@ open class OracleDialect : VendorDialect(dialectName, OracleDataTypeProvider, Or
             @Suppress("UseRequire")
             throw IllegalArgumentException("You must either provide both <quota> and <on> options or non of them")
         }
+        val password = requireNotNull(schema.password) {
+            "Oracle schema creation requires a non-null password"
+        }
+        require(password.isNotEmpty() && '\u0000' !in password && '"' !in password && '\r' !in password && '\n' !in password) {
+            "Oracle schema password must be non-empty and must not contain double quotes, NUL, or newline characters"
+        }
+        schema.quota?.let { quota ->
+            require(ORACLE_QUOTA_REGEX.matches(quota)) { "Invalid Oracle quota specification: $quota" }
+        }
 
         append("CREATE USER ", schema.identifier)
-        append(" IDENTIFIED BY ", schema.password)
-        appendIfNotNull(" DEFAULT TABLESPACE ", schema.defaultTablespace)
-        appendIfNotNull(" TEMPORARY TABLESPACE ", schema.temporaryTablespace)
-        appendIfNotNull(" QUOTA ", schema.quota)
-        appendIfNotNull(" ON ", schema.on)
+        append(" IDENTIFIED BY \"", password, "\"")
+        appendIfNotNull(" DEFAULT TABLESPACE", schema.defaultTablespace?.let { identifierManager.quoteIfNecessary(it) })
+        appendIfNotNull(" TEMPORARY TABLESPACE", schema.temporaryTablespace?.let { identifierManager.quoteIfNecessary(it) })
+        appendIfNotNull(" QUOTA", schema.quota)
+        appendIfNotNull(" ON", schema.on?.let { identifierManager.quoteIfNecessary(it) })
     }
 
     override fun dropSchema(schema: Schema, cascade: Boolean): String = buildString {
@@ -570,5 +595,12 @@ open class OracleDialect : VendorDialect(dialectName, OracleDataTypeProvider, Or
         return listOf("COMMENT ON COLUMN $fullColumnIdentity IS '$commentStr'")
     }
 
-    companion object : DialectNameProvider("Oracle")
+    companion object : DialectNameProvider("Oracle") {
+        private val ORACLE_QUOTA_REGEX = Regex("^(?:UNLIMITED|[0-9]+[KMGTPE]?)$", RegexOption.IGNORE_CASE)
+    }
 }
+
+private val ORACLE_JSON_EXISTS_OPTIONAL_REGEX = Regex(
+    "^\\s*(?:(?:ERROR|TRUE|FALSE|DEFAULT\\s+[A-Za-z0-9_]+)\\s+ON\\s+(?:ERROR|EMPTY))(?:\\s+(?:ERROR|TRUE|FALSE|DEFAULT\\s+[A-Za-z0-9_]+)\\s+ON\\s+(?:ERROR|EMPTY))*\\s*$",
+    RegexOption.IGNORE_CASE
+)

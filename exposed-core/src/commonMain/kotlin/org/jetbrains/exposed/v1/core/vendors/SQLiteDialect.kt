@@ -16,15 +16,15 @@ internal object SQLiteDataTypeProvider : DataTypeProvider() {
     override fun booleanToStatementString(bool: Boolean) = if (bool) "1" else "0"
     override fun jsonType(): String = "TEXT"
 
-    override fun jsonBType(): String {
-        @Suppress("MagicNumber")
-        @OptIn(InternalApi::class)
-        val supportedVersion = Version(3, 45, 0)
+    @OptIn(InternalApi::class)
+    @Suppress("MagicNumber")
+    private val JSONB_MIN_VERSION = Version(3, 45, 0)
 
+    override fun jsonBType(): String {
         @OptIn(InternalApi::class)
         val currentVersion = Version.from(currentTransaction().db.fullVersion.trim())
 
-        return if (currentVersion.covers(supportedVersion)) blobType() else super.jsonBType()
+        return if (currentVersion.covers(JSONB_MIN_VERSION)) blobType() else super.jsonBType()
     }
 
     override fun processForDefaultValue(e: Expression<*>): String = when (e) {
@@ -121,26 +121,7 @@ internal object SQLiteFunctionProvider : FunctionProvider() {
     }
 
     override fun <T> time(expr: Expression<T>, queryBuilder: QueryBuilder) = queryBuilder {
-        fun QueryBuilder.appendTimePart() {
-            append("SUBSTR(REPLACE(", expr, ", 'T', ' '), INSTR(REPLACE(", expr, ", 'T', ' '), ' ') + 1)")
-        }
-        append("TRIM(SUBSTR(")
-        appendTimePart()
-        append(", 1, CASE WHEN INSTR(")
-        appendTimePart()
-        append(", 'Z') > 0 THEN INSTR(")
-        appendTimePart()
-        append(", 'Z') - 1 WHEN INSTR(")
-        appendTimePart()
-        append(", '+') > 0 THEN INSTR(")
-        appendTimePart()
-        append(", '+') - 1 WHEN INSTR(")
-        appendTimePart()
-        append(", '-') > 0 THEN INSTR(")
-        appendTimePart()
-        append(", '-') - 1 ELSE LENGTH(")
-        appendTimePart()
-        append(") END))")
+        append("STRFTIME('%H:%M:%f', ", expr, ")")
     }
 
     override fun <T> year(expr: Expression<T>, queryBuilder: QueryBuilder): Unit = queryBuilder {
@@ -284,7 +265,7 @@ internal object SQLiteFunctionProvider : FunctionProvider() {
         where: Op<Boolean>?,
         transaction: Transaction
     ): String = with(QueryBuilder(true)) {
-        +insert(false, table, data.unzip().first, expression, transaction)
+        +insert(false, table, data.map { it.first }, expression, transaction)
 
         +" ON CONFLICT"
         if (keyColumns.isNotEmpty()) {
@@ -392,7 +373,10 @@ open class SQLiteDialect : VendorDialect(dialectName, SQLiteDataTypeProvider, SQ
 
         @OptIn(InternalApi::class)
         val tr = currentTransaction()
-        return listOf("ALTER TABLE ${tr.identity(column.table)} RENAME COLUMN ${originalColumnData.name} TO ${tr.identity(column)}")
+        return listOf(
+            "ALTER TABLE ${tr.identity(column.table)} RENAME COLUMN " +
+                "${identifierManager.quoteIfNecessary(originalColumnData.name)} TO ${tr.identity(column)}"
+        )
     }
 
     override fun addPrimaryKey(table: Table, pkName: String?, vararg pkColumns: Column<*>): String {
@@ -400,16 +384,28 @@ open class SQLiteDialect : VendorDialect(dialectName, SQLiteDataTypeProvider, SQ
         return ""
     }
 
+    private fun validateDatabaseName(name: String) {
+        require(name.isNotBlank()) { "SQLite database name must not be blank" }
+        require('\u0000' !in name && '/' !in name && '\\' !in name && ".." !in name) {
+            "SQLite database name must not contain path separators, '..', or NUL characters"
+        }
+    }
+
     override fun createDatabase(name: String): String {
+        validateDatabaseName(name)
         @OptIn(InternalApi::class)
-        return "ATTACH DATABASE '${name.lowercase()}.db' AS ${name.inProperCase()}"
+        val escapedFile = name.lowercase().escapeSingleQuotes()
+        @OptIn(InternalApi::class)
+        val alias = identifierManager.quoteIfNecessary(name.inProperCase())
+        return "ATTACH DATABASE '$escapedFile.db' AS $alias"
     }
 
     override fun listDatabases(): String = "SELECT name FROM pragma_database_list"
 
     override fun dropDatabase(name: String): String {
+        validateDatabaseName(name)
         @OptIn(InternalApi::class)
-        return "DETACH DATABASE ${name.inProperCase()}"
+        return "DETACH DATABASE ${identifierManager.quoteIfNecessary(name.inProperCase())}"
     }
 
     companion object : DialectNameProvider("SQLite")

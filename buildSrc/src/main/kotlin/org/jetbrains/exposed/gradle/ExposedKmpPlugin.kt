@@ -18,6 +18,7 @@ class ExposedKmpPlugin : Plugin<Project> {
             jvm {
                 compilerOptions {
                     jvmTarget.set(JvmTarget.JVM_17)
+                    freeCompilerArgs.add("-Xjdk-release=17")
                 }
             }
 
@@ -32,7 +33,7 @@ class ExposedKmpPlugin : Plugin<Project> {
                 nodejs {
                     testTask {
                         useMocha {
-                            timeout = "30s"
+                            timeout = "60s"
                         }
                     }
                 }

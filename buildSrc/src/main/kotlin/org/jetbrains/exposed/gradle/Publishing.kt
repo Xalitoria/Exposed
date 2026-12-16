@@ -38,7 +38,7 @@ fun MavenPom.configureMavenCentralMetadata(project: Project) {
 
     scm {
         url by "https://github.com/Xalitoria/Exposed"
-        connection by "scm:git:git://github.com/Xalitoria/Exposed.git"
-        developerConnection by "scm:git:git@github.com:Xalitoria/Exposed.git"
+        connection by "scm:git:https://github.com/Xalitoria/Exposed.git"
+        developerConnection by "scm:git:ssh://git@github.com:Xalitoria/Exposed.git"
     }
 }

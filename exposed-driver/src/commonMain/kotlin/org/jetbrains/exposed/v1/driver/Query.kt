@@ -13,7 +13,9 @@ import kotlinx.coroutines.withContext
 import org.jetbrains.exposed.v1.core.AbstractQuery
 import org.jetbrains.exposed.v1.core.ColumnSet
 import org.jetbrains.exposed.v1.core.Expression
+import org.jetbrains.exposed.v1.core.ExpressionWithColumnType
 import org.jetbrains.exposed.v1.core.FieldSet
+import org.jetbrains.exposed.v1.core.IColumnType
 import org.jetbrains.exposed.v1.core.InternalApi
 import org.jetbrains.exposed.v1.core.Op
 import org.jetbrains.exposed.v1.core.QueryBuilder
@@ -29,11 +31,20 @@ import org.jetbrains.exposed.v1.core.targetTables
 import org.jetbrains.exposed.v1.core.transactions.withThreadLocalTransaction
 import org.jetbrains.exposed.v1.core.vendors.ForUpdateOption
 import org.jetbrains.exposed.v1.exceptions.ExposedSQLException
+import org.jetbrains.exposed.v1.exceptions.SqlException
 import org.jetbrains.exposed.v1.exceptions.UnsupportedByDialectException
-import kotlin.time.Clock
+import kotlin.time.TimeSource
 
 /**
- * Pure Kotlin Multiplatform suspending SQL `SELECT` query implementing [Flow] of [ResultRow].
+ * Pure Kotlin Multiplatform suspending SQL `SELECT` query implementing a cold [Flow] of [ResultRow].
+ *
+ * **Mutability**: Builder methods (such as [where], [andWhere], [orWhere], [orderBy], [limit],
+ * [offset], [forUpdate], [adjustSelect], and [adjustWhere]) mutate this instance in place and are
+ * not thread-safe. Call [copy] before branching a query or sharing it across coroutines.
+ *
+ * **Cold execution**: Constructing a [Query] does not touch the database. Every terminal collection
+ * (including [collect], [toList], [first], [firstOrNull], [single], [singleOrNull], [count], and
+ * [empty]) re-executes the SQL statement against the active coroutine [KmpTransaction].
  */
 open class Query(
     set: FieldSet,
@@ -97,7 +108,7 @@ open class Query(
     @OptIn(InternalApi::class)
     override suspend fun collect(collector: FlowCollector<ResultRow>) {
         val tx = currentCoroutineKmpTransaction()
-        if (forUpdate != null && !tx.db.supportsSelectForUpdate) {
+        if (isForUpdate() && !tx.db.supportsSelectForUpdate) {
             throw UnsupportedByDialectException(
                 "FOR UPDATE is not supported by ${tx.db.dialect.name}",
                 tx.db.dialect
@@ -118,25 +129,31 @@ open class Query(
             conn.prepareStatement(sql, returnKeys = false)
         } catch (e: CancellationException) {
             throw e
-        } catch (t: Throwable) {
-            throw ExposedSQLException(t, listOf(ctx), tx)
+        } catch (e: ExposedSQLException) {
+            throw e
+        } catch (e: SqlException) {
+            throw ExposedSQLException(e, listOf(ctx), tx)
         }
 
-        val start = Clock.System.now().toEpochMilliseconds()
+        val start = TimeSource.Monotonic.markNow()
         try {
             val result: ResultApi = try {
                 tx.queryTimeout?.let { stmt.queryTimeoutSeconds = it }
                 (fetchSize ?: tx.db.defaultFetchSize)?.let { stmt.fetchSize = it }
-                stmt.fillParameters(argsList)
+                withThreadLocalTransaction(tx) {
+                    stmt.fillParameters(argsList)
+                }
                 tx.notifyStatementPrepared(stmt)
                 stmt.executeQuery()
             } catch (e: CancellationException) {
                 throw e
-            } catch (t: Throwable) {
-                throw ExposedSQLException(t, listOf(ctx), tx)
+            } catch (e: ExposedSQLException) {
+                throw e
+            } catch (e: SqlException) {
+                throw ExposedSQLException(e, listOf(ctx), tx)
             }
 
-            val elapsed = Clock.System.now().toEpochMilliseconds() - start
+            val elapsed = start.elapsedNow().inWholeMilliseconds
             tx.logAndNotifyAfter(listOf(ctx), stmt, elapsed)
 
             try {
@@ -149,8 +166,10 @@ open class Query(
                         }
                     } catch (e: CancellationException) {
                         throw e
-                    } catch (t: Throwable) {
-                        throw ExposedSQLException(t, listOf(ctx), tx)
+                    } catch (e: ExposedSQLException) {
+                        throw e
+                    } catch (e: SqlException) {
+                        throw ExposedSQLException(e, listOf(ctx), tx)
                     }
                 }
                 mappedFlow.collect { resultRow ->
@@ -200,16 +219,20 @@ open class Query(
             conn.prepareStatement(sql, returnKeys = false)
         } catch (e: CancellationException) {
             throw e
-        } catch (t: Throwable) {
-            throw ExposedSQLException(t, listOf(ctx), tx)
+        } catch (e: ExposedSQLException) {
+            throw e
+        } catch (e: SqlException) {
+            throw ExposedSQLException(e, listOf(ctx), tx)
         }
-        val start = Clock.System.now().toEpochMilliseconds()
+        val start = TimeSource.Monotonic.markNow()
         return try {
             tx.queryTimeout?.let { stmt.queryTimeoutSeconds = it }
-            stmt.fillParameters(argsList)
+            withThreadLocalTransaction(tx) {
+                stmt.fillParameters(argsList)
+            }
             tx.notifyStatementPrepared(stmt)
             val result = stmt.executeQuery()
-            val elapsed = Clock.System.now().toEpochMilliseconds() - start
+            val elapsed = start.elapsedNow().inWholeMilliseconds
             tx.logAndNotifyAfter(listOf(ctx), stmt, elapsed)
             try {
                 val rows = result.mapRows { row -> row.getObject(1, Long::class) ?: 0L }.flowToList()
@@ -219,8 +242,10 @@ open class Query(
             }
         } catch (e: CancellationException) {
             throw e
-        } catch (t: Throwable) {
-            throw ExposedSQLException(t, listOf(ctx), tx)
+        } catch (e: ExposedSQLException) {
+            throw e
+        } catch (e: SqlException) {
+            throw ExposedSQLException(e, listOf(ctx), tx)
         } finally {
             withContext(NonCancellable) {
                 runCatching { stmt.close() }
@@ -259,24 +284,28 @@ open class Query(
  */
 internal class ExpressionColumnMapping(
     val fieldIndex: Map<Expression<*>, Int>,
-    private val distinctExpressions: List<Expression<*>>,
+    private val columnTypes: Array<IColumnType<*>?>,
+    private val exprColumnTypes: Array<ExpressionWithColumnType<*>?>,
     private val sqlPositions: IntArray
 ) {
     @OptIn(InternalApi::class)
     fun createResultRow(row: RowApi): ResultRow {
-        val values = linkedMapOf<Expression<*>, Any?>()
-        for (i in distinctExpressions.indices) {
-            val expr = distinctExpressions[i]
+        val size = sqlPositions.size
+        val data = arrayOfNulls<Any?>(size)
+        for (i in 0 until size) {
             val sqlIndex = sqlPositions[i]
-            val raw = (expr as? org.jetbrains.exposed.v1.core.ExpressionWithColumnType<*>)
-                ?.columnType?.readObject(row, sqlIndex)
-                ?: row.getObject(sqlIndex)
-            values[expr] = raw
+            val exprWithType = exprColumnTypes[i]
+            data[i] = if (exprWithType != null) {
+                exprWithType.columnType.readObject(row, sqlIndex)
+            } else {
+                row.getObject(sqlIndex)
+            }
         }
-        return ResultRow.createAndFillValues(values)
+        return ResultRow.createFromValues(fieldIndex, data, columnTypes)
     }
 }
 
+@OptIn(InternalApi::class)
 internal fun buildExpressionColumnMapping(expressions: List<Expression<*>>): ExpressionColumnMapping {
     val fieldIndex = LinkedHashMap<Expression<*>, Int>(expressions.size)
     val distinctExprs = ArrayList<Expression<*>>(expressions.size)
@@ -288,5 +317,9 @@ internal fun buildExpressionColumnMapping(expressions: List<Expression<*>>): Exp
             sqlPositions.add(idx + 1)
         }
     }
-    return ExpressionColumnMapping(fieldIndex, distinctExprs, sqlPositions.toIntArray())
+    val columnTypes = ResultRow.columnTypesOf(fieldIndex)
+    val exprColumnTypes = Array<ExpressionWithColumnType<*>?>(distinctExprs.size) { i ->
+        distinctExprs[i] as? ExpressionWithColumnType<*>
+    }
+    return ExpressionColumnMapping(fieldIndex, columnTypes, exprColumnTypes, sqlPositions.toIntArray())
 }

@@ -7,18 +7,22 @@ import io.ktor.network.sockets.openReadChannel
 import io.ktor.network.sockets.openWriteChannel
 import io.ktor.utils.io.ByteReadChannel
 import io.ktor.utils.io.ByteWriteChannel
-import io.ktor.utils.io.cancel
 import io.ktor.utils.io.readFully
 import io.ktor.utils.io.writeFully
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import org.jetbrains.exposed.v1.exceptions.SqlException
 import kotlin.concurrent.atomics.AtomicBoolean
 
+private val sharedSelectorManager: SelectorManager by lazy { SelectorManager(Dispatchers.IO) }
+
 private class KtorNativePgTransport(
-    private val selector: SelectorManager,
     private val socket: Socket,
     private val input: ByteReadChannel,
     private val output: ByteWriteChannel
@@ -53,10 +57,8 @@ private class KtorNativePgTransport(
     override suspend fun close() {
         if (!closed.compareAndSet(false, true)) return
         withContext(NonCancellable) {
-            runCatching { input.cancel() }
-            runCatching { output.flushAndClose() }
+            // Do not call output.flushAndClose() concurrently with active I/O; do not close the shared selector.
             runCatching { socket.close() }
-            runCatching { selector.close() }
         }
     }
 }
@@ -66,7 +68,7 @@ actual fun defaultPgTransportFactory(): PgTransportFactory = object : PgTranspor
         connect(host, port, PgConnectOptions())
 
     override suspend fun connect(host: String, port: Int, options: PgConnectOptions): PgTransport {
-        val selector = SelectorManager(Dispatchers.IO)
+        val selector = sharedSelectorManager
         var socket: Socket? = null
         try {
             val connectBlock: suspend () -> Socket = {
@@ -78,12 +80,16 @@ actual fun defaultPgTransportFactory(): PgTransportFactory = object : PgTranspor
                 }
             }
             socket = if (options.connectTimeoutMs > 0L) {
-                withTimeout(options.connectTimeoutMs) { connectBlock() }
+                try {
+                    withTimeout(options.connectTimeoutMs) { connectBlock() }
+                } catch (e: TimeoutCancellationException) {
+                    if (!currentCoroutineContext().isActive) throw e
+                    throw SqlException("Connection to PostgreSQL timed out after ${options.connectTimeoutMs}ms", e)
+                }
             } else {
                 connectBlock()
             }
             return KtorNativePgTransport(
-                selector = selector,
                 socket = socket,
                 input = socket.openReadChannel(),
                 output = socket.openWriteChannel(autoFlush = false)
@@ -91,7 +97,6 @@ actual fun defaultPgTransportFactory(): PgTransportFactory = object : PgTranspor
         } catch (t: Throwable) {
             withContext(NonCancellable) {
                 runCatching { socket?.close() }
-                runCatching { selector.close() }
             }
             throw t
         }

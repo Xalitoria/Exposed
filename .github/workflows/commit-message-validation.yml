@@ -3,10 +3,7 @@
 name: Commit Message Validation
 
 on:
-  # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
-
-  # Triggers the workflow on pull request events targeting the kmp, main, develop/*, and release/* branches
   pull_request:
     branches:
       - kmp
@@ -18,55 +15,47 @@ on:
       - synchronize
       - reopened
 
+permissions:
+  contents: read
+
 jobs:
   validate-commits:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
 
       - name: Validate commit messages
         env:
-          # Base branch of the pull request; falls back to main for workflow_dispatch runs
-          BASE_REF: ${{ github.event.pull_request.base.ref || 'main' }}
+          BASE_REF: ${{ github.event.pull_request.base.ref || 'kmp' }}
+          HEAD_SHA: ${{ github.sha }}
         run: |
-          # Regex for Conventional Commits specification
-          COMMIT_REGEX="^(build|chore|ci|deprecate|docs|feat|fix|perf|refactor|revert|style|test)(!)?(\([^\)]*\))?:\s?(EXPOSED-[0-9]+\s?)?.+$"
-          
-          # Get all commits in the pull request (from base to head)
-          COMMITS=$(git log --format=%s --no-merges origin/"$BASE_REF"..${{ github.sha }})
+          COMMIT_REGEX='^(build|chore|ci|deprecate|docs|feat|fix|perf|refactor|revert|style|test)(!)?(\([^\)]*\))?:\s?(EXPOSED-[0-9]+\s?)?.+$'
 
-          # Initialize counters and store invalid commits
           INVALID_COMMITS=()
-          VALID_COMMITS=()
-          
-          echo "ℹ️ Checking if commit messages are following the Conventional Commits specification..."
+          echo "Checking commit messages against Conventional Commits..."
 
-          # Loop through each commit message
-          IFS=$'\n'
-          for COMMIT_MSG in $COMMITS; do
-            # Check if commit message matches the regex
+          while IFS= read -r COMMIT_MSG; do
+            if [[ -z "$COMMIT_MSG" ]]; then
+              continue
+            fi
             if [[ ! "$COMMIT_MSG" =~ $COMMIT_REGEX ]]; then
               INVALID_COMMITS+=("$COMMIT_MSG")
-              echo -e "❌ $COMMIT_MSG"
+              echo "INVALID: $COMMIT_MSG"
             else
-              VALID_COMMITS+=("$COMMIT_MSG")
-              echo -e "✅ $COMMIT_MSG"
+              echo "OK: $COMMIT_MSG"
             fi
-          done
+          done < <(git log --format=%s --no-merges "origin/${BASE_REF}..${HEAD_SHA}")
 
-          # If there are invalid commits, print the summary
           if [ ${#INVALID_COMMITS[@]} -gt 0 ]; then
             echo ""
-            echo "🛑 Some commit messages are not following the Conventional Commits specification."
-            echo ""
-            echo "Valid commit message format: <type>(<optional scope>): <subject>"
-            echo "Example: fix: Bug in insert"
-            echo "Please check https://www.conventionalcommits.org/en/v1.0.0/#summary"
+            echo "Some commit messages do not follow the Conventional Commits specification."
+            echo "Valid format: <type>(<optional scope>): <subject>"
             exit 1
           fi
 
-          echo "🎉 All commit messages are following the Conventional Commits specification."
+          echo "All commit messages follow the Conventional Commits specification."

@@ -16,6 +16,11 @@ class HashingTransformer(
     override fun unwrap(value: Hashed): String = value.encodedValue
 
     override fun wrap(value: String): Hashed = Hashed(hasher, value)
+
+    override fun equals(other: Any?): Boolean =
+        this === other || (other is HashingTransformer && hasher == other.hasher)
+
+    override fun hashCode(): Int = hasher.hashCode()
 }
 
 /**
@@ -29,4 +34,9 @@ class NullableHashingTransformer(
     override fun unwrap(value: Hashed?): String? = value?.encodedValue
 
     override fun wrap(value: String?): Hashed? = value?.let { Hashed(hasher, it) }
+
+    override fun equals(other: Any?): Boolean =
+        this === other || (other is NullableHashingTransformer && hasher == other.hasher)
+
+    override fun hashCode(): Int = hasher.hashCode()
 }

@@ -5,7 +5,7 @@
       <list>
         <IssueNavigationLink>
           <option name="issueRegexp" value="#(\d+)" />
-          <option name="linkRegexp" value="https://github.com/JetBrains/Exposed/issues/$1" />
+          <option name="linkRegexp" value="https://github.com/Xalitoria/Exposed/issues/$1" />
         </IssueNavigationLink>
       </list>
     </option>

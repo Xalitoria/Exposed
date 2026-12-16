@@ -3,8 +3,6 @@ plugins {
     alias(libs.plugins.maven.publish)
 }
 
-javaPlatform.allowDependencies()
-
 dependencies {
     constraints {
         rootProject.subprojects.forEach { sub ->

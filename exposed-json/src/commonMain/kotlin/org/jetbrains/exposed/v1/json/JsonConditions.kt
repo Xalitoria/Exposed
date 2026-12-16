@@ -49,7 +49,6 @@ class Exists(
  * **Note:** Optional [path] argument is not supported by all vendors; please check the documentation.
  * It is bound as a query parameter, so it is treated as data and must be passed as is, without being escaped on the
  * client side.
- * @sample org.jetbrains.exposed.v1.json.JsonColumnTests.testJsonContains
  */
 fun ExpressionWithColumnType<*>.contains(candidate: Expression<*>, path: String? = null): Contains =
     Contains(this, candidate, path, columnType)
@@ -57,17 +56,18 @@ fun ExpressionWithColumnType<*>.contains(candidate: Expression<*>, path: String?
 /**
  * Checks whether a [candidate] value is contained within [this] JSON expression.
  *
+ * The [candidate] is wrapped using [this] expression's column type (so `json<String>` columns serialize `String`
+ * candidates as JSON strings). To pass a pre-encoded raw JSON fragment string instead, wrap it with `stringParam(...)`
+ * and call the [contains] overload accepting an [Expression].
+ *
  * @param candidate Value to search for in [this] JSON expression.
  * @param path String representing JSON path/keys that match specific fields to search for [candidate].
  * **Note:** Optional [path] argument is not supported by all vendors; please check the documentation.
  * It is bound as a query parameter, so it is treated as data and must be passed as is, without being escaped on the
  * client side.
- * @sample org.jetbrains.exposed.v1.json.JsonColumnTests.testJsonContains
  */
-fun <T> ExpressionWithColumnType<*>.contains(candidate: T, path: String? = null): Contains = when (candidate) {
-    is String -> Contains(this, stringParam(candidate), path, columnType)
-    else -> Contains(this, wrap(candidate), path, columnType)
-}
+fun <T> ExpressionWithColumnType<*>.contains(candidate: T, path: String? = null): Contains =
+    Contains(this, wrap(candidate), path, columnType)
 
 /**
  * Checks whether data exists within [this] JSON expression at the specified [path].
@@ -83,7 +83,6 @@ fun <T> ExpressionWithColumnType<*>.contains(candidate: T, path: String? = null)
  * It is bound as a query parameter on PostgreSQL, and must be either `one` or `all` on MySQL and MariaDB. On Oracle it
  * is a clause of the function and is appended to the statement as is, without being escaped, so it must never contain
  * user input there.
- * @sample org.jetbrains.exposed.v1.json.JsonColumnTests.testJsonExists
  */
 fun ExpressionWithColumnType<*>.exists(vararg path: String, optional: String? = null): Exists =
     Exists(this, path = path, optional, columnType)

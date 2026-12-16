@@ -73,7 +73,7 @@ abstract class Transaction : UserDataHolder(), TransactionInterface {
      * A [StringBuilder] containing string representations of previously executed statements
      * prefixed by their execution time in milliseconds.
      */
-    val statements = StringBuilder()
+    val statements by lazy { StringBuilder() }
 
     /**
      * A mapping of previously executed statements in this transaction, with a string representation of

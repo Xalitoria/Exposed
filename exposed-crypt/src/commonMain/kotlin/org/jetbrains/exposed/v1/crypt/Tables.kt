@@ -10,20 +10,22 @@ import kotlin.jvm.JvmName
  * Creates a character column, with the specified [name], for storing encrypted strings.
  *
  * @param name Name of the column
- * @param cipherTextLength Maximum expected length of encrypted value
+ * @param cipherTextLength Maximum expected length of the encoded ciphertext in characters. Size this using
+ * [Encryptor.maxColLength] with the maximum plaintext **UTF-8 byte** length (not UTF-16 character count, since
+ * multi-byte characters expand up to 4 bytes each).
  * @param encryptor [Encryptor] responsible for performing encryption and decryption of stored values
- * @sample org.jetbrains.exposed.v1.crypt.EncryptedColumnTests.testEncryptedColumnTypeWithAString
+ * @sample org.jetbrains.exposed.v1.crypt.ExposedCryptKmpTest.testEncryptedAndHashedColumnsEndToEnd
  */
 fun Table.encryptedVarchar(name: String, cipherTextLength: Int, encryptor: Encryptor): Column<String> =
     registerColumn(name, EncryptedVarCharColumnType(encryptor, cipherTextLength))
 
 /**
- * Creates a binary column, with the specified [name], for storing encrypted binary strings.
+ * Creates a binary column, with the specified [name], for storing encrypted raw binary data.
  *
  * @param name Name of the column
- * @param cipherByteLength Maximum expected length of encrypted value in bytes
+ * @param cipherByteLength Maximum expected length of the encrypted value in bytes (use [Encryptor.maxByteLength]).
  * @param encryptor [Encryptor] responsible for performing encryption and decryption of stored values
- * @sample org.jetbrains.exposed.v1.crypt.EncryptedColumnTests.testEncryptedColumnTypeWithAString
+ * @sample org.jetbrains.exposed.v1.crypt.ExposedCryptKmpTest.testEncryptedAndHashedColumnsEndToEnd
  */
 fun Table.encryptedBinary(name: String, cipherByteLength: Int, encryptor: Encryptor): Column<ByteArray> =
     registerColumn(name, EncryptedBinaryColumnType(encryptor, cipherByteLength))
@@ -61,6 +63,11 @@ fun Table.encryptedBinary(name: String, cipherByteLength: Int, encryptor: Encryp
  *
  * A stored value can only be verified by the algorithm that produced it, so changing [hasher] on a column that
  * already holds data stops the values written before the change from matching.
+ *
+ * When using a fixed-length `varchar` column with the default [Pbkdf2Hasher] (16-byte salt, 32-byte hash, up to
+ * 7-digit iteration count), encoded hashes are ~91 characters long (`pbkdf2_sha256$<iter>$<salt>$<hash>`);
+ * allocate at least 100+ characters (e.g. `varchar("password", 128)`) or use `text(...)` to leave headroom for
+ * larger salts/digests or algorithm upgrades.
  *
  * @param hasher [Hasher] responsible for hashing values and for verifying them against stored hashes. Defaults
  * to [Pbkdf2Hasher], the pure-KMP algorithm built into `exposed-crypt`.
@@ -103,6 +110,11 @@ fun Column<String>.hashed(hasher: Hasher = Pbkdf2Hasher()): Column<Hashed> =
  *
  * A stored value can only be verified by the algorithm that produced it, so changing [hasher] on a column that
  * already holds data stops the values written before the change from matching.
+ *
+ * When using a fixed-length `varchar` column with the default [Pbkdf2Hasher] (16-byte salt, 32-byte hash, up to
+ * 7-digit iteration count), encoded hashes are ~91 characters long (`pbkdf2_sha256$<iter>$<salt>$<hash>`);
+ * allocate at least 100+ characters (e.g. `varchar("password", 128)`) or use `text(...)` to leave headroom for
+ * larger salts/digests or algorithm upgrades.
  *
  * @param hasher [Hasher] responsible for hashing values and for verifying them against stored hashes. Defaults
  * to [Pbkdf2Hasher], the pure-KMP algorithm built into `exposed-crypt`.

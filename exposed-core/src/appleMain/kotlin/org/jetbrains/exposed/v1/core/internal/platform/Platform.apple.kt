@@ -29,17 +29,22 @@ import kotlin.native.ref.createCleaner
 @InternalApi
 actual class PlatformLock actual constructor() {
     private val mutex = nativeHeap.alloc<pthread_mutex_t>().also { m ->
-        memScoped {
-            val attr = alloc<pthread_mutexattr_t>()
-            check(pthread_mutexattr_init(attr.ptr) == 0) { "pthread_mutexattr_init failed" }
-            try {
-                check(pthread_mutexattr_settype(attr.ptr, PTHREAD_MUTEX_RECURSIVE) == 0) {
-                    "pthread_mutexattr_settype failed"
+        try {
+            memScoped {
+                val attr = alloc<pthread_mutexattr_t>()
+                check(pthread_mutexattr_init(attr.ptr) == 0) { "pthread_mutexattr_init failed" }
+                try {
+                    check(pthread_mutexattr_settype(attr.ptr, PTHREAD_MUTEX_RECURSIVE) == 0) {
+                        "pthread_mutexattr_settype failed"
+                    }
+                    check(pthread_mutex_init(m.ptr, attr.ptr) == 0) { "pthread_mutex_init failed" }
+                } finally {
+                    pthread_mutexattr_destroy(attr.ptr)
                 }
-                check(pthread_mutex_init(m.ptr, attr.ptr) == 0) { "pthread_mutex_init failed" }
-            } finally {
-                pthread_mutexattr_destroy(attr.ptr)
             }
+        } catch (t: Throwable) {
+            nativeHeap.free(m)
+            throw t
         }
     }
 

@@ -13,6 +13,7 @@ import kotlinx.datetime.toLocalDateTime
 import org.jetbrains.exposed.v1.core.datetime.OffsetDateTime
 import org.jetbrains.exposed.v1.core.decimal.BigDecimal
 import org.jetbrains.exposed.v1.core.decimal.BigInteger
+import org.jetbrains.exposed.v1.core.decimal.RoundingMode
 import org.jetbrains.exposed.v1.core.decimal.toBigDecimal
 import org.jetbrains.exposed.v1.core.statements.api.ExposedBlob
 import org.jetbrains.exposed.v1.core.statements.api.RowApi
@@ -23,10 +24,14 @@ import kotlin.uuid.Uuid
 
 /**
  * Reusable in-memory [RowApi] backed by column names and values, providing standard KMP type conversions.
+ *
+ * Callers constructing many rows for the same result set should pass a shared [sharedIndexByLowerName]
+ * built once via [buildColumnIndexMap] to avoid rebuilding lowercase lookup maps per row.
  */
 class ListSqlRow(
     private val columnNames: List<String>,
-    private val values: List<Any?>
+    private val values: List<Any?>,
+    private val sharedIndexByLowerName: Map<String, Int>? = null
 ) : RowApi {
     init {
         require(columnNames.size == values.size) {
@@ -34,16 +39,12 @@ class ListSqlRow(
         }
     }
 
-    private val indexByLowerName: Map<String, Int> by lazy {
-        buildMap(columnNames.size) {
-            columnNames.forEachIndexed { i, col ->
-                val lower = col.lowercase()
-                if (lower !in this) {
-                    put(lower, i)
-                }
-            }
-        }
+    private val lazyIndexByLowerName: Map<String, Int> by lazy {
+        buildColumnIndexMap(columnNames)
     }
+
+    private val indexByLowerName: Map<String, Int>
+        get() = sharedIndexByLowerName ?: lazyIndexByLowerName
 
     override fun getObject(index: Int): Any? {
         val zeroBased = index - 1
@@ -73,6 +74,66 @@ class ListSqlRow(
     }
 
     companion object {
+        private val BIG_INT_ULONG_MAX: BigInteger = BigInteger.parse("18446744073709551615")
+        private val BIG_DEC_ULONG_MAX: BigDecimal = BigDecimal(BIG_INT_ULONG_MAX, 0)
+
+        /**
+         * Builds a case-insensitive column-name-to-index map (first occurrence wins) that can be
+         * shared across all [ListSqlRow] instances in a result set.
+         */
+        fun buildColumnIndexMap(columnNames: List<String>): Map<String, Int> = buildMap(columnNames.size) {
+            columnNames.forEachIndexed { i, col ->
+                val lower = col.lowercase()
+                if (lower !in this) {
+                    put(lower, i)
+                }
+            }
+        }
+
+        private fun conversionError(value: Any, targetType: KClass<*>): Nothing =
+            throw IllegalArgumentException(
+                "Cannot convert value of type ${value::class.simpleName} to ${targetType.simpleName}"
+            )
+
+        private fun rangeError(value: Any, targetType: KClass<*>): Nothing =
+            throw IllegalArgumentException(
+                "Value of type ${value::class.simpleName} is out of range for ${targetType.simpleName}"
+            )
+
+        private fun toUnsignedLongInRange(value: Any, max: Long, targetType: KClass<*>): Long = when (value) {
+            is BigInteger -> {
+                if (value.signum() < 0 || value > BigInteger.valueOf(max)) rangeError(value, targetType)
+                value.toLong()
+            }
+            is BigDecimal -> {
+                if (value.signum() < 0 || value > BigDecimal.valueOf(max)) rangeError(value, targetType)
+                value.toLong()
+            }
+            is Double -> {
+                if (!value.isFinite() || value < 0.0 || value > max.toDouble()) rangeError(value, targetType)
+                value.toLong()
+            }
+            is Float -> {
+                val d = value.toDouble()
+                if (!d.isFinite() || d < 0.0 || d > max.toDouble()) rangeError(value, targetType)
+                d.toLong()
+            }
+            is Number -> {
+                val l = value.toLong()
+                if (l < 0L || l > max) rangeError(value, targetType)
+                l
+            }
+            else -> {
+                val parsed = try {
+                    value.toString().trim().toLong()
+                } catch (_: NumberFormatException) {
+                    conversionError(value, targetType)
+                }
+                if (parsed < 0L || parsed > max) rangeError(value, targetType)
+                parsed
+            }
+        }
+
         @Suppress("UNCHECKED_CAST")
         fun <T : Any> convertValue(value: Any?, type: KClass<T>): T? {
             if (value == null) return null
@@ -91,9 +152,9 @@ class ListSqlRow(
                     is String -> when (value.trim().lowercase()) {
                         "true", "1", "t", "yes", "y" -> true
                         "false", "0", "f", "no", "n" -> false
-                        else -> throw IllegalArgumentException("Cannot convert '$value' to Boolean")
+                        else -> conversionError(value, type)
                     }
-                    else -> throw IllegalArgumentException("Cannot convert $value (${value::class.simpleName}) to Boolean")
+                    else -> conversionError(value, type)
                 }
                 Byte::class -> when (value) {
                     is Number -> value.toByte()
@@ -104,11 +165,7 @@ class ListSqlRow(
                 }
                 UByte::class -> when (value) {
                     is UByte -> value
-                    is Byte -> value.toUByte()
-                    is Number -> value.toShort().toUByte()
-                    is BigDecimal -> value.toShort().toUByte()
-                    is BigInteger -> value.toShort().toUByte()
-                    else -> value.toString().trim().toUByte()
+                    else -> toUnsignedLongInRange(value, UByte.MAX_VALUE.toLong(), UByte::class).toUByte()
                 }
                 Short::class -> when (value) {
                     is Number -> value.toShort()
@@ -119,11 +176,7 @@ class ListSqlRow(
                 }
                 UShort::class -> when (value) {
                     is UShort -> value
-                    is Short -> value.toUShort()
-                    is Number -> value.toInt().toUShort()
-                    is BigDecimal -> value.toInt().toUShort()
-                    is BigInteger -> value.toInt().toUShort()
-                    else -> value.toString().trim().toUShort()
+                    else -> toUnsignedLongInRange(value, UShort.MAX_VALUE.toLong(), UShort::class).toUShort()
                 }
                 Int::class -> when (value) {
                     is Number -> value.toInt()
@@ -134,11 +187,7 @@ class ListSqlRow(
                 }
                 UInt::class -> when (value) {
                     is UInt -> value
-                    is Int -> value.toUInt()
-                    is Number -> value.toLong().toUInt()
-                    is BigDecimal -> value.toLong().toUInt()
-                    is BigInteger -> value.toLong().toUInt()
-                    else -> value.toString().trim().toUInt()
+                    else -> toUnsignedLongInRange(value, UInt.MAX_VALUE.toLong(), UInt::class).toUInt()
                 }
                 Long::class -> when (value) {
                     is Number -> value.toLong()
@@ -149,11 +198,37 @@ class ListSqlRow(
                 }
                 ULong::class -> when (value) {
                     is ULong -> value
-                    is Long -> value.toULong()
-                    is BigInteger -> value.toString().toULong()
-                    is BigDecimal -> value.toLong().toULong()
-                    is Number -> value.toLong().toULong()
-                    else -> value.toString().trim().toULong()
+                    is BigInteger -> {
+                        if (value.signum() < 0 || value > BIG_INT_ULONG_MAX) rangeError(value, ULong::class)
+                        value.toString().toULong()
+                    }
+                    is BigDecimal -> {
+                        if (value.signum() < 0 || value > BIG_DEC_ULONG_MAX) rangeError(value, ULong::class)
+                        if (value < BigDecimal.ONE) 0uL
+                        else value.setScale(0, RoundingMode.DOWN).unscaledValue().toString().toULong()
+                    }
+                    is Double -> {
+                        if (!value.isFinite() || value < 0.0 || value >= 18446744073709551616.0) {
+                            rangeError(value, ULong::class)
+                        }
+                        value.toULong()
+                    }
+                    is Float -> {
+                        if (!value.isFinite() || value < 0.0f || value >= 18446744073709551616.0f) {
+                            rangeError(value, ULong::class)
+                        }
+                        value.toULong()
+                    }
+                    is Number -> {
+                        val l = value.toLong()
+                        if (l < 0L) rangeError(value, ULong::class)
+                        l.toULong()
+                    }
+                    else -> try {
+                        value.toString().trim().toULong()
+                    } catch (_: NumberFormatException) {
+                        conversionError(value, ULong::class)
+                    }
                 }
                 Float::class -> when (value) {
                     is Number -> value.toFloat()
@@ -171,7 +246,7 @@ class ListSqlRow(
                     is Char -> value
                     is Number -> value.toInt().toChar()
                     is String -> value.single()
-                    else -> throw IllegalArgumentException("Cannot convert $value to Char")
+                    else -> conversionError(value, type)
                 }
                 BigInteger::class -> when (value) {
                     is BigInteger -> value
@@ -192,20 +267,20 @@ class ListSqlRow(
                     is ByteArray -> value
                     is ExposedBlob -> value.bytes
                     is String -> value.encodeToByteArray()
-                    else -> throw IllegalArgumentException("Cannot convert $value to ByteArray")
+                    else -> conversionError(value, type)
                 }
                 ExposedBlob::class -> when (value) {
                     is ExposedBlob -> value
                     is ByteArray -> ExposedBlob(value)
                     is String -> ExposedBlob(value.encodeToByteArray())
-                    else -> throw IllegalArgumentException("Cannot convert $value to ExposedBlob")
+                    else -> conversionError(value, type)
                 }
                 Uuid::class -> when (value) {
                     is Uuid -> value
                     is ByteArray -> Uuid.fromByteArray(value)
                     is ExposedBlob -> Uuid.fromByteArray(value.bytes)
                     is String -> Uuid.parse(value.trim())
-                    else -> throw IllegalArgumentException("Cannot convert $value to Uuid")
+                    else -> conversionError(value, type)
                 }
                 LocalDate::class -> when (value) {
                     is LocalDate -> value
@@ -248,18 +323,16 @@ class ListSqlRow(
                     is Array<*> -> FloatArray(value.size) { (value[it] as Number).toFloat() }
                     is String -> value.trim().trim('[', ']').takeIf { it.isNotBlank() }
                         ?.split(",")?.map { it.trim().toFloat() }?.toFloatArray() ?: FloatArray(0)
-                    else -> throw IllegalArgumentException("Cannot convert $value to FloatArray")
+                    else -> conversionError(value, type)
                 }
                 IntArray::class -> when (value) {
                     is IntArray -> value
                     is Array<*> -> IntArray(value.size) { (value[it] as Number).toInt() }
                     is String -> value.trim().trim('[', ']').takeIf { it.isNotBlank() }
                         ?.split(",")?.map { it.trim().toInt() }?.toIntArray() ?: IntArray(0)
-                    else -> throw IllegalArgumentException("Cannot convert $value to IntArray")
+                    else -> conversionError(value, type)
                 }
-                else -> throw IllegalArgumentException(
-                    "Cannot convert value of type ${value::class.simpleName} to ${type.simpleName}"
-                )
+                else -> conversionError(value, type)
             }
             return converted as T
         }
@@ -298,6 +371,10 @@ class ListSqlRow(
 
 /**
  * Simple materialized [SqlResult] backed by a list of [RowApi] rows.
+ *
+ * **Single-consumption**: The [Flow] returned by [mapRows] may be collected at most once per
+ * instance; collecting it a second time throws [IllegalStateException]. Use [EMPTY] when a
+ * stateless, repeatedly collectible empty result is required.
  */
 class ListSqlResult(
     private val rows: List<RowApi>

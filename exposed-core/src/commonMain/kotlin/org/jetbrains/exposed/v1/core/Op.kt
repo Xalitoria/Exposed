@@ -414,7 +414,7 @@ class OrBitOp<T, S : T>(
 }
 
 /**
- * Represents an SQL operator that performs a bitwise `or` on [expr1] and [expr2].
+ * Represents an SQL operator that performs a bitwise `xor` on [expr1] and [expr2].
  */
 class XorBitOp<T, S : T>(
     /** The left-hand side operand. */

@@ -1,5 +1,5 @@
 blank_issues_enabled: true
 contact_links:
-  - name: Create
-    url: https://youtrack.jetbrains.com/newIssue?project=EXPOSED
-    about: Please report any new issue using YouTrack
+  - name: GitHub Issues
+    url: https://github.com/Xalitoria/Exposed/issues/new
+    about: Report a bug or request a feature for Exposed KMP

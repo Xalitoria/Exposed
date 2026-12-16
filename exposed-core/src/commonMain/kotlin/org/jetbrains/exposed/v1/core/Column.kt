@@ -146,10 +146,10 @@ class Column<T>(
         if (defaultValue != null) {
             val expressionSQL = currentDialect.dataTypeProvider.processForDefaultValue(defaultValue)
             if (!currentDialect.isAllowedAsColumnDefault(defaultValue)) {
-                val clientDefault = when {
-                    defaultValueFun != null && dbDefaultValue == null -> " Expression will be evaluated on the client."
-                    !columnType.nullable -> " Column will be created with NULL marker."
-                    else -> ""
+                val clientDefault = if (!columnType.nullable) {
+                    " Column will be created with NULL marker."
+                } else {
+                    ""
                 }
                 exposedLogger.error("${currentDialect.name} ${tr.db.version} doesn't support expression '$expressionSQL' as default value.$clientDefault")
             } else {
@@ -158,7 +158,7 @@ class Column<T>(
                     @OptIn(InternalApi::class)
                     val tableName = column.table.tableNameWithoutScheme
                     val columnName = column.name
-                    val constraintName = "DF_${tableName}_$columnName"
+                    val constraintName = tr.db.identifierManager.quoteIfNecessary("DF_${tableName}_$columnName")
                     append(" CONSTRAINT $constraintName DEFAULT $expressionSQL")
                 } else {
                     append(" DEFAULT $expressionSQL")
@@ -219,6 +219,9 @@ class Column<T>(
         it.extraDefinitions = this.extraDefinitions
         it.columnComment = this.columnComment
     }
+
+    internal fun withComment(comment: String?): Column<T> =
+        if (columnComment == comment) this else withColumnType(columnType).also { it.columnComment = comment }
 
     override fun compareTo(other: Column<*>): Int = comparator.compare(this, other)
 

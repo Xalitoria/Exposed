@@ -61,10 +61,34 @@ infix fun Op<Boolean>.orIfNotNull(op: Expression<Boolean>?): Op<Boolean> =
     op?.let { this or it } ?: this
 
 /** Reduces this list to a single expression by performing an `and` operation between all the expressions in the list. */
-fun List<Op<Boolean>>.compoundAnd(): Op<Boolean> = reduce(Op<Boolean>::and)
+fun List<Op<Boolean>>.compoundAnd(): Op<Boolean> {
+    if (isEmpty()) throw UnsupportedOperationException("Empty list can't be reduced.")
+    if (size == 1) return first()
+    var total = 0
+    for (op in this) {
+        total += if (op is AndOp) op.expressions.size else 1
+    }
+    val flattened = ArrayList<Expression<Boolean>>(total)
+    for (op in this) {
+        if (op is AndOp) flattened.addAll(op.expressions) else flattened.add(op)
+    }
+    return AndOp(flattened)
+}
 
 /** Reduces this list to a single expression by performing an `or` operation between all the expressions in the list. */
-fun List<Op<Boolean>>.compoundOr(): Op<Boolean> = reduce(Op<Boolean>::or)
+fun List<Op<Boolean>>.compoundOr(): Op<Boolean> {
+    if (isEmpty()) throw UnsupportedOperationException("Empty list can't be reduced.")
+    if (size == 1) return first()
+    var total = 0
+    for (op in this) {
+        total += if (op is OrOp) op.expressions.size else 1
+    }
+    val flattened = ArrayList<Expression<Boolean>>(total)
+    for (op in this) {
+        if (op is OrOp) flattened.addAll(op.expressions) else flattened.add(op)
+    }
+    return OrOp(flattened)
+}
 
 /** Returns the result of performing a logical `and` operation between this expression and the [op]. */
 inline fun Expression<Boolean>.and(op: () -> Op<Boolean>): Op<Boolean> = and(op())
@@ -546,7 +570,7 @@ infix fun <T> ExpressionWithColumnType<T>.hasFlag(t: T): EqOp = EqOp(AndBitOp(th
 /**
  * Performs a bitwise `and` on this expression and expression [t].
  */
-infix fun <T> ExpressionWithColumnType<T>.hasFlag(t: Expression<T>): EqOp = EqOp(AndBitOp(this, t, columnType), wrap(t))
+infix fun <T> ExpressionWithColumnType<T>.hasFlag(t: Expression<T>): EqOp = EqOp(AndBitOp(this, t, columnType), t)
 
 // Pattern Matching
 

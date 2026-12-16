@@ -12,7 +12,7 @@ import kotlin.js.JsAny
 import kotlin.js.js
 
 private fun wasmJsCryptoRandomBytes(len: Int): JsAny =
-    js("(() => { const a = new Uint8Array(len); globalThis.crypto.getRandomValues(a); return a; })()")
+    js("(() => { const c = globalThis.crypto; if (!c || typeof c.getRandomValues !== 'function') { throw new Error('Web Crypto API (globalThis.crypto.getRandomValues) is not available'); } const a = new Uint8Array(len); c.getRandomValues(a); return a; })()")
 
 private fun wasmJsUint8Get(arr: JsAny, i: Int): Int = js("arr[i]")
 
@@ -73,7 +73,7 @@ actual class ConcurrentDeque<T : Any> actual constructor() : Iterable<T> {
     actual fun remove(element: T): Boolean = deque.remove(element)
     actual operator fun contains(element: T): Boolean = deque.contains(element)
     actual fun clear() = deque.clear()
-    override fun iterator(): Iterator<T> = deque.toList().iterator()
+    actual override fun iterator(): Iterator<T> = deque.toList().iterator()
 }
 
 @InternalApi

@@ -1,47 +1,37 @@
 # exposed-bom
-Bill of Materials for all Exposed modules
 
-# Maven
-```xml
-<dependencyManagement>
-    <dependencies>
-        <dependency>
-            <groupId>org.jetbrains.exposed</groupId>
-            <artifactId>exposed-bom</artifactId>
-            <version>1.6.1</version>
-            <type>pom</type>
-            <scope>import</scope>
-        </dependency>
-    </dependencies>
-</dependencyManagement>
+Bill of Materials (`java-platform`) for version alignment across all published Exposed KMP modules under `com.xalitoria.exposed`.
 
-<dependencies>
-    <dependency>
-        <groupId>org.jetbrains.exposed</groupId>
-        <artifactId>exposed-core</artifactId>
-    </dependency>
-    <dependency>
-        <groupId>org.jetbrains.exposed</groupId>
-        <artifactId>exposed-dao</artifactId>
-    </dependency>
-    <dependency>
-        <groupId>org.jetbrains.exposed</groupId>
-        <artifactId>exposed-jdbc</artifactId>
-    </dependency>
-</dependencies>
-```
+> Note: Maven coordinates use `com.xalitoria.exposed`, while Kotlin source packages intentionally remain `org.jetbrains.exposed.v1.*` for drop-in compatibility with upstream Exposed imports.
 
-# Gradle
+## Gradle (Kotlin Multiplatform)
+
 ```kotlin
 repositories {
-    // Versions after 0.33.1
     mavenCentral()
 }
 
-dependencies {
-    implementation(platform("org.jetbrains.exposed:exposed-bom:1.6.1"))
-    implementation("org.jetbrains.exposed", "exposed-core")
-    implementation("org.jetbrains.exposed", "exposed-dao")
-    implementation("org.jetbrains.exposed", "exposed-jdbc")
+kotlin {
+    sourceSets {
+        commonMain.dependencies {
+            implementation(project.dependencies.platform("com.xalitoria.exposed:exposed-bom:2.0.0-kmp-SNAPSHOT"))
+            implementation("com.xalitoria.exposed:exposed-core")
+            implementation("com.xalitoria.exposed:exposed-driver")
+            implementation("com.xalitoria.exposed:exposed-driver-sqlite")
+            implementation("com.xalitoria.exposed:exposed-dao")
+        }
+    }
 }
 ```
+
+## Included Modules
+
+- `exposed-core`
+- `exposed-driver`
+- `exposed-driver-sqlite`
+- `exposed-driver-postgres`
+- `exposed-dao`
+- `exposed-kotlin-datetime`
+- `exposed-json`
+- `exposed-crypt`
+- `exposed-migration-core`

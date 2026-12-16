@@ -14,8 +14,14 @@ import kotlin.collections.filterIsInstance
  */
 abstract class Function<T>(override val columnType: IColumnType<T & Any>) : ExpressionWithColumnType<T>()
 
+private val CUSTOM_FUNCTION_NAME_REGEX = Regex("^[A-Za-z_][A-Za-z0-9_$.]*$")
+
 /**
  * Represents a custom SQL function.
+ *
+ * **Security note:** [functionName] is emitted directly into SQL without parameter binding. Never pass untrusted
+ * user input as [functionName]. Only simple or schema-qualified SQL identifiers matching
+ * `[A-Za-z_][A-Za-z0-9_$.]*` are accepted.
  */
 open class CustomFunction<T>(
     /** Returns the name of the function. */
@@ -24,6 +30,12 @@ open class CustomFunction<T>(
     /** Returns the list of arguments of this function. */
     vararg val expr: Expression<*>
 ) : Function<T>(columnType) {
+    init {
+        require(CUSTOM_FUNCTION_NAME_REGEX.matches(functionName)) {
+            "Invalid SQL function name: $functionName"
+        }
+    }
+
     override fun toQueryBuilder(queryBuilder: QueryBuilder): Unit = queryBuilder {
         append(functionName, '(')
         expr.appendTo { +it }
@@ -33,6 +45,9 @@ open class CustomFunction<T>(
 
 /**
  * Represents a custom SQL binary operator.
+ *
+ * **Security note:** [operatorName] is emitted verbatim into SQL without validation or parameter binding.
+ * Never pass untrusted user input as [operatorName].
  */
 open class CustomOperator<T>(
     /** Returns the name of the operator. */

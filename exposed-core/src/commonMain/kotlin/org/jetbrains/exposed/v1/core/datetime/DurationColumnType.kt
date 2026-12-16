@@ -10,6 +10,10 @@ import kotlin.time.Duration.Companion.nanoseconds
 /**
  * Base column type for storing duration/time interval values as nanosecond `BIGINT` values.
  *
+ * `Long.MAX_VALUE` and `Long.MIN_VALUE` are reserved as sentinels for [Duration.INFINITE] and `-Duration.INFINITE`.
+ * Finite durations whose magnitude exceeds `Long.MAX_VALUE - 1` nanoseconds (approximately ±292 years) are rejected
+ * with [IllegalArgumentException] instead of silently saturating into infinity.
+ *
  * @param T The application-specific duration type (e.g., [kotlin.time.Duration])
  */
 abstract class DurationColumnType<T> : ColumnType<T>() {
@@ -19,8 +23,17 @@ abstract class DurationColumnType<T> : ColumnType<T>() {
 
     override fun sqlType(): String = currentDialect.dataTypeProvider.longType()
 
+    private fun toWholeNanosecondsChecked(duration: Duration): Long {
+        if (duration.isInfinite()) return duration.inWholeNanoseconds
+        val nanos = duration.inWholeNanoseconds
+        require(nanos != Long.MAX_VALUE && nanos != Long.MIN_VALUE) {
+            "Finite duration $duration exceeds nanosecond BIGINT range (approx. +/-292 years)"
+        }
+        return nanos
+    }
+
     override fun nonNullValueToString(value: T & Any): String {
-        return toDuration(value).inWholeNanoseconds.toString()
+        return toWholeNanosecondsChecked(toDuration(value)).toString()
     }
 
     private fun durationValueFromDB(value: Any): Duration = when (value) {
@@ -40,5 +53,5 @@ abstract class DurationColumnType<T> : ColumnType<T>() {
 
     override fun valueFromDB(value: Any): T? = fromDuration(durationValueFromDB(value))
 
-    override fun notNullValueToDB(value: T & Any): Any = toDuration(value).inWholeNanoseconds
+    override fun notNullValueToDB(value: T & Any): Any = toWholeNanosecondsChecked(toDuration(value))
 }

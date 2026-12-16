@@ -6,8 +6,8 @@ package org.jetbrains.exposed.v1.core
  */
 @RequiresOptIn(
     message = "This database migration API is experimental. " +
-        "Its usage must be marked with '@OptIn(org.jetbrains.exposed.v1.sql.ExperimentalDatabaseMigrationApi::class)' " +
-        "or '@org.jetbrains.exposed.v1.sql.ExperimentalDatabaseMigrationApi'."
+        "Its usage must be marked with '@OptIn(org.jetbrains.exposed.v1.core.ExperimentalDatabaseMigrationApi::class)' " +
+        "or '@org.jetbrains.exposed.v1.core.ExperimentalDatabaseMigrationApi'."
 )
 @Target(AnnotationTarget.FUNCTION)
 annotation class ExperimentalDatabaseMigrationApi
@@ -18,8 +18,8 @@ annotation class ExperimentalDatabaseMigrationApi
  */
 @RequiresOptIn(
     message = "This API is experimental and the behavior defined by setting this value to 'true' is now the default. " +
-        "Its usage must be marked with '@OptIn(org.jetbrains.exposed.v1.sql.ExperimentalKeywordApi::class)' " +
-        "or '@org.jetbrains.exposed.v1.sql.ExperimentalKeywordApi'."
+        "Its usage must be marked with '@OptIn(org.jetbrains.exposed.v1.core.ExperimentalKeywordApi::class)' " +
+        "or '@org.jetbrains.exposed.v1.core.ExperimentalKeywordApi'."
 )
 @Target(AnnotationTarget.PROPERTY)
 annotation class ExperimentalKeywordApi

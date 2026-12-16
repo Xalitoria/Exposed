@@ -12,6 +12,7 @@ import kotlinx.cinterop.ptr
 import kotlinx.cinterop.usePinned
 import org.jetbrains.exposed.v1.core.InternalApi
 import platform.posix.EINTR
+import platform.posix.O_CLOEXEC
 import platform.posix.O_RDONLY
 import platform.posix.PTHREAD_MUTEX_RECURSIVE
 import platform.posix.close
@@ -32,17 +33,22 @@ import kotlin.native.ref.createCleaner
 @InternalApi
 actual class PlatformLock actual constructor() {
     private val mutex = nativeHeap.alloc<pthread_mutex_t>().also { m ->
-        memScoped {
-            val attr = alloc<pthread_mutexattr_t>()
-            check(pthread_mutexattr_init(attr.ptr) == 0) { "pthread_mutexattr_init failed" }
-            try {
-                check(pthread_mutexattr_settype(attr.ptr, PTHREAD_MUTEX_RECURSIVE.convert()) == 0) {
-                    "pthread_mutexattr_settype failed"
+        try {
+            memScoped {
+                val attr = alloc<pthread_mutexattr_t>()
+                check(pthread_mutexattr_init(attr.ptr) == 0) { "pthread_mutexattr_init failed" }
+                try {
+                    check(pthread_mutexattr_settype(attr.ptr, PTHREAD_MUTEX_RECURSIVE.convert()) == 0) {
+                        "pthread_mutexattr_settype failed"
+                    }
+                    check(pthread_mutex_init(m.ptr, attr.ptr) == 0) { "pthread_mutex_init failed" }
+                } finally {
+                    pthread_mutexattr_destroy(attr.ptr)
                 }
-                check(pthread_mutex_init(m.ptr, attr.ptr) == 0) { "pthread_mutex_init failed" }
-            } finally {
-                pthread_mutexattr_destroy(attr.ptr)
             }
+        } catch (t: Throwable) {
+            nativeHeap.free(m)
+            throw t
         }
     }
 
@@ -65,7 +71,7 @@ actual class PlatformLock actual constructor() {
 actual fun secureRandomBytes(size: Int): ByteArray {
     require(size >= 0) { "size must be non-negative: $size" }
     if (size == 0) return ByteArray(0)
-    val fd = open("/dev/urandom", O_RDONLY)
+    val fd = open("/dev/urandom", O_RDONLY or O_CLOEXEC)
     check(fd >= 0) { "Failed to open /dev/urandom (errno=$errno)" }
     val out = ByteArray(size)
     try {

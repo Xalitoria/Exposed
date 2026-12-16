@@ -16,17 +16,30 @@ private external fun wasiRandomGet(bufPtr: Int, bufLen: Int): Int
 @InternalApi
 actual val PlatformIoDispatcher: CoroutineDispatcher = Dispatchers.Default
 
+private const val WASI_RANDOM_CHUNK_SIZE = 65536
+
 @OptIn(UnsafeWasmMemoryApi::class)
 @InternalApi
 actual fun secureRandomBytes(size: Int): ByteArray {
     require(size >= 0) { "size must be non-negative: $size" }
     if (size == 0) return ByteArray(0)
-    return withScopedMemoryAllocator { allocator ->
-        val ptr = allocator.allocate(size)
-        val errno = wasiRandomGet(ptr.address.toInt(), size)
-        check(errno == 0) { "WASI random_get failed with errno=$errno" }
-        ByteArray(size) { i -> (ptr + i).loadByte() }
+    val out = ByteArray(size)
+    val bufSize = minOf(WASI_RANDOM_CHUNK_SIZE, size)
+    withScopedMemoryAllocator { allocator ->
+        val ptr = allocator.allocate(bufSize)
+        val ptrAddr = ptr.address.toInt()
+        var offset = 0
+        while (offset < size) {
+            val chunkLen = minOf(bufSize, size - offset)
+            val errno = wasiRandomGet(ptrAddr, chunkLen)
+            check(errno == 0) { "WASI random_get failed with errno=$errno" }
+            for (i in 0 until chunkLen) {
+                out[offset + i] = (ptr + i).loadByte()
+            }
+            offset += chunkLen
+        }
     }
+    return out
 }
 
 @InternalApi
@@ -66,7 +79,7 @@ actual class ConcurrentDeque<T : Any> actual constructor() : Iterable<T> {
     actual fun remove(element: T): Boolean = deque.remove(element)
     actual operator fun contains(element: T): Boolean = deque.contains(element)
     actual fun clear() = deque.clear()
-    override fun iterator(): Iterator<T> = deque.toList().iterator()
+    actual override fun iterator(): Iterator<T> = deque.toList().iterator()
 }
 
 @InternalApi

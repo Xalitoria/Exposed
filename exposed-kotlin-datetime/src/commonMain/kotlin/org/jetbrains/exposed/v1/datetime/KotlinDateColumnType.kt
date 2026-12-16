@@ -21,6 +21,7 @@ class KotlinLocalDateColumnType : LocalDateColumnType<LocalDate>() {
     override fun clone(): KotlinLocalDateColumnType = KotlinLocalDateColumnType().also { it.nullable = nullable }
 
     companion object {
+        /** Shared read-only prototype; always call [clone] when constructing expressions or mutating [nullable]. */
         internal val INSTANCE = KotlinLocalDateColumnType()
     }
 }
@@ -31,12 +32,8 @@ class KotlinLocalDateTimeColumnType : LocalDateTimeColumnType<LocalDateTime>() {
     override fun fromLocalDateTime(value: LocalDateTime) = value
     override fun clone(): KotlinLocalDateTimeColumnType = KotlinLocalDateTimeColumnType().also { it.nullable = nullable }
 
-    override fun valueFromDB(value: Any): LocalDateTime? = when (value) {
-        is LocalDateTime -> value
-        else -> super.valueFromDB(value)
-    }
-
     companion object {
+        /** Shared read-only prototype; always call [clone] when constructing expressions or mutating [nullable]. */
         internal val INSTANCE = KotlinLocalDateTimeColumnType()
     }
 }
@@ -47,12 +44,8 @@ class KotlinLocalTimeColumnType : LocalTimeColumnType<LocalTime>() {
     override fun fromLocalTime(value: LocalTime) = value
     override fun clone(): KotlinLocalTimeColumnType = KotlinLocalTimeColumnType().also { it.nullable = nullable }
 
-    override fun valueFromDB(value: Any): LocalTime? = when (value) {
-        is LocalTime -> value
-        else -> super.valueFromDB(value)
-    }
-
     companion object {
+        /** Shared read-only prototype; always call [clone] when constructing expressions or mutating [nullable]. */
         internal val INSTANCE = KotlinLocalTimeColumnType()
     }
 }
@@ -64,6 +57,7 @@ class KotlinInstantColumnType : InstantColumnType<Instant>() {
     override fun clone(): KotlinInstantColumnType = KotlinInstantColumnType().also { it.nullable = nullable }
 
     companion object {
+        /** Shared read-only prototype; always call [clone] when constructing expressions or mutating [nullable]. */
         internal val INSTANCE = KotlinInstantColumnType()
     }
 }
@@ -75,6 +69,7 @@ class KotlinOffsetDateTimeColumnType : OffsetDateTimeColumnType<OffsetDateTime>(
     override fun clone(): KotlinOffsetDateTimeColumnType = KotlinOffsetDateTimeColumnType().also { it.nullable = nullable }
 
     companion object {
+        /** Shared read-only prototype; always call [clone] when constructing expressions or mutating [nullable]. */
         internal val INSTANCE = KotlinOffsetDateTimeColumnType()
     }
 }
@@ -86,6 +81,7 @@ class KotlinDurationColumnType : DurationColumnType<Duration>() {
     override fun clone(): KotlinDurationColumnType = KotlinDurationColumnType().also { it.nullable = nullable }
 
     companion object {
+        /** Shared read-only prototype; always call [clone] when constructing expressions or mutating [nullable]. */
         internal val INSTANCE = KotlinDurationColumnType()
     }
 }

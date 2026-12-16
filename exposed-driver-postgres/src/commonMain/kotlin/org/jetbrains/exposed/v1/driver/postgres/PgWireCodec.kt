@@ -67,6 +67,10 @@ internal data class PgFieldDescription(
 
 /**
  * Pure Kotlin Multiplatform PostgreSQL Wire Protocol v3.0 encoder/decoder.
+ *
+ * Implements the text-format subset of the v3.0 protocol (Simple Query, Extended Query, startup, and
+ * authentication messages). Binary parameter/result formats, `COPY` streaming, `LISTEN`/`NOTIFY`,
+ * and replication subprotocols are not implemented. Incoming and outgoing frames are capped at [MAX_MESSAGE_LENGTH].
  */
 internal object PgWireCodec {
     private const val PROTOCOL_VERSION_3_0 = 196608 // (3 << 16) | 0
@@ -92,15 +96,18 @@ internal object PgWireCodec {
         body.writeCString("database")
         body.writeCString(database)
         for ((k, v) in params) {
-            if (k == "user" || k == "database") continue
+            if (k.equals("user", ignoreCase = true) || k.equals("database", ignoreCase = true)) continue
             body.writeCString(k)
             body.writeCString(v)
         }
         body.writeByte(0)
-        val bodyBytes = body.readByteArray()
+        val bodySize = body.size
+        require(bodySize <= MAX_MESSAGE_LENGTH - 4L) {
+            "PostgreSQL startup message length ${bodySize + 4L} exceeds maximum $MAX_MESSAGE_LENGTH"
+        }
         val frame = Buffer()
-        frame.writeInt(bodyBytes.size + 4)
-        frame.write(bodyBytes)
+        frame.writeInt(bodySize.toInt() + 4)
+        frame.transferFrom(body)
         return frame.readByteArray()
     }
 
@@ -185,13 +192,46 @@ internal object PgWireCodec {
 
     fun encodeTerminate(): ByteArray = framed('X') {}
 
+    fun concatFrames(vararg frames: ByteArray): ByteArray {
+        var total = 0
+        for (frame in frames) {
+            check(frame.size <= Int.MAX_VALUE - total) { "Coalesced PostgreSQL frame size overflow" }
+            total += frame.size
+        }
+        val out = ByteArray(total)
+        var offset = 0
+        for (frame in frames) {
+            frame.copyInto(out, offset)
+            offset += frame.size
+        }
+        return out
+    }
+
+    fun concatFrames(frames: List<ByteArray>): ByteArray {
+        var total = 0
+        for (frame in frames) {
+            check(frame.size <= Int.MAX_VALUE - total) { "Coalesced PostgreSQL frame size overflow" }
+            total += frame.size
+        }
+        val out = ByteArray(total)
+        var offset = 0
+        for (frame in frames) {
+            frame.copyInto(out, offset)
+            offset += frame.size
+        }
+        return out
+    }
+
     private inline fun framed(type: Char, buildBody: Buffer.() -> Unit): ByteArray {
         val body = Buffer().apply(buildBody)
-        val bytes = body.readByteArray()
+        val bodySize = body.size
+        require(bodySize <= MAX_MESSAGE_LENGTH - 4L) {
+            "PostgreSQL frontend message '$type' length ${bodySize + 4L} exceeds maximum $MAX_MESSAGE_LENGTH"
+        }
         val out = Buffer()
         out.writeByte(type.code.toByte())
-        out.writeInt(bytes.size + 4)
-        out.write(bytes)
+        out.writeInt(bodySize.toInt() + 4)
+        out.transferFrom(body)
         return out.readByteArray()
     }
 
@@ -239,9 +279,22 @@ internal object PgWireCodec {
             }
             'S' -> PgBackendMessage.ParameterStatus(reader.readCString(), reader.readCString())
             'K' -> PgBackendMessage.BackendKeyData(reader.readInt(), reader.readInt())
-            'Z' -> PgBackendMessage.ReadyForQuery((reader.readByte().toInt() and 0xFF).toChar())
+            'Z' -> {
+                val status = (reader.readByte().toInt() and 0xFF).toChar()
+                if (status != 'I' && status != 'T' && status != 'E') {
+                    throw PgProtocolException(
+                        "Invalid PostgreSQL ReadyForQuery transaction status: 0x${status.code.toString(16)}"
+                    )
+                }
+                PgBackendMessage.ReadyForQuery(status)
+            }
             'T' -> {
                 val count = reader.readShort().toInt() and 0xFFFF
+                if (reader.remaining < count * 19) {
+                    throw PgProtocolException(
+                        "RowDescription declares $count fields, requiring at least ${count * 19} bytes, but only ${reader.remaining} remain"
+                    )
+                }
                 val fields = List(count) {
                     PgFieldDescription(
                         name = reader.readCString(),
@@ -257,6 +310,11 @@ internal object PgWireCodec {
             }
             'D' -> {
                 val count = reader.readShort().toInt() and 0xFFFF
+                if (reader.remaining < count * 4) {
+                    throw PgProtocolException(
+                        "DataRow declares $count columns, requiring at least ${count * 4} bytes, but only ${reader.remaining} remain"
+                    )
+                }
                 val cols = List(count) {
                     val len = reader.readInt()
                     when {
@@ -278,6 +336,11 @@ internal object PgWireCodec {
             'W' -> PgBackendMessage.CopyBothResponse
             't' -> {
                 val count = reader.readShort().toInt() and 0xFFFF
+                if (reader.remaining < count * 4) {
+                    throw PgProtocolException(
+                        "ParameterDescription declares $count parameters, requiring at least ${count * 4} bytes, but only ${reader.remaining} remain"
+                    )
+                }
                 PgBackendMessage.ParameterDescription(IntArray(count) { reader.readInt() })
             }
             'E' -> PgBackendMessage.ErrorResponse(readFieldMap(reader))
@@ -363,6 +426,7 @@ internal object PgWireCodec {
  * `--` line comments (LF and CR terminated), `??` escaped question marks, and JSONB `?|` / `?&` operators.
  */
 internal fun rewriteQuestionMarksToDollarParams(sql: String): String {
+    if ('?' !in sql) return sql
     val sb = StringBuilder(sql.length + 16)
     var i = 0
     var paramIdx = 1
@@ -371,6 +435,7 @@ internal fun rewriteQuestionMarksToDollarParams(sql: String): String {
     var inDoubleQuote = false
     var blockCommentDepth = 0
     var dollarTag: String? = null
+    var justClosedDollarQuote = false
 
     fun isIdentChar(ch: Char): Boolean = ch.isLetterOrDigit() || ch == '_' || ch == '$'
     fun isDollarTagStart(ch: Char): Boolean = ch.isLetter() || ch == '_'
@@ -378,6 +443,8 @@ internal fun rewriteQuestionMarksToDollarParams(sql: String): String {
 
     while (i < sql.length) {
         val c = sql[i]
+        val prevClosedDollarQuote = justClosedDollarQuote
+        justClosedDollarQuote = false
         when {
             blockCommentDepth > 0 -> {
                 if (c == '/' && i + 1 < sql.length && sql[i + 1] == '*') {
@@ -398,6 +465,7 @@ internal fun rewriteQuestionMarksToDollarParams(sql: String): String {
                     sb.append(dollarTag)
                     i += dollarTag.length
                     dollarTag = null
+                    justClosedDollarQuote = true
                 } else {
                     sb.append(c)
                     i++
@@ -450,7 +518,7 @@ internal fun rewriteQuestionMarksToDollarParams(sql: String): String {
                 i += 2
             }
             (c == 'E' || c == 'e') && i + 1 < sql.length && sql[i + 1] == '\'' &&
-                (i == 0 || !isIdentChar(sql[i - 1])) -> {
+                (i == 0 || prevClosedDollarQuote || !isIdentChar(sql[i - 1])) -> {
                 inSingleQuote = true
                 inEscapeString = true
                 sb.append(c).append('\'')
@@ -468,7 +536,7 @@ internal fun rewriteQuestionMarksToDollarParams(sql: String): String {
                 i++
             }
             c == '$' -> {
-                val prevIsIdent = i > 0 && isIdentChar(sql[i - 1])
+                val prevIsIdent = !prevClosedDollarQuote && i > 0 && isIdentChar(sql[i - 1])
                 if (!prevIsIdent) {
                     val endDollar = sql.indexOf('$', i + 1)
                     if (endDollar > i) {
@@ -492,12 +560,8 @@ internal fun rewriteQuestionMarksToDollarParams(sql: String): String {
                 if (next == '?') {
                     sb.append('?')
                     i += 2
-                } else if (
-                    (next == '|' || next == '&') &&
-                    (i == 0 || sql[i - 1].isWhitespace() || sql[i - 1] == ')') &&
-                    (i + 2 >= sql.length || sql[i + 2].isWhitespace() || sql[i + 2] == '\'' || sql[i + 2] == '(' || sql[i + 2].isLetter() || sql[i + 2] == '$')
-                ) {
-                    // PostgreSQL JSONB ?| and ?& operators
+                } else if (next == '|' || next == '&') {
+                    // PostgreSQL JSONB ?| and ?& operators (maximal munch)
                     sb.append(c).append(next)
                     i += 2
                 } else {
@@ -518,6 +582,8 @@ internal fun rewriteQuestionMarksToDollarParams(sql: String): String {
  * PostgreSQL standard type OID constants and pure-KMP text-format encoder/decoder.
  */
 internal object PgTypeCodec {
+    const val MAX_ARRAY_DEPTH = 32
+
     const val OID_BOOL = 16
     const val OID_BYTEA = 17
     const val OID_INT8 = 20
@@ -600,13 +666,26 @@ internal object PgTypeCodec {
     }
 
     fun encodeArrayLiteral(elements: List<*>): String = buildString {
-        append('{')
+        appendArrayLiteral(this, elements, depth = 1)
+    }
+
+    private fun appendArrayLiteral(sb: StringBuilder, elements: List<*>, depth: Int) {
+        require(depth <= MAX_ARRAY_DEPTH) {
+            "PostgreSQL array nesting depth exceeds maximum of $MAX_ARRAY_DEPTH"
+        }
+        sb.append('{')
         elements.forEachIndexed { idx, elem ->
-            if (idx > 0) append(',')
+            if (idx > 0) sb.append(',')
             when (elem) {
-                null -> append("NULL")
-                is Array<*> -> append(encodeArrayLiteral(elem.asList()))
-                is List<*> -> append(encodeArrayLiteral(elem))
+                null -> sb.append("NULL")
+                is Array<*> -> appendArrayLiteral(sb, elem.asList(), depth + 1)
+                is List<*> -> appendArrayLiteral(sb, elem, depth + 1)
+                is IntArray -> appendPrimitiveArray(sb, elem.size, depth + 1) { sb.append(elem[it]) }
+                is LongArray -> appendPrimitiveArray(sb, elem.size, depth + 1) { sb.append(elem[it]) }
+                is ShortArray -> appendPrimitiveArray(sb, elem.size, depth + 1) { sb.append(elem[it]) }
+                is FloatArray -> appendPrimitiveArray(sb, elem.size, depth + 1) { sb.append(elem[it]) }
+                is DoubleArray -> appendPrimitiveArray(sb, elem.size, depth + 1) { sb.append(elem[it]) }
+                is BooleanArray -> appendPrimitiveArray(sb, elem.size, depth + 1) { sb.append(if (elem[it]) "true" else "false") }
                 else -> {
                     val raw = encodeScalarText(elem)
                     val needsQuoting = elem is String ||
@@ -616,24 +695,44 @@ internal object PgTypeCodec {
                         raw.equals("NULL", ignoreCase = true) ||
                         raw.any { it == ',' || it == '{' || it == '}' || it == '"' || it == '\\' || it.isWhitespace() }
                     if (needsQuoting) {
-                        append('"')
+                        sb.append('"')
                         for (ch in raw) {
-                            if (ch == '\\' || ch == '"') append('\\')
-                            append(ch)
+                            if (ch == '\\' || ch == '"') sb.append('\\')
+                            sb.append(ch)
                         }
-                        append('"')
+                        sb.append('"')
                     } else {
-                        append(raw)
+                        sb.append(raw)
                     }
                 }
             }
         }
-        append('}')
+        sb.append('}')
+    }
+
+    private inline fun appendPrimitiveArray(
+        sb: StringBuilder,
+        size: Int,
+        depth: Int,
+        appendElement: (Int) -> Unit
+    ) {
+        require(depth <= MAX_ARRAY_DEPTH) {
+            "PostgreSQL array nesting depth exceeds maximum of $MAX_ARRAY_DEPTH"
+        }
+        sb.append('{')
+        for (i in 0 until size) {
+            if (i > 0) sb.append(',')
+            appendElement(i)
+        }
+        sb.append('}')
     }
 
     fun decodeColumn(bytes: ByteArray?, oid: Int): Any? {
         if (bytes == null) return null
-        val text = bytes.decodeToString()
+        return decodeColumnText(bytes.decodeToString(), oid)
+    }
+
+    internal fun decodeColumnText(text: String, oid: Int): Any? {
         arrayElementOid(oid)?.let { elemOid ->
             return decodePgArray(text, elemOid)
         }
@@ -690,11 +789,16 @@ internal object PgTypeCodec {
             if (eqIdx > 0) pos = eqIdx + 1
         }
         if (pos >= text.length || text[pos] != '{') {
-            throw PgProtocolException("Malformed PostgreSQL array literal: '$text'")
+            throw PgProtocolException("Malformed PostgreSQL array literal: expected '{' at index $pos")
         }
 
-        fun parseGroup(): List<Any?> {
-            require(text[pos] == '{') { "Expected '{' in PostgreSQL array literal at index $pos" }
+        fun parseGroup(depth: Int): List<Any?> {
+            if (depth > MAX_ARRAY_DEPTH) {
+                throw PgProtocolException("PostgreSQL array nesting depth exceeds maximum of $MAX_ARRAY_DEPTH")
+            }
+            if (text[pos] != '{') {
+                throw PgProtocolException("Expected '{' in PostgreSQL array literal at index $pos")
+            }
             pos++ // skip '{'
             val items = mutableListOf<Any?>()
             if (pos < text.length && text[pos] == '}') {
@@ -703,7 +807,7 @@ internal object PgTypeCodec {
             }
             while (pos < text.length) {
                 when (text[pos]) {
-                    '{' -> items.add(parseGroup())
+                    '{' -> items.add(parseGroup(depth + 1))
                     '"' -> {
                         pos++ // skip opening '"'
                         val sb = StringBuilder()
@@ -723,7 +827,7 @@ internal object PgTypeCodec {
                             }
                         }
                         if (!closed) throw PgProtocolException("Unterminated quoted element in PostgreSQL array literal")
-                        items.add(decodeColumn(sb.toString().encodeToByteArray(), elementOid))
+                        items.add(decodeColumnText(sb.toString(), elementOid))
                     }
                     else -> {
                         val start = pos
@@ -734,7 +838,7 @@ internal object PgTypeCodec {
                         if (token.equals("NULL", ignoreCase = true)) {
                             items.add(null)
                         } else {
-                            items.add(decodeColumn(token.encodeToByteArray(), elementOid))
+                            items.add(decodeColumnText(token, elementOid))
                         }
                     }
                 }
@@ -750,7 +854,11 @@ internal object PgTypeCodec {
             throw PgProtocolException("Unterminated PostgreSQL array literal")
         }
 
-        return parseGroup()
+        val result = parseGroup(depth = 1)
+        if (pos != text.length) {
+            throw PgProtocolException("Unexpected trailing characters in PostgreSQL array literal at index $pos")
+        }
+        return result
     }
 
     /**
@@ -773,7 +881,7 @@ internal object PgTypeCodec {
             return out
         }
         // PostgreSQL bytea_output = 'escape' format
-        val out = mutableListOf<Byte>()
+        val out = Buffer()
         var i = 0
         while (i < text.length) {
             val ch = text[i]
@@ -783,7 +891,7 @@ internal object PgTypeCodec {
                 }
                 val next = text[i + 1]
                 if (next == '\\') {
-                    out.add('\\'.code.toByte())
+                    out.writeByte('\\'.code.toByte())
                     i += 2
                 } else if (
                     i + 3 < text.length &&
@@ -792,19 +900,23 @@ internal object PgTypeCodec {
                     text[i + 3] in '0'..'7'
                 ) {
                     val value = ((next - '0') shl 6) or ((text[i + 2] - '0') shl 3) or (text[i + 3] - '0')
-                    out.add(value.toByte())
+                    out.writeByte(value.toByte())
                     i += 4
                 } else {
                     throw PgProtocolException("Invalid escape sequence in PostgreSQL bytea at index $i")
                 }
-            } else {
-                for (b in ch.toString().encodeToByteArray()) {
-                    out.add(b)
-                }
+            } else if (ch.code < 0x80) {
+                out.writeByte(ch.code.toByte())
                 i++
+            } else {
+                val start = i
+                while (i < text.length && text[i] != '\\' && text[i].code >= 0x80) {
+                    i++
+                }
+                out.writeString(text, start, i)
             }
         }
-        return out.toByteArray()
+        return out.readByteArray()
     }
 
     fun parseAffectedRows(commandTag: String): Int {

@@ -1,5 +1,6 @@
 package org.jetbrains.exposed.v1.migration.core
 
+import kotlinx.io.Buffer
 import kotlinx.io.buffered
 import kotlinx.io.files.Path
 import kotlinx.io.files.SystemFileSystem
@@ -13,12 +14,27 @@ import org.jetbrains.exposed.v1.core.transactions.currentTransaction
 import org.jetbrains.exposed.v1.core.vendors.ColumnMetadata
 import org.jetbrains.exposed.v1.core.vendors.inProperCase
 
+internal fun String.unquoteSingleOuter(): String {
+    val trimmed = trim()
+    if (trimmed.length < 2) return trimmed
+    return when {
+        trimmed.startsWith('"') && trimmed.endsWith('"') ->
+            trimmed.substring(1, trimmed.length - 1).replace("\"\"", "\"")
+        trimmed.startsWith('`') && trimmed.endsWith('`') ->
+            trimmed.substring(1, trimmed.length - 1).replace("``", "`")
+        trimmed.startsWith('[') && trimmed.endsWith(']') ->
+            trimmed.substring(1, trimmed.length - 1).replace("]]", "]")
+        else -> trimmed
+    }
+}
+
 /**
- * Pure Kotlin Multiplatform base class representing helper functions necessary for performing database schema migrations.
+ * Pure Kotlin Multiplatform base class providing helper functions for database schema migrations.
  */
 abstract class MigrationUtilityApi : SchemaUtilityApi() {
     /**
-     * Formats this list of SQL statements into a single SQL migration script string.
+     * Formats this list of SQL statements into a single SQL migration script string, skipping blank entries
+     * and ensuring each non-blank statement ends with a trailing semicolon and newline.
      */
     fun List<String>.formatMigrationScript(): String = buildString {
         for (statement in this@formatMigrationScript) {
@@ -31,7 +47,10 @@ abstract class MigrationUtilityApi : SchemaUtilityApi() {
 
     /**
      * Writes this list of SQL statements to a file at [filePath] using `kotlinx-io` [SystemFileSystem],
-     * automatically creating any missing parent directories, and returns the [Path].
+     * creating any missing parent directories, and returns the [Path].
+     *
+     * Callers passing untrusted paths should validate directory confinement and filename safety first
+     * (see [MigrationUtils.generateMigrationScript]).
      * @suppress
      */
     @InternalApi
@@ -50,34 +69,90 @@ abstract class MigrationUtilityApi : SchemaUtilityApi() {
     }
 
     /**
-     * Reads a SQL migration script from [filePath] using `kotlinx-io` [SystemFileSystem].
+     * Reads a UTF-8 SQL migration script from [filePath] using `kotlinx-io` [SystemFileSystem],
+     * refusing to read more than [maxBytes] bytes (default 10 MiB) to guard against unbounded files.
+     *
+     * **Note:** This helper does not enforce base-directory confinement; validate paths before passing
+     * untrusted input.
+     *
+     * @throws IllegalArgumentException if [maxBytes] is negative or the file exceeds [maxBytes] bytes.
      */
-    fun readMigrationScript(filePath: String): String {
-        require(filePath.isNotBlank()) { "Migration script filePath must not be blank" }
-        require('\u0000' !in filePath) { "Migration script filePath must not contain NUL byte" }
-        val path = Path(filePath)
-        return SystemFileSystem.source(path).buffered().use { source ->
-            source.readString()
+    fun readMigrationScript(filePath: Path, maxBytes: Long = DEFAULT_MAX_SCRIPT_BYTES): String {
+        require(maxBytes >= 0L) { "maxBytes must be >= 0, got $maxBytes" }
+        val metadata = SystemFileSystem.metadataOrNull(filePath)
+        if (metadata != null && metadata.size > maxBytes) {
+            throw IllegalArgumentException(
+                "Migration script exceeds maximum allowed size (${metadata.size} > $maxBytes bytes)"
+            )
         }
+        val buffer = Buffer()
+        SystemFileSystem.source(filePath).use { source ->
+            var totalRead = 0L
+            while (true) {
+                val remaining = maxBytes - totalRead
+                val toRead = if (remaining < Long.MAX_VALUE) minOf(READ_CHUNK_BYTES, remaining + 1L) else READ_CHUNK_BYTES
+                val read = source.readAtMostTo(buffer, toRead)
+                if (read == -1L) break
+                totalRead += read
+                if (totalRead > maxBytes) {
+                    throw IllegalArgumentException(
+                        "Migration script exceeds maximum allowed size (> $maxBytes bytes)"
+                    )
+                }
+            }
+        }
+        return buffer.readString()
     }
 
     /**
-     * Validates a migration script filename against path traversal (`..`, path separators, NUL bytes).
+     * Reads a UTF-8 SQL migration script from [filePath] using `kotlinx-io` [SystemFileSystem],
+     * enforcing [maxBytes] (default 10 MiB).
+     *
+     * **Note:** This helper rejects blank strings and NUL bytes but does not enforce base-directory confinement.
+     *
+     * @throws IllegalArgumentException if [filePath] is blank, contains a NUL byte, or exceeds [maxBytes] bytes.
      */
+    fun readMigrationScript(filePath: String, maxBytes: Long = DEFAULT_MAX_SCRIPT_BYTES): String {
+        require(filePath.isNotBlank()) { "Migration script filePath must not be blank" }
+        require('\u0000' !in filePath) { "Migration script filePath must not contain NUL byte" }
+        return readMigrationScript(Path(filePath), maxBytes)
+    }
+
+    /**
+     * Validates a migration script filename against a strict cross-platform allowlist (`^[A-Za-z0-9._-]+$`).
+     *
+     * Rejects blank names, NUL/control characters, path separators, colons (Windows drive letters / NTFS ADS),
+     * `.`, `..`, embedded `..`, leading or trailing dots, and Windows reserved device names (`CON`, `PRN`, `AUX`,
+     * `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, including before a dot such as `CON.sql`). Appends `.sql` when absent.
+     * @suppress
+     */
+    @InternalApi
     protected fun validateScriptName(scriptName: String): String {
         require(scriptName.isNotBlank()) { "Migration scriptName must not be blank" }
-        require('\u0000' !in scriptName) { "Migration scriptName must not contain NUL byte" }
-        require('/' !in scriptName && '\\' !in scriptName) {
-            "Migration scriptName must be a filename without directory separators: '$scriptName'"
+        require('\u0000' !in scriptName && '\n' !in scriptName && '\r' !in scriptName) {
+            "Migration scriptName must not contain NUL or newline characters"
         }
-        require(scriptName != "." && scriptName != ".." && !scriptName.contains("..")) {
-            "Migration scriptName must not contain path traversal segments: '$scriptName'"
+        require(SAFE_SCRIPT_NAME_REGEX.matches(scriptName)) {
+            "Migration scriptName may contain only ASCII letters, digits, '.', '_', and '-'"
+        }
+        require(scriptName != "." && scriptName != ".." && ".." !in scriptName) {
+            "Migration scriptName must not contain path traversal segments"
+        }
+        require(!scriptName.startsWith('.') && !scriptName.endsWith('.')) {
+            "Migration scriptName must not start or end with a dot"
+        }
+        val stem = scriptName.substringBefore('.').uppercase()
+        require(stem !in WINDOWS_RESERVED_NAMES) {
+            "Migration scriptName must not use a reserved Windows device name"
         }
         return if (scriptName.endsWith(".sql", ignoreCase = true)) scriptName else "$scriptName.sql"
     }
 
     /**
-     * Adds DROP statements for all columns that exist in the database, but not this table mapping, to [destination].
+     * Adds `ALTER TABLE ... DROP COLUMN` statements for columns present in [existingColumns] that are not
+     * mapped on this [Table], respecting `DatabaseConfig.preserveIdentifierCasing`.
+     *
+     * Must be called within an active thread-local transaction context.
      * @suppress
      */
     @InternalApi
@@ -88,19 +163,19 @@ abstract class MigrationUtilityApi : SchemaUtilityApi() {
         val tr = currentTransaction()
         if (!tr.db.supportsAlterTableWithDropColumn) return destination
         val preserveCasing = tr.db.config.preserveIdentifierCasing
-        val mappedColumns = existingColumns.mapNotNull { columnMetadata ->
-            val mappedCol = columns.find { column ->
-                val expected = column.nameUnquoted()
-                if (preserveCasing) columnMetadata.name == expected else columnMetadata.name.equals(expected, true)
+        val mappedNames = HashSet<String>(columns.size)
+        for (column in columns) {
+            val expected = column.nameUnquoted().unquoteSingleOuter()
+            mappedNames.add(if (preserveCasing) expected else expected.lowercase())
+        }
+        for (columnMetadata in existingColumns) {
+            val lookup = if (preserveCasing) columnMetadata.name else columnMetadata.name.lowercase()
+            if (lookup !in mappedNames) {
+                destination.add(
+                    "ALTER TABLE ${tr.identity(this)} DROP COLUMN " +
+                        tr.db.identifierManager.quoteIdentifierWhenWrongCaseOrNecessary(columnMetadata.name)
+                )
             }
-            if (mappedCol != null) columnMetadata else null
-        }.toSet()
-        val unmappedColumns = existingColumns.filter { it !in mappedColumns }
-        unmappedColumns.forEach {
-            destination.add(
-                "ALTER TABLE ${tr.identity(this)} DROP COLUMN " +
-                    tr.db.identifierManager.quoteIdentifierWhenWrongCaseOrNecessary(it.name)
-            )
         }
         return destination
     }
@@ -129,5 +204,18 @@ abstract class MigrationUtilityApi : SchemaUtilityApi() {
 
         return filter { it.inProperCase() !in mappedSequencesNames }
             .map { Sequence(it) }
+    }
+
+    companion object {
+        /** Default maximum script size in bytes accepted by [readMigrationScript] (10 MiB). */
+        const val DEFAULT_MAX_SCRIPT_BYTES: Long = 10L * 1024L * 1024L
+
+        private const val READ_CHUNK_BYTES: Long = 8192L
+        private val SAFE_SCRIPT_NAME_REGEX = Regex("^[A-Za-z0-9._-]+$")
+        private val WINDOWS_RESERVED_NAMES = hashSetOf(
+            "CON", "PRN", "AUX", "NUL",
+            "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+            "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
+        )
     }
 }

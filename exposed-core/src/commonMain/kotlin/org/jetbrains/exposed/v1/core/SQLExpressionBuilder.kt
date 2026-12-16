@@ -656,7 +656,7 @@ interface ISqlExpressionBuilder {
         replaceWith = ReplaceWith("this hasFlag t", "org.jetbrains.exposed.v1.core.hasFlag"),
         level = DeprecationLevel.ERROR
     )
-    infix fun <T> ExpressionWithColumnType<T>.hasFlag(t: Expression<T>): EqOp = EqOp(AndBitOp(this, t, columnType), topLevelWrap(t))
+    infix fun <T> ExpressionWithColumnType<T>.hasFlag(t: Expression<T>): EqOp = EqOp(AndBitOp(this, t, columnType), t)
 
     @Deprecated(
         message = "This interface method will be removed following release 1.0.0 and should be replaced with the equivalent top-level function.",

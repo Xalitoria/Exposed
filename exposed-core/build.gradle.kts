@@ -6,7 +6,6 @@ plugins {
 kotlin {
     sourceSets {
         commonMain.dependencies {
-            api(libs.kotlin.stdlib)
             api(libs.kotlinx.coroutines)
             api(libs.kotlinx.datetime)
         }

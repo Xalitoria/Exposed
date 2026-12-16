@@ -19,6 +19,9 @@ class CompositeID private constructor() {
     @Suppress("UNCHECKED_CAST")
     @JvmName("setWithNullableEntityIdValue")
     operator fun <T : Any, ID : EntityID<T>> set(column: Column<ID?>, value: T?) {
+        require(values.isEmpty() || values.keys.first().table == column.table) {
+            "CompositeID key columns must all come from the same IdTable ${values.keys.first().table.tableName}"
+        }
         require(column.columnType.nullable || value != null) {
             "Trying to set null to not nullable column $column"
         }

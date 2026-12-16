@@ -31,6 +31,18 @@ expect fun secureRandomBytes(size: Int): ByteArray
  */
 @InternalApi
 expect class ConcurrentMap<K : Any, V : Any>() : MutableMap<K, V> {
+    override val size: Int
+    override val keys: MutableSet<K>
+    override val values: MutableCollection<V>
+    override val entries: MutableSet<MutableMap.MutableEntry<K, V>>
+    override fun isEmpty(): Boolean
+    override fun containsKey(key: K): Boolean
+    override fun containsValue(value: V): Boolean
+    override operator fun get(key: K): V?
+    override fun put(key: K, value: V): V?
+    override fun remove(key: K): V?
+    override fun putAll(from: Map<out K, V>)
+    override fun clear()
     fun putIfAbsent(key: K, value: V): V?
 }
 
@@ -51,6 +63,7 @@ expect class ConcurrentDeque<T : Any>() : Iterable<T> {
     fun remove(element: T): Boolean
     operator fun contains(element: T): Boolean
     fun clear()
+    override fun iterator(): Iterator<T>
 }
 
 /**
@@ -101,7 +114,7 @@ object TransactionContextElementKey : CoroutineContext.Key<TransactionContextEle
  * @suppress
  */
 @InternalApi
-expect class TransactionContextElement(transaction: Transaction) : CoroutineContext.Element {
+expect class TransactionContextElement(transaction: Transaction) : AbstractCoroutineContextElement {
     val transaction: Transaction
 }
 

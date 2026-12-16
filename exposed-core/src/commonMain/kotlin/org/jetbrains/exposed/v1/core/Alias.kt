@@ -4,6 +4,7 @@ import org.jetbrains.exposed.v1.core.dao.id.CompositeID
 import org.jetbrains.exposed.v1.core.dao.id.CompositeIdTable
 import org.jetbrains.exposed.v1.core.dao.id.EntityID
 import org.jetbrains.exposed.v1.core.dao.id.IdTable
+import org.jetbrains.exposed.v1.core.transactions.currentTransactionOrNull
 import org.jetbrains.exposed.v1.core.vendors.OracleDialect
 import org.jetbrains.exposed.v1.core.vendors.SQLServerDialect
 import org.jetbrains.exposed.v1.core.vendors.currentDialectIfAvailable
@@ -128,17 +129,25 @@ interface IExpressionAlias<T> {
         } else {
             appendForJsonBCast(delegate)
         }
-        append(" $alias")
+        @OptIn(InternalApi::class)
+        val quoted = currentTransactionOrNull()?.db?.identifierManager?.quoteIfNecessary(alias) ?: alias
+        append(" $quoted")
     }
 
     /** Returns an [Expression] containing only the string representation of this [alias]. */
     fun aliasOnlyExpression(): Expression<T> =
         (delegate as? ExpressionWithColumnType<T>)?.columnType?.let { columnType ->
             object : Function<T>(columnType) {
-                override fun toQueryBuilder(queryBuilder: QueryBuilder) = queryBuilder { append(alias) }
+                @OptIn(InternalApi::class)
+                override fun toQueryBuilder(queryBuilder: QueryBuilder) = queryBuilder {
+                    append(currentTransactionOrNull()?.db?.identifierManager?.quoteIfNecessary(alias) ?: alias)
+                }
             }
         } ?: object : Expression<T>() {
-            override fun toQueryBuilder(queryBuilder: QueryBuilder) = queryBuilder { append(alias) }
+            @OptIn(InternalApi::class)
+            override fun toQueryBuilder(queryBuilder: QueryBuilder) = queryBuilder {
+                append(currentTransactionOrNull()?.db?.identifierManager?.quoteIfNecessary(alias) ?: alias)
+            }
         }
 }
 
@@ -166,7 +175,7 @@ class QueryAlias(val query: AbstractQuery<*>, val alias: String) : ColumnSet() {
     override fun describe(s: Transaction, queryBuilder: QueryBuilder) = queryBuilder {
         append("(")
         query.prepareSQL(queryBuilder)
-        append(") ", alias)
+        append(") ", s.db.identifierManager.quoteIfNecessary(alias))
     }
 
     override val fields: List<Expression<*>> = query.set.fields.map { expression ->

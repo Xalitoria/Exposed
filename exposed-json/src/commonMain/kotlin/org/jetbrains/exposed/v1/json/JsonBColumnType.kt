@@ -58,6 +58,20 @@ class JsonBColumnType<T : Any>(
             else -> dialectIfAvailable is SQLiteDialect
         }
     }
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other == null || this::class != other::class) return false
+        if (!super.equals(other)) return false
+        other as JsonBColumnType<*>
+        return castToJsonFormat == other.castToJsonFormat
+    }
+
+    override fun hashCode(): Int {
+        var result = super.hashCode()
+        result = 31 * result + castToJsonFormat.hashCode()
+        return result
+    }
 }
 
 /**
@@ -90,7 +104,7 @@ fun <T : Any> Table.jsonb(
  * Defaults to a generic serializer for type [T]
  * @param castToJsonFormat Whether reads from this column should cast retrieved data to a non-binary format.
  * This value only applies to SQLite databases & will be ignored for all others.
- * @sample org.jetbrains.exposed.v1.json.JsonBColumnTests.testLoggerWithJsonBCollections
+ * @sample org.jetbrains.exposed.v1.json.AuditRemediationJsonTest.testJsonSqlLiteralEscapingCloneAndCastToJson
  */
 inline fun <reified T : Any> Table.jsonb(
     name: String,

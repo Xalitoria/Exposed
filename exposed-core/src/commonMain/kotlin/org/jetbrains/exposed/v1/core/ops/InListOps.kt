@@ -139,7 +139,7 @@ class MultipleInListOp(
         append("(")
         expr.forEachIndexed { i, expression ->
             registerArgument(expression.columnType, values[i])
-            if (i != values.lastIndex) append(", ")
+            if (i != expr.lastIndex) append(", ")
         }
         append(")")
     }

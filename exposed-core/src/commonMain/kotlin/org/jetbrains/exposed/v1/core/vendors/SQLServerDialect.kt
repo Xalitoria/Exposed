@@ -108,7 +108,9 @@ internal object SQLServerFunctionProvider : FunctionProvider() {
                 appendStringLiteral(expr.separator)
                 append(")")
                 expr.orderBy.singleOrNull()?.let { (col, order) ->
-                    append(" WITHIN GROUP (ORDER BY ", col, " ", order.name, ")")
+                    append(" WITHIN GROUP (ORDER BY ")
+                    currentDialect.dataTypeProvider.precessOrderByClause(this, col, order)
+                    append(")")
                 }
             }
         }
@@ -333,7 +335,7 @@ internal object SQLServerFunctionProvider : FunctionProvider() {
         transaction: Transaction
     ): String {
         transaction.throwUnsupportedException(
-            "EXPLAIN queries are not currently supported for SQL Server. Please log a YouTrack feature extension request."
+            "EXPLAIN queries are not currently supported for SQL Server."
         )
     }
 
@@ -394,13 +396,16 @@ open class SQLServerDialect : VendorDialect(dialectName, SQLServerDataTypeProvid
 
         val autoIncColumnType = column.autoIncColumnType
         val replaceWithNewColumn = columnDiff.autoInc && autoIncColumnType != null && autoIncColumnType.sequence == null
+        val tableIdentity = transaction.identity(column.table)
+        val columnIdentity = transaction.identity(column)
+        val newColumnIdentity = identifierManager.quoteIfNecessary("NEW_${column.nameUnquoted()}")
 
         statements.add(
             buildString {
                 if (replaceWithNewColumn) {
-                    append(alterTablePart + "ADD NEW_${transaction.identity(column)} ${column.columnType.sqlType()}")
+                    append(alterTablePart + "ADD $newColumnIdentity ${column.columnType.sqlType()}")
                 } else {
-                    append(alterTablePart + "ALTER COLUMN ${transaction.identity(column)} ${column.columnType.sqlType()}")
+                    append(alterTablePart + "ALTER COLUMN $columnIdentity ${column.columnType.sqlType()}")
                 }
 
                 if (columnDiff.nullability) {
@@ -421,7 +426,7 @@ open class SQLServerDialect : VendorDialect(dialectName, SQLServerDataTypeProvid
         if (columnDiff.defaults) {
             val tableName = column.table.tableName
             val columnName = column.name
-            val constraintName = "DF_${tableName}_$columnName"
+            val constraintName = identifierManager.quoteIfNecessary("DF_${tableName}_$columnName")
 
             val dropConstraint = "DROP CONSTRAINT IF EXISTS $constraintName"
 
@@ -432,7 +437,7 @@ open class SQLServerDialect : VendorDialect(dialectName, SQLServerDataTypeProvid
                         append("; ")
                         append(
                             alterTablePart +
-                                "ADD CONSTRAINT $constraintName DEFAULT ${SQLServerDataTypeProvider.processForDefaultValue(it)} for ${transaction.identity(column)}"
+                                "ADD CONSTRAINT $constraintName DEFAULT ${SQLServerDataTypeProvider.processForDefaultValue(it)} for $columnIdentity"
                         )
                     } ?: append(alterTablePart + dropConstraint)
                 }
@@ -441,8 +446,10 @@ open class SQLServerDialect : VendorDialect(dialectName, SQLServerDataTypeProvid
 
         if (replaceWithNewColumn) {
             with(statements) {
-                add(alterTablePart + "DROP COLUMN ${transaction.identity(column)}")
-                add("EXEC sp_rename '${transaction.identity(column.table)}.NEW_${transaction.identity(column)}', '${transaction.identity(column)}', 'COLUMN'")
+                add(alterTablePart + "DROP COLUMN $columnIdentity")
+                val source = "$tableIdentity.$newColumnIdentity".escapeSingleQuotes()
+                val target = columnIdentity.escapeSingleQuotes()
+                add("EXEC sp_rename '$source', '$target', 'COLUMN'")
             }
         }
 
@@ -451,21 +458,26 @@ open class SQLServerDialect : VendorDialect(dialectName, SQLServerDataTypeProvid
 
     override fun createDatabase(name: String): String {
         @OptIn(InternalApi::class)
-        return "CREATE DATABASE ${name.inProperCase()}"
+        return "CREATE DATABASE ${identifierManager.quoteIfNecessary(name.inProperCase())}"
     }
 
     override fun listDatabases(): String = "SELECT name FROM sys.databases"
 
     override fun dropDatabase(name: String): String {
         @OptIn(InternalApi::class)
-        return "DROP DATABASE ${name.inProperCase()}"
+        return "DROP DATABASE ${identifierManager.quoteIfNecessary(name.inProperCase())}"
     }
 
-    override fun setSchema(schema: Schema): String = "ALTER USER ${schema.authorization} WITH DEFAULT_SCHEMA = ${schema.identifier}"
+    override fun setSchema(schema: Schema): String {
+        val authorization = requireNotNull(schema.authorization) {
+            "SQL Server setSchema requires a non-null schema authorization"
+        }
+        return "ALTER USER ${identifierManager.quoteIfNecessary(authorization)} WITH DEFAULT_SCHEMA = ${schema.identifier}"
+    }
 
     override fun createSchema(schema: Schema): String = buildString {
         append("CREATE SCHEMA ", schema.identifier)
-        appendIfNotNull(" AUTHORIZATION ", schema.authorization)
+        appendIfNotNull(" AUTHORIZATION", schema.authorization?.let { identifierManager.quoteIfNecessary(it) })
     }
 
     override fun dropSchema(schema: Schema, cascade: Boolean): String = "DROP SCHEMA ${schema.identifier}"
@@ -487,6 +499,7 @@ open class SQLServerDialect : VendorDialect(dialectName, SQLServerDataTypeProvid
         type: String,
         filterCondition: String
     ): String {
+        validateIndexType(type)
         return "CREATE $type INDEX $name ON $table $columns$filterCondition"
     }
 

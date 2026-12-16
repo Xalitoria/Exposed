@@ -8,6 +8,9 @@ import kotlin.io.encoding.ExperimentalEncodingApi
 /**
  * Pure Kotlin Multiplatform cryptographic primitives (MD5, SHA-256, HMAC-SHA-256, PBKDF2-HMAC-SHA-256, SCRAM-SHA-256)
  * for PostgreSQL Wire Protocol v3.0 authentication with zero JVM dependencies.
+ *
+ * Intermediate scratch and key-material arrays are zeroed in `finally` blocks on a best-effort basis;
+ * managed runtimes (JVM, JS, Wasm) may retain immutable [String] instances or relocate buffers during GC.
  */
 internal object PgCrypto {
 
@@ -43,86 +46,118 @@ internal object PgCrypto {
         val bitLen = input.size.toLong() * 8L
         val padLen = ((56 - (input.size + 1) % 64) + 64) % 64
         val msg = ByteArray(input.size + 1 + padLen + 8)
-        input.copyInto(msg)
-        msg[input.size] = 0x80.toByte()
-        for (i in 0 until 8) {
-            msg[msg.size - 8 + i] = ((bitLen ushr (i * 8)) and 0xFFL).toByte()
-        }
-
-        var a0 = 0x67452301
-        var b0 = 0xefcdab89.toInt()
-        var c0 = 0x98badcfe.toInt()
-        var d0 = 0x10325476
-
         val m = IntArray(16)
-        var offset = 0
-        while (offset < msg.size) {
-            for (j in 0 until 16) {
-                val base = offset + j * 4
-                m[j] = (msg[base].toInt() and 0xFF) or
-                    ((msg[base + 1].toInt() and 0xFF) shl 8) or
-                    ((msg[base + 2].toInt() and 0xFF) shl 16) or
-                    ((msg[base + 3].toInt() and 0xFF) shl 24)
+        val state = IntArray(4)
+        try {
+            input.copyInto(msg)
+            msg[input.size] = 0x80.toByte()
+            for (i in 0 until 8) {
+                msg[msg.size - 8 + i] = ((bitLen ushr (i * 8)) and 0xFFL).toByte()
             }
-            var a = a0
-            var b = b0
-            var c = c0
-            var d = d0
-            for (i in 0 until 64) {
-                val f: Int
-                val g: Int
-                when {
-                    i < 16 -> {
-                        f = (b and c) or (b.inv() and d)
-                        g = i
-                    }
-                    i < 32 -> {
-                        f = (d and b) or (d.inv() and c)
-                        g = (5 * i + 1) and 15
-                    }
-                    i < 48 -> {
-                        f = b xor c xor d
-                        g = (3 * i + 5) and 15
-                    }
-                    else -> {
-                        f = c xor (b or d.inv())
-                        g = (7 * i) and 15
-                    }
-                }
-                val temp = d
-                d = c
-                c = b
-                b += (a + f + MD5_K[i] + m[g]).rotateLeft(MD5_SHIFT[i])
-                a = temp
-            }
-            a0 += a
-            b0 += b
-            c0 += c
-            d0 += d
-            offset += 64
-        }
 
-        val out = ByteArray(16)
-        val state = intArrayOf(a0, b0, c0, d0)
-        for (i in 0 until 4) {
-            out[i * 4] = (state[i] and 0xFF).toByte()
-            out[i * 4 + 1] = ((state[i] ushr 8) and 0xFF).toByte()
-            out[i * 4 + 2] = ((state[i] ushr 16) and 0xFF).toByte()
-            out[i * 4 + 3] = ((state[i] ushr 24) and 0xFF).toByte()
+            var a0 = 0x67452301
+            var b0 = 0xefcdab89.toInt()
+            var c0 = 0x98badcfe.toInt()
+            var d0 = 0x10325476
+
+            var offset = 0
+            while (offset < msg.size) {
+                for (j in 0 until 16) {
+                    val base = offset + j * 4
+                    m[j] = (msg[base].toInt() and 0xFF) or
+                        ((msg[base + 1].toInt() and 0xFF) shl 8) or
+                        ((msg[base + 2].toInt() and 0xFF) shl 16) or
+                        ((msg[base + 3].toInt() and 0xFF) shl 24)
+                }
+                var a = a0
+                var b = b0
+                var c = c0
+                var d = d0
+                for (i in 0 until 64) {
+                    val f: Int
+                    val g: Int
+                    when {
+                        i < 16 -> {
+                            f = (b and c) or (b.inv() and d)
+                            g = i
+                        }
+                        i < 32 -> {
+                            f = (d and b) or (d.inv() and c)
+                            g = (5 * i + 1) and 15
+                        }
+                        i < 48 -> {
+                            f = b xor c xor d
+                            g = (3 * i + 5) and 15
+                        }
+                        else -> {
+                            f = c xor (b or d.inv())
+                            g = (7 * i) and 15
+                        }
+                    }
+                    val temp = d
+                    d = c
+                    c = b
+                    b += (a + f + MD5_K[i] + m[g]).rotateLeft(MD5_SHIFT[i])
+                    a = temp
+                }
+                a0 += a
+                b0 += b
+                c0 += c
+                d0 += d
+                offset += 64
+            }
+
+            state[0] = a0
+            state[1] = b0
+            state[2] = c0
+            state[3] = d0
+            val out = ByteArray(16)
+            for (i in 0 until 4) {
+                out[i * 4] = (state[i] and 0xFF).toByte()
+                out[i * 4 + 1] = ((state[i] ushr 8) and 0xFF).toByte()
+                out[i * 4 + 2] = ((state[i] ushr 16) and 0xFF).toByte()
+                out[i * 4 + 3] = ((state[i] ushr 24) and 0xFF).toByte()
+            }
+            return out
+        } finally {
+            msg.fill(0)
+            m.fill(0)
+            state.fill(0)
         }
-        return out
     }
 
-    fun md5Hex(input: ByteArray): String = toHex(md5(input))
+    fun md5Hex(input: ByteArray): String {
+        val digest = md5(input)
+        return try {
+            toHex(digest)
+        } finally {
+            digest.fill(0)
+        }
+    }
 
     /** Computes PostgreSQL MD5 password response: `"md5" + md5(md5(password + user) + salt)`. */
     fun pgMd5Password(user: String, password: String, salt: ByteArray): String {
         require(salt.size == 4) { "PostgreSQL MD5 salt must be 4 bytes, got ${salt.size}" }
-        val inner = md5Hex((password + user).encodeToByteArray()).encodeToByteArray()
-        val combined = ByteArray(inner.size + salt.size)
-        inner.copyInto(combined, 0)
-        salt.copyInto(combined, inner.size)
-        return "md5" + md5Hex(combined)
+        val passBytes = password.encodeToByteArray()
+        val userBytes = user.encodeToByteArray()
+        val passUser = ByteArray(passBytes.size + userBytes.size)
+        var innerHexBytes: ByteArray? = null
+        var combined: ByteArray? = null
+        try {
+            passBytes.copyInto(passUser, 0)
+            userBytes.copyInto(passUser, passBytes.size)
+            innerHexBytes = md5Hex(passUser).encodeToByteArray()
+            combined = ByteArray(innerHexBytes.size + salt.size)
+            innerHexBytes.copyInto(combined, 0)
+            salt.copyInto(combined, innerHexBytes.size)
+            return "md5" + md5Hex(combined)
+        } finally {
+            passBytes.fill(0)
+            userBytes.fill(0)
+            passUser.fill(0)
+            innerHexBytes?.fill(0)
+            combined?.fill(0)
+        }
     }
 
     // --- SHA-256 (FIPS 180-4) ---
@@ -146,103 +181,219 @@ internal object PgCrypto {
         0x90befffa.toInt(), 0xa4506ceb.toInt(), 0xbef9a3f7.toInt(), 0xc67178f2.toInt()
     )
 
+    private val SHA256_IV = intArrayOf(
+        0x6a09e667,
+        0xbb67ae85.toInt(),
+        0x3c6ef372,
+        0xa54ff53a.toInt(),
+        0x510e527f,
+        0x9b05688c.toInt(),
+        0x1f83d9ab,
+        0x5be0cd19
+    )
+
+    private fun sha256Compress(state: IntArray, block: ByteArray, offset: Int, w: IntArray) {
+        for (i in 0 until 16) {
+            val base = offset + i * 4
+            w[i] = ((block[base].toInt() and 0xFF) shl 24) or
+                ((block[base + 1].toInt() and 0xFF) shl 16) or
+                ((block[base + 2].toInt() and 0xFF) shl 8) or
+                (block[base + 3].toInt() and 0xFF)
+        }
+        sha256CompressWords(state, w)
+    }
+
+    private fun sha256CompressWords(state: IntArray, w: IntArray) {
+        for (i in 16 until 64) {
+            val s0 = w[i - 15].rotateRight(7) xor w[i - 15].rotateRight(18) xor (w[i - 15] ushr 3)
+            val s1 = w[i - 2].rotateRight(17) xor w[i - 2].rotateRight(19) xor (w[i - 2] ushr 10)
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1
+        }
+
+        var a = state[0]; var b = state[1]; var c = state[2]; var d = state[3]
+        var e = state[4]; var f = state[5]; var g = state[6]; var h = state[7]
+
+        for (i in 0 until 64) {
+            val s1 = e.rotateRight(6) xor e.rotateRight(11) xor e.rotateRight(25)
+            val ch = (e and f) xor (e.inv() and g)
+            val temp1 = h + s1 + ch + SHA256_K[i] + w[i]
+            val s0 = a.rotateRight(2) xor a.rotateRight(13) xor a.rotateRight(22)
+            val maj = (a and b) xor (a and c) xor (b and c)
+            val temp2 = s0 + maj
+
+            h = g; g = f; f = e; e = d + temp1
+            d = c; c = b; b = a; a = temp1 + temp2
+        }
+
+        state[0] += a; state[1] += b; state[2] += c; state[3] += d
+        state[4] += e; state[5] += f; state[6] += g; state[7] += h
+    }
+
     fun sha256(input: ByteArray): ByteArray {
         val bitLen = input.size.toLong() * 8L
         val padLen = ((56 - (input.size + 1) % 64) + 64) % 64
         val msg = ByteArray(input.size + 1 + padLen + 8)
-        input.copyInto(msg)
-        msg[input.size] = 0x80.toByte()
-        for (i in 0 until 8) {
-            msg[msg.size - 1 - i] = ((bitLen ushr (i * 8)) and 0xFFL).toByte()
-        }
-
-        var h0 = 0x6a09e667
-        var h1 = 0xbb67ae85.toInt()
-        var h2 = 0x3c6ef372
-        var h3 = 0xa54ff53a.toInt()
-        var h4 = 0x510e527f
-        var h5 = 0x9b05688c.toInt()
-        var h6 = 0x1f83d9ab
-        var h7 = 0x5be0cd19
-
+        val state = SHA256_IV.copyOf()
         val w = IntArray(64)
-        var offset = 0
-        while (offset < msg.size) {
-            for (i in 0 until 16) {
-                val base = offset + i * 4
-                w[i] = ((msg[base].toInt() and 0xFF) shl 24) or
-                    ((msg[base + 1].toInt() and 0xFF) shl 16) or
-                    ((msg[base + 2].toInt() and 0xFF) shl 8) or
-                    (msg[base + 3].toInt() and 0xFF)
-            }
-            for (i in 16 until 64) {
-                val s0 = w[i - 15].rotateRight(7) xor w[i - 15].rotateRight(18) xor (w[i - 15] ushr 3)
-                val s1 = w[i - 2].rotateRight(17) xor w[i - 2].rotateRight(19) xor (w[i - 2] ushr 10)
-                w[i] = w[i - 16] + s0 + w[i - 7] + s1
+        try {
+            input.copyInto(msg)
+            msg[input.size] = 0x80.toByte()
+            for (i in 0 until 8) {
+                msg[msg.size - 1 - i] = ((bitLen ushr (i * 8)) and 0xFFL).toByte()
             }
 
-            var a = h0; var b = h1; var c = h2; var d = h3
-            var e = h4; var f = h5; var g = h6; var h = h7
-
-            for (i in 0 until 64) {
-                val s1 = e.rotateRight(6) xor e.rotateRight(11) xor e.rotateRight(25)
-                val ch = (e and f) xor (e.inv() and g)
-                val temp1 = h + s1 + ch + SHA256_K[i] + w[i]
-                val s0 = a.rotateRight(2) xor a.rotateRight(13) xor a.rotateRight(22)
-                val maj = (a and b) xor (a and c) xor (b and c)
-                val temp2 = s0 + maj
-
-                h = g; g = f; f = e; e = d + temp1
-                d = c; c = b; b = a; a = temp1 + temp2
+            var offset = 0
+            while (offset < msg.size) {
+                sha256Compress(state, msg, offset, w)
+                offset += 64
             }
 
-            h0 += a; h1 += b; h2 += c; h3 += d
-            h4 += e; h5 += f; h6 += g; h7 += h
-            offset += 64
+            val out = ByteArray(32)
+            for (i in 0 until 8) {
+                out[i * 4] = ((state[i] ushr 24) and 0xFF).toByte()
+                out[i * 4 + 1] = ((state[i] ushr 16) and 0xFF).toByte()
+                out[i * 4 + 2] = ((state[i] ushr 8) and 0xFF).toByte()
+                out[i * 4 + 3] = (state[i] and 0xFF).toByte()
+            }
+            return out
+        } finally {
+            msg.fill(0)
+            state.fill(0)
+            w.fill(0)
         }
-
-        val out = ByteArray(32)
-        val state = intArrayOf(h0, h1, h2, h3, h4, h5, h6, h7)
-        for (i in 0 until 8) {
-            out[i * 4] = ((state[i] ushr 24) and 0xFF).toByte()
-            out[i * 4 + 1] = ((state[i] ushr 16) and 0xFF).toByte()
-            out[i * 4 + 2] = ((state[i] ushr 8) and 0xFF).toByte()
-            out[i * 4 + 3] = (state[i] and 0xFF).toByte()
-        }
-        return out
     }
 
     fun hmacSha256(key: ByteArray, data: ByteArray): ByteArray {
         val blockSize = 64
-        val k = if (key.size > blockSize) sha256(key) else key
-        val oKeyPad = ByteArray(blockSize) { i -> ((if (i < k.size) k[i].toInt() else 0) xor 0x5c).toByte() }
-        val iKeyPad = ByteArray(blockSize) { i -> ((if (i < k.size) k[i].toInt() else 0) xor 0x36).toByte() }
+        var hashedKey: ByteArray? = null
+        var oKeyPad: ByteArray? = null
+        var iKeyPad: ByteArray? = null
+        var inner: ByteArray? = null
+        var innerHash: ByteArray? = null
+        var outer: ByteArray? = null
+        try {
+            val k = if (key.size > blockSize) {
+                sha256(key).also { hashedKey = it }
+            } else {
+                key
+            }
+            oKeyPad = ByteArray(blockSize) { i -> ((if (i < k.size) k[i].toInt() else 0) xor 0x5c).toByte() }
+            iKeyPad = ByteArray(blockSize) { i -> ((if (i < k.size) k[i].toInt() else 0) xor 0x36).toByte() }
 
-        val inner = ByteArray(blockSize + data.size)
-        iKeyPad.copyInto(inner, 0)
-        data.copyInto(inner, blockSize)
-        val innerHash = sha256(inner)
+            inner = ByteArray(blockSize + data.size)
+            iKeyPad.copyInto(inner, 0)
+            data.copyInto(inner, blockSize)
+            innerHash = sha256(inner)
 
-        val outer = ByteArray(blockSize + innerHash.size)
-        oKeyPad.copyInto(outer, 0)
-        innerHash.copyInto(outer, blockSize)
-        return sha256(outer)
+            outer = ByteArray(blockSize + innerHash.size)
+            oKeyPad.copyInto(outer, 0)
+            innerHash.copyInto(outer, blockSize)
+            return sha256(outer)
+        } finally {
+            hashedKey?.fill(0)
+            oKeyPad?.fill(0)
+            iKeyPad?.fill(0)
+            inner?.fill(0)
+            innerHash?.fill(0)
+            outer?.fill(0)
+        }
     }
 
     fun pbkdf2HmacSha256(password: ByteArray, salt: ByteArray, iterations: Int): ByteArray {
         require(iterations >= 1) { "PBKDF2 iterations must be >= 1, got $iterations" }
-        val saltBlock = ByteArray(salt.size + 4)
-        salt.copyInto(saltBlock, 0)
-        saltBlock[salt.size + 3] = 1
-        var u = hmacSha256(password, saltBlock)
-        val result = u.copyOf()
-        for (iter in 1 until iterations) {
-            u = hmacSha256(password, u)
-            for (i in result.indices) {
-                result[i] = (result[i].toInt() xor u[i].toInt()).toByte()
+        require(salt.size <= Int.MAX_VALUE - 128) { "PBKDF2 salt is too large" }
+        val blockSize = 64
+        var hashedKey: ByteArray? = null
+        val iKeyPad = ByteArray(blockSize)
+        val oKeyPad = ByteArray(blockSize)
+        val innerMid = SHA256_IV.copyOf()
+        val outerMid = SHA256_IV.copyOf()
+        val state = IntArray(8)
+        val acc = IntArray(8)
+        val w = IntArray(64)
+        var saltTail: ByteArray? = null
+        try {
+            val k = if (password.size > blockSize) {
+                sha256(password).also { hashedKey = it }
+            } else {
+                password
             }
+            for (i in 0 until blockSize) {
+                val kb = if (i < k.size) k[i].toInt() else 0
+                iKeyPad[i] = (kb xor 0x36).toByte()
+                oKeyPad[i] = (kb xor 0x5c).toByte()
+            }
+            // Precompute SHA-256 midstates for ipad and opad once across all iterations.
+            sha256Compress(innerMid, iKeyPad, 0, w)
+            sha256Compress(outerMid, oKeyPad, 0, w)
+
+            // U_1 = HMAC(password, salt || INT_32_BE(1))
+            val tailLen = salt.size + 4
+            val padLen = ((56 - (tailLen + 1) % 64) + 64) % 64
+            val tail = ByteArray(tailLen + 1 + padLen + 8).also { saltTail = it }
+            salt.copyInto(tail, 0)
+            tail[salt.size + 3] = 1
+            tail[tailLen] = 0x80.toByte()
+            val innerBitLen1 = (blockSize.toLong() + tailLen.toLong()) * 8L
+            for (i in 0 until 8) {
+                tail[tail.size - 1 - i] = ((innerBitLen1 ushr (i * 8)) and 0xFFL).toByte()
+            }
+            innerMid.copyInto(state)
+            var offset = 0
+            while (offset < tail.size) {
+                sha256Compress(state, tail, offset, w)
+                offset += 64
+            }
+
+            // Finish outer hash of 32-byte inner digest (total 96 bytes = 768 bits)
+            state.copyInto(w, 0, 0, 8)
+            w[8] = 0x80000000.toInt()
+            w[9] = 0; w[10] = 0; w[11] = 0; w[12] = 0; w[13] = 0; w[14] = 0
+            w[15] = 768
+            outerMid.copyInto(state)
+            sha256CompressWords(state, w)
+            state.copyInto(acc)
+
+            // U_2..U_iterations = HMAC(password, U_{i-1}); both inner and outer inputs are 64 + 32 = 96 bytes (768 bits).
+            for (iter in 1 until iterations) {
+                state.copyInto(w, 0, 0, 8)
+                w[8] = 0x80000000.toInt()
+                w[9] = 0; w[10] = 0; w[11] = 0; w[12] = 0; w[13] = 0; w[14] = 0
+                w[15] = 768
+                innerMid.copyInto(state)
+                sha256CompressWords(state, w)
+
+                state.copyInto(w, 0, 0, 8)
+                w[8] = 0x80000000.toInt()
+                w[9] = 0; w[10] = 0; w[11] = 0; w[12] = 0; w[13] = 0; w[14] = 0
+                w[15] = 768
+                outerMid.copyInto(state)
+                sha256CompressWords(state, w)
+
+                for (i in 0 until 8) {
+                    acc[i] = acc[i] xor state[i]
+                }
+            }
+
+            val result = ByteArray(32)
+            for (i in 0 until 8) {
+                result[i * 4] = ((acc[i] ushr 24) and 0xFF).toByte()
+                result[i * 4 + 1] = ((acc[i] ushr 16) and 0xFF).toByte()
+                result[i * 4 + 2] = ((acc[i] ushr 8) and 0xFF).toByte()
+                result[i * 4 + 3] = (acc[i] and 0xFF).toByte()
+            }
+            return result
+        } finally {
+            hashedKey?.fill(0)
+            iKeyPad.fill(0)
+            oKeyPad.fill(0)
+            innerMid.fill(0)
+            outerMid.fill(0)
+            state.fill(0)
+            acc.fill(0)
+            w.fill(0)
+            saltTail?.fill(0)
         }
-        return result
     }
 
     fun xorBytes(a: ByteArray, b: ByteArray): ByteArray {
@@ -273,6 +424,12 @@ internal object PgCrypto {
 
 /**
  * Pure Kotlin Multiplatform SCRAM-SHA-256 client authentication state machine (RFC 5802 / RFC 7677).
+ *
+ * ### Known limitations
+ * - Passwords are encoded as raw UTF-8 without SASLprep (RFC 4013) normalization; non-ASCII passwords
+ *   requiring Unicode mapping or prohibition checks may not match servers expecting SASLprep.
+ * - Channel binding (`SCRAM-SHA-256-PLUS`) is not implemented; the GS2 header is always `n,,`.
+ * - Call [clear] in a `finally` block once authentication completes or fails to zero cached server signature material.
  */
 @OptIn(ExperimentalEncodingApi::class, InternalApi::class)
 internal class ScramSha256Client(
@@ -285,7 +442,13 @@ internal class ScramSha256Client(
         internal const val MAX_ITERATIONS = 1_000_000
     }
 
-    private val clientNonce: String = nonceOverride ?: Base64.encode(secureRandomBytes(18))
+    private val clientNonce: String = nonceOverride ?: secureRandomBytes(18).let { raw ->
+        try {
+            Base64.encode(raw)
+        } finally {
+            raw.fill(0)
+        }
+    }
     private val gs2Header = "n,,"
     private val clientFirstBare = "n=${escapeUsername(user)},r=$clientNonce"
     private var expectedServerSignature: ByteArray? = null
@@ -301,6 +464,9 @@ internal class ScramSha256Client(
         require(serverNonce.startsWith(clientNonce) && serverNonce.length > clientNonce.length) {
             "SCRAM server nonce must extend client nonce with server entropy"
         }
+        require(serverNonce.all { ch -> ch.code in 0x21..0x7E && ch != ',' }) {
+            "SCRAM server nonce must contain only RFC 5802 printable ASCII characters excluding ','"
+        }
         val saltBase64 = attrs["s"] ?: error("SCRAM server-first missing salt (s)")
         val iterations = attrs["i"]?.toIntOrNull() ?: error("SCRAM server-first missing iteration count (i)")
         require(iterations in MIN_ITERATIONS..MAX_ITERATIONS) {
@@ -308,34 +474,48 @@ internal class ScramSha256Client(
         }
 
         val salt = Base64.decode(saltBase64)
-        require(salt.isNotEmpty()) { "SCRAM server-first salt must not be empty" }
-
-        val passwordBytes = password.encodeToByteArray()
-        val saltedPassword = PgCrypto.pbkdf2HmacSha256(passwordBytes, salt, iterations)
-        val clientKey = PgCrypto.hmacSha256(saltedPassword, "Client Key".encodeToByteArray())
-        val storedKey = PgCrypto.sha256(clientKey)
-        val serverKey = PgCrypto.hmacSha256(saltedPassword, "Server Key".encodeToByteArray())
+        var passwordBytes: ByteArray? = null
+        var saltedPassword: ByteArray? = null
+        var clientKey: ByteArray? = null
+        var storedKey: ByteArray? = null
+        var serverKey: ByteArray? = null
+        var authMessageBytes: ByteArray? = null
+        var clientSignature: ByteArray? = null
+        var clientProof: ByteArray? = null
 
         try {
+            require(salt.isNotEmpty()) { "SCRAM server-first salt must not be empty" }
+            passwordBytes = password.encodeToByteArray()
+            saltedPassword = PgCrypto.pbkdf2HmacSha256(passwordBytes, salt, iterations)
+            clientKey = PgCrypto.hmacSha256(saltedPassword, "Client Key".encodeToByteArray())
+            storedKey = PgCrypto.sha256(clientKey)
+            serverKey = PgCrypto.hmacSha256(saltedPassword, "Server Key".encodeToByteArray())
+
             val channelBinding = Base64.encode(gs2Header.encodeToByteArray())
             val clientFinalWithoutProof = "c=$channelBinding,r=$serverNonce"
             val authMessage = "$clientFirstBare,$serverFirstMessage,$clientFinalWithoutProof"
-            val authMessageBytes = authMessage.encodeToByteArray()
-            val clientSignature = PgCrypto.hmacSha256(storedKey, authMessageBytes)
-            val clientProof = PgCrypto.xorBytes(clientKey, clientSignature)
+            authMessageBytes = authMessage.encodeToByteArray()
+            clientSignature = PgCrypto.hmacSha256(storedKey, authMessageBytes)
+            clientProof = PgCrypto.xorBytes(clientKey, clientSignature)
+            clear()
             expectedServerSignature = PgCrypto.hmacSha256(serverKey, authMessageBytes)
             return "$clientFinalWithoutProof,p=${Base64.encode(clientProof)}"
         } finally {
-            passwordBytes.fill(0)
-            saltedPassword.fill(0)
-            clientKey.fill(0)
-            storedKey.fill(0)
-            serverKey.fill(0)
+            salt.fill(0)
+            passwordBytes?.fill(0)
+            saltedPassword?.fill(0)
+            clientKey?.fill(0)
+            storedKey?.fill(0)
+            serverKey?.fill(0)
+            authMessageBytes?.fill(0)
+            clientSignature?.fill(0)
+            clientProof?.fill(0)
         }
     }
 
     fun verifyServerFinal(serverFinalMessage: String) {
         val expected = expectedServerSignature ?: error("SCRAM state error: missing expected signature")
+        var serverSig: ByteArray? = null
         try {
             val attrs = parseAttributes(serverFinalMessage)
             if ("m" in attrs) {
@@ -343,14 +523,20 @@ internal class ScramSha256Client(
             }
             attrs["e"]?.let { error("SCRAM authentication error from server: $it") }
             val serverSigBase64 = attrs["v"] ?: error("SCRAM server-final missing verifier (v)")
-            val serverSig = Base64.decode(serverSigBase64)
+            serverSig = Base64.decode(serverSigBase64)
             require(PgCrypto.constantTimeEquals(serverSig, expected)) {
                 "SCRAM server signature verification failed"
             }
         } finally {
-            expected.fill(0)
-            expectedServerSignature = null
+            serverSig?.fill(0)
+            clear()
         }
+    }
+
+    /** Zeroes and discards any retained server verification material. */
+    fun clear() {
+        expectedServerSignature?.fill(0)
+        expectedServerSignature = null
     }
 
     private fun escapeUsername(name: String): String =

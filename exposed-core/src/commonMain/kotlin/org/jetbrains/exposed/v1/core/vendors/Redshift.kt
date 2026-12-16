@@ -181,7 +181,7 @@ internal object RedshiftFunctionProvider : FunctionProvider() {
             transaction.throwUnsupportedException("UPSERT requires a unique key or constraint as a conflict target")
         }
 
-        val dataColumns = data.unzip().first
+        val dataColumns = data.map { it.first }
         val autoIncColumn = table.autoIncColumn
         val dataColumnsWithoutAutoInc = autoIncColumn?.let { dataColumns - autoIncColumn } ?: dataColumns
         val onUpdateWithoutAutoInc = autoIncColumn?.let { autoInc ->
@@ -276,7 +276,7 @@ internal object RedshiftFunctionProvider : FunctionProvider() {
 }
 
 /**
- * Amazon Redshift dialect implementation for JDBC.
+ * Amazon Redshift dialect implementation.
  *
  * Amazon Redshift does not return generated identity values as part of an insert operation. Use explicit IDs or
  * client-generated IDs when the inserted ID is required by the application.
@@ -336,14 +336,14 @@ open class RedshiftDialect : VendorDialect(dialectName, RedshiftDataTypeProvider
 
     override fun createDatabase(name: String): String {
         @OptIn(InternalApi::class)
-        return "CREATE DATABASE ${name.inProperCase()}"
+        return "CREATE DATABASE ${identifierManager.quoteIfNecessary(name.inProperCase())}"
     }
 
     override fun listDatabases(): String = "SELECT datname FROM pg_database"
 
     override fun dropDatabase(name: String): String {
         @OptIn(InternalApi::class)
-        return "DROP DATABASE ${name.inProperCase()}"
+        return "DROP DATABASE ${identifierManager.quoteIfNecessary(name.inProperCase())}"
     }
 
     override fun setSchema(schema: Schema): String = "SET search_path TO ${schema.identifier}"

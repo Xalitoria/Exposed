@@ -1,5 +1,7 @@
 package org.jetbrains.exposed.v1.core.vendors
 
+import org.jetbrains.exposed.v1.core.SqlTypes
+
 /**
  * Represents metadata information about a specific column.
  */
@@ -7,9 +9,9 @@ data class ColumnMetadata(
     /** Name of the column. */
     val name: String,
     /**
-     * JDBC type of the column.
+     * SQL type code of the column.
      *
-     * @see java.sql.Types
+     * @see SqlTypes
      */
     val jdbcType: Int,
     /** SQL type of the column. */

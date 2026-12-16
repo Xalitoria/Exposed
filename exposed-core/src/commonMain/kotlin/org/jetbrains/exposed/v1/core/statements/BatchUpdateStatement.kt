@@ -59,9 +59,17 @@ open class BatchUpdateStatement(val table: IdTable<*>) : UpdateStatement(table, 
     }
 
     override fun arguments(): Iterable<Iterable<Pair<IColumnType<*>, Any?>>> = data.map { (id, row) ->
-        val idArgs = (id.value as? CompositeID)?.values?.map {
-            it.key.columnType to it.value
-        } ?: listOf(table.id.columnType to id)
+        val idArgs = if (table is CompositeIdTable) {
+            val compositeId = id.value as CompositeID
+            table.idColumns.map { col ->
+                require(col in compositeId.values) {
+                    "CompositeID is missing a key mapping for ${col.name}"
+                }
+                col.columnType to compositeId.values[col]
+            }
+        } else {
+            listOf(table.id.columnType to id)
+        }
         firstDataSet.map { it.first.columnType to row[it.first] } + idArgs
     }
 }

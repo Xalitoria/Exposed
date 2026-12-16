@@ -1,33 +1,73 @@
 package org.jetbrains.exposed.v1.driver.spi
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import org.jetbrains.exposed.v1.core.ArrayColumnType
+import org.jetbrains.exposed.v1.core.IColumnType
 import org.jetbrains.exposed.v1.core.Version
 import org.jetbrains.exposed.v1.core.statements.api.IdentifierManagerApi
 import org.jetbrains.exposed.v1.core.vendors.ColumnMetadata
 import org.jetbrains.exposed.v1.core.vendors.DatabaseDialect
+import org.jetbrains.exposed.v1.exceptions.SqlException
 import kotlin.concurrent.atomics.AtomicBoolean
+import kotlin.time.TimeMark
+import kotlin.time.TimeSource
 
 /**
  * Pure Kotlin Multiplatform coroutine-native connection pool wrapping any [SqlDriver].
  *
- * Uses a bounded [Semaphore], lock-free [Channel], and leased [PooledConnection] wrappers
- * with idempotent release guards, TOCTOU close protection, dirty-connection eviction,
- * and `NonCancellable` cleanup.
+ * Uses a bounded [Semaphore], lock-free [Channel], and leased [PooledConnection] /
+ * [PooledPreparedStatement] wrappers with idempotent release guards, post-release use protection,
+ * TOCTOU close protection, dirty-connection eviction, monotonic timeout checks, and
+ * [NonCancellable] cleanup.
+ *
+ * - **Non-poolable delegates**: When [delegate] reports `supportsConnectionPooling == false`
+ *   (e.g., single-handle in-memory SQLite drivers), [openConnection], [releaseConnection], and
+ *   [discardConnection] bypass pooling and delegate directly so the driver's own serialization
+ *   mutex is respected without deadlocking.
+ * - **Timeouts** (`0L` disables each timeout):
+ *   - [acquireTimeoutMs]: maximum time [openConnection] waits for a pool permit before throwing
+ *     [SqlException].
+ *   - [idleTimeoutMs]: maximum time an idle connection may remain in the pool before being
+ *     discarded on the next acquire (measured with [TimeSource.Monotonic]).
+ *   - [maxLifetimeMs]: maximum total lifetime of a connection since creation before being
+ *     discarded on acquire or release (measured with [TimeSource.Monotonic]).
+ * - **Lifecycle**: Calling [close] is idempotent, drains and discards all idle connections, and
+ *   closes the underlying [delegate].
  */
 class PooledSqlDriver(
     private val delegate: SqlDriver,
-    val maxConnections: Int = 10
+    val maxConnections: Int = 10,
+    val acquireTimeoutMs: Long = 0L,
+    val idleTimeoutMs: Long = 0L,
+    val maxLifetimeMs: Long = 0L
 ) : SqlDriver {
     init {
         require(maxConnections > 0) { "maxConnections must be positive: $maxConnections" }
+        require(acquireTimeoutMs >= 0L) { "acquireTimeoutMs must be non-negative: $acquireTimeoutMs" }
+        require(idleTimeoutMs >= 0L) { "idleTimeoutMs must be non-negative: $idleTimeoutMs" }
+        require(maxLifetimeMs >= 0L) { "maxLifetimeMs must be non-negative: $maxLifetimeMs" }
     }
 
+    private data class PooledEntry(
+        val connection: SqlConnection,
+        val createdAt: TimeMark,
+        val lastUsedAt: TimeMark
+    )
+
     private val permits = Semaphore(maxConnections)
-    private val idle = Channel<SqlConnection>(capacity = maxConnections)
+    private val idle = Channel<PooledEntry>(capacity = maxConnections)
     private val closed = AtomicBoolean(false)
+
+    private fun isExpired(createdAt: TimeMark, lastUsedAt: TimeMark? = null): Boolean {
+        if (maxLifetimeMs > 0L && createdAt.elapsedNow().inWholeMilliseconds >= maxLifetimeMs) return true
+        if (idleTimeoutMs > 0L && lastUsedAt != null && lastUsedAt.elapsedNow().inWholeMilliseconds >= idleTimeoutMs) return true
+        return false
+    }
 
     override val url: String get() = delegate.url
     override val vendor: String get() = delegate.vendor
@@ -50,14 +90,38 @@ class PooledSqlDriver(
             return delegate.openConnection()
         }
 
-        permits.acquire()
+        if (acquireTimeoutMs > 0L) {
+            val acquired = withTimeoutOrNull(acquireTimeoutMs) {
+                permits.acquire()
+                true
+            }
+            if (acquired != true) {
+                throw SqlException("Timed out waiting for pooled SQL connection after ${acquireTimeoutMs}ms")
+            }
+        } else {
+            permits.acquire()
+        }
         try {
             check(!closed.load()) { "Connection pool is closed" }
             while (true) {
-                val pooled = idle.tryReceive().getOrNull() ?: break
-                val valid = runCatching { !pooled.isClosed && !pooled.isInTransaction && pooled.isValid() }.getOrDefault(false)
+                val entry = idle.tryReceive().getOrNull() ?: break
+                val pooled = entry.connection
+                val valid = if (isExpired(entry.createdAt, entry.lastUsedAt)) {
+                    false
+                } else {
+                    try {
+                        !pooled.isClosed && !pooled.isInTransaction && pooled.isValid()
+                    } catch (e: CancellationException) {
+                        withContext(NonCancellable) {
+                            runCatching { delegate.discardConnection(pooled) }
+                        }
+                        throw e
+                    } catch (_: Throwable) {
+                        false
+                    }
+                }
                 if (valid) {
-                    return PooledConnection(this, pooled)
+                    return PooledConnection(this, pooled, entry.createdAt)
                 }
                 withContext(NonCancellable) {
                     runCatching { delegate.discardConnection(pooled) }
@@ -70,7 +134,7 @@ class PooledSqlDriver(
                 }
                 error("Connection pool is closed")
             }
-            return PooledConnection(this, fresh)
+            return PooledConnection(this, fresh, TimeSource.Monotonic.markNow())
         } catch (t: Throwable) {
             permits.release()
             throw t
@@ -91,11 +155,14 @@ class PooledSqlDriver(
         withContext(NonCancellable) {
             try {
                 val reusable = !closed.load() &&
+                    !isExpired(lease.createdAt) &&
                     runCatching { !raw.isClosed && !raw.isInTransaction && raw.isValid() }.getOrDefault(false)
                 if (!reusable) {
                     runCatching { delegate.discardConnection(raw) }
                 } else {
-                    val sent = idle.trySend(raw).isSuccess
+                    val sent = idle.trySend(
+                        PooledEntry(raw, lease.createdAt, TimeSource.Monotonic.markNow())
+                    ).isSuccess
                     if (!sent || closed.load()) {
                         if (sent) {
                             // Drain if pool closed concurrently with trySend
@@ -133,8 +200,8 @@ class PooledSqlDriver(
 
     private suspend fun drainIdle() {
         while (true) {
-            val conn = idle.tryReceive().getOrNull() ?: break
-            runCatching { delegate.discardConnection(conn) }
+            val entry = idle.tryReceive().getOrNull() ?: break
+            runCatching { delegate.discardConnection(entry.connection) }
         }
     }
 
@@ -149,16 +216,19 @@ class PooledSqlDriver(
 
     private class PooledConnection(
         val pool: PooledSqlDriver,
-        val raw: SqlConnection
+        val raw: SqlConnection,
+        val createdAt: TimeMark
     ) : SqlConnection {
         private val released = AtomicBoolean(false)
+
+        val isActive: Boolean get() = !released.load()
 
         fun markReleased(): Boolean = released.compareAndSet(false, true)
 
         override val isClosed: Boolean get() = released.load() || raw.isClosed
         override val isInTransaction: Boolean get() = !released.load() && raw.isInTransaction
 
-        private fun checkActive() {
+        fun checkActive() {
             check(!released.load()) { "Pooled connection has already been released back to the pool" }
         }
 
@@ -166,7 +236,7 @@ class PooledSqlDriver(
 
         override suspend fun prepareStatement(sql: String, returnKeys: Boolean): SqlPreparedStatement {
             checkActive()
-            return raw.prepareStatement(sql, returnKeys)
+            return PooledPreparedStatement(this, raw.prepareStatement(sql, returnKeys))
         }
 
         override suspend fun execute(sql: String): Int {
@@ -216,6 +286,94 @@ class PooledSqlDriver(
 
         override suspend fun close() {
             pool.discardConnection(this)
+        }
+    }
+
+    private class PooledPreparedStatement(
+        private val lease: PooledConnection,
+        private val raw: SqlPreparedStatement
+    ) : SqlPreparedStatement {
+        private val closed = AtomicBoolean(false)
+
+        private fun checkActive() {
+            lease.checkActive()
+            check(!closed.load()) { "Pooled prepared statement is closed" }
+        }
+
+        override var queryTimeoutSeconds: Int?
+            get() {
+                checkActive()
+                return raw.queryTimeoutSeconds
+            }
+            set(value) {
+                checkActive()
+                raw.queryTimeoutSeconds = value
+            }
+
+        override var fetchSize: Int?
+            get() {
+                checkActive()
+                return raw.fetchSize
+            }
+            set(value) {
+                checkActive()
+                raw.fetchSize = value
+            }
+
+        override fun fillParameters(args: Iterable<Pair<IColumnType<*>, Any?>>): Int {
+            checkActive()
+            return raw.fillParameters(args)
+        }
+
+        override fun set(index: Int, value: Any, columnType: IColumnType<*>) {
+            checkActive()
+            raw.set(index, value, columnType)
+        }
+
+        override fun setNull(index: Int, columnType: IColumnType<*>) {
+            checkActive()
+            raw.setNull(index, columnType)
+        }
+
+        override fun setBlob(index: Int, bytes: ByteArray, setAsBlobObject: Boolean) {
+            checkActive()
+            raw.setBlob(index, bytes, setAsBlobObject)
+        }
+
+        override fun setArray(index: Int, type: ArrayColumnType<*, *>, array: Array<*>) {
+            checkActive()
+            raw.setArray(index, type, array)
+        }
+
+        override suspend fun executeQuery(): SqlResult {
+            checkActive()
+            return raw.executeQuery()
+        }
+
+        override suspend fun executeUpdate(): Int {
+            checkActive()
+            return raw.executeUpdate()
+        }
+
+        override suspend fun addBatch() {
+            checkActive()
+            raw.addBatch()
+        }
+
+        override suspend fun executeBatch(): IntArray {
+            checkActive()
+            return raw.executeBatch()
+        }
+
+        override suspend fun generatedKeys(): SqlResult? {
+            checkActive()
+            return raw.generatedKeys()
+        }
+
+        override suspend fun close() {
+            if (!closed.compareAndSet(false, true)) return
+            if (!lease.isActive) return
+            raw.close()
         }
     }
 }

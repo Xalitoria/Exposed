@@ -8,10 +8,12 @@ import org.jetbrains.exposed.v1.core.decimal.BigInteger
 import org.jetbrains.exposed.v1.core.decimal.MathContext
 import org.jetbrains.exposed.v1.core.decimal.RoundingMode
 import org.jetbrains.exposed.v1.core.decimal.toBigDecimal
+import org.jetbrains.exposed.v1.core.internal.platform.toLowerHexString
 import org.jetbrains.exposed.v1.core.statements.api.ExposedBlob
 import org.jetbrains.exposed.v1.core.statements.api.PreparedStatementApi
 import org.jetbrains.exposed.v1.core.statements.api.RowApi
 import org.jetbrains.exposed.v1.core.transactions.currentTransaction
+import org.jetbrains.exposed.v1.core.transactions.currentTransactionOrNull
 import org.jetbrains.exposed.v1.core.vendors.*
 import org.jetbrains.exposed.v1.exceptions.UnsupportedByDialectException
 import kotlin.reflect.KClass
@@ -245,6 +247,14 @@ class AutoIncColumnType<T>(
 
     override fun sqlType(): String = resolveAutoIncType(delegate)
 
+    @Suppress("UNCHECKED_CAST")
+    override fun clone(): IColumnType<T> {
+        val clonedDelegate = delegate.clone() as ColumnType<T>
+        return (_sequence?.let { AutoIncColumnType(clonedDelegate, it) }
+            ?: AutoIncColumnType(clonedDelegate, _autoincSeq, fallbackSeqName))
+            .also { it.nullable = nullable }
+    }
+
     override fun equals(other: Any?): Boolean {
         return when {
             other == null -> false
@@ -254,7 +264,7 @@ class AutoIncColumnType<T>(
             delegate != other.delegate -> false
             _autoincSeq != other._autoincSeq -> false
             fallbackSeqName != other.fallbackSeqName -> false
-            sequence != other.sequence -> false
+            _sequence != other._sequence -> false
             else -> true
         }
     }
@@ -320,9 +330,14 @@ class EntityIDColumnType<T : Any>(
 
     override fun readObject(rs: RowApi, index: Int): Any? = idColumn.columnType.readObject(rs, index)
 
-    override fun equals(other: Any?): Boolean {
-        if (other !is EntityIDColumnType<*>) return false
+    override fun clone(): IColumnType<EntityID<T>> = EntityIDColumnType(idColumn).also { it.nullable = nullable }
 
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other == null || this::class != other::class) return false
+        if (!super.equals(other)) return false
+
+        other as EntityIDColumnType<*>
         return idColumn == other.idColumn
     }
 
@@ -677,7 +692,7 @@ class UByteColumnType : ColumnType<UByte>() {
             is Byte -> value.toUByte()
             is String -> value.toUByte()
             else -> value.asNumericOrNull()?.toShort()?.toUByte()
-                ?: error("Unexpected value of type Byte: $value of ${value::class.simpleName}")
+                ?: error("Unexpected value of type UByte: $value of ${value::class.simpleName}")
         }
     }
 
@@ -723,7 +738,7 @@ class UShortColumnType : ColumnType<UShort>() {
             is Short -> value.toUShort()
             is String -> value.toUShort()
             else -> value.asNumericOrNull()?.toInt()?.toUShort()
-                ?: error("Unexpected value of type Short: $value of ${value::class.simpleName}")
+                ?: error("Unexpected value of type UShort: $value of ${value::class.simpleName}")
         }
     }
 
@@ -770,7 +785,7 @@ class UIntegerColumnType : ColumnType<UInt>() {
             is Int -> value.toUInt()
             is String -> value.toUInt()
             else -> value.asNumericOrNull()?.toLong()?.toUInt()
-                ?: error("Unexpected value of type Int: $value of ${value::class.simpleName}")
+                ?: error("Unexpected value of type UInt: $value of ${value::class.simpleName}")
         }
     }
 
@@ -808,10 +823,9 @@ class LongColumnType : ColumnType<Long>() {
 class ULongColumnType : ColumnType<ULong>() {
     override fun sqlType(): String = currentDialect.dataTypeProvider.ulongType()
     override fun valueFromDB(value: Any): ULong {
-        val maxULongBigInt = BigInteger.parse(ULong.MAX_VALUE.toString())
         fun fromBigInt(bi: BigInteger): ULong {
             if (bi < BigInteger.ZERO) error("Negative value but type is ULong: $value")
-            if (bi > maxULongBigInt) error("Value out of range for ULong: $value")
+            if (bi > MAX_ULONG_BIG_INT) error("Value out of range for ULong: $value")
             return bi.toString().toULong()
         }
         return when (value) {
@@ -864,6 +878,10 @@ class ULongColumnType : ColumnType<ULong>() {
     }
 
     override fun clone(): IColumnType<ULong> = ULongColumnType().also { it.nullable = nullable }
+
+    companion object {
+        private val MAX_ULONG_BIG_INT: BigInteger = BigInteger.parse(ULong.MAX_VALUE.toString())
+    }
 }
 
 /**
@@ -1004,11 +1022,14 @@ class CharacterColumnType : ColumnType<Char>() {
     override fun notNullValueToDB(value: Char): Any = value.toString()
 
     override fun nonNullValueToString(value: Char): String {
+        require(value != '\u0000') { "SQL character literal must not be a NUL character" }
+        val isMysql = currentDialect is MysqlDialect
         val escaped = when (value) {
             '\'' -> "''"
-            '\r' -> "\\r"
-            '\n' -> "\\n"
-            '\\' -> if (currentDialect is MysqlDialect) "\\\\" else "\\"
+            '\\' -> if (isMysql) "\\\\" else "\\"
+            '\r' -> if (isMysql) "\\r" else "\r"
+            '\n' -> if (isMysql) "\\n" else "\n"
+            '\u001a' -> if (isMysql) "\\Z" else "\u001a"
             else -> value.toString()
         }
         return "'$escaped'"
@@ -1016,6 +1037,41 @@ class CharacterColumnType : ColumnType<Char>() {
 
     override fun clone(): IColumnType<Char> = CharacterColumnType().also { it.nullable = nullable }
 }
+
+internal fun escapeSqlStringLiteral(value: String): String {
+    val isMysql = currentDialect is MysqlDialect
+    var firstSpecial = -1
+    for (i in value.indices) {
+        val c = value[i]
+        if (c == '\u0000') {
+            throw IllegalArgumentException("SQL string literal must not contain NUL characters")
+        }
+        if (c == '\'' || (isMysql && (c == '\\' || c == '\r' || c == '\n' || c == '\u001a'))) {
+            firstSpecial = i
+            break
+        }
+    }
+    if (firstSpecial == -1) return value
+    return buildString(value.length + 4) {
+        append(value, 0, firstSpecial)
+        for (i in firstSpecial until value.length) {
+            when (val c = value[i]) {
+                '\u0000' -> throw IllegalArgumentException("SQL string literal must not contain NUL characters")
+                '\'' -> append("''")
+                '\\' -> if (isMysql) append("\\\\") else append(c)
+                '\r' -> if (isMysql) append("\\r") else append(c)
+                '\n' -> if (isMysql) append("\\n") else append(c)
+                '\u001a' -> if (isMysql) append("\\Z") else append(c)
+                else -> append(c)
+            }
+        }
+    }
+}
+
+@OptIn(InternalApi::class)
+internal fun ByteArray.toDialectHexLiteral(): String =
+    ((currentDialect as? H2Dialect)?.originalDataTypeProvider ?: currentDialect.dataTypeProvider)
+        .hexToDb(toLowerHexString())
 
 /**
  * Base character column for storing strings using the specified text [collate] type.
@@ -1025,15 +1081,20 @@ abstract class StringColumnType(
     val collate: String? = null
 ) : ColumnType<String>() {
     /** Returns the specified [value] with special characters escaped. */
-    protected fun escape(value: String): String {
-        val escapeMap = if (currentDialect is MysqlDialect) mysqlCharactersToEscape else charactersToEscape
-        return value.map { escapeMap[it] ?: it }.joinToString("")
-    }
+    protected fun escape(value: String): String = escapeSqlStringLiteral(value)
 
     /** Returns the specified [value] with special characters escaped and wrapped in quotations, if necessary. */
-    protected fun escapeAndQuote(value: String): String = when (currentDialect) {
-        is PostgreSQLDialect -> "\"${escape(value)}\""
-        else -> escape(value)
+    protected fun escapeAndQuote(value: String): String {
+        require('\u0000' !in value) { "SQL collation must not contain NUL characters" }
+        return when (currentDialect) {
+            is PostgreSQLDialect -> "\"${value.replace("\"", "\"\"")}\""
+            else -> {
+                require(COLLATE_IDENTIFIER_REGEX.matches(value)) {
+                    "Invalid SQL collation identifier: $value"
+                }
+                value
+            }
+        }
     }
 
     override fun valueFromDB(value: Any): String = when (value) {
@@ -1064,14 +1125,7 @@ abstract class StringColumnType(
     }
 
     companion object {
-        private val charactersToEscape = mapOf(
-            '\'' to "\'\'",
-            '\r' to "\\r",
-            '\n' to "\\n"
-        )
-
-        // on MySQL and MariaDB a backslash is also an escape character in a string literal, so it must be doubled too
-        private val mysqlCharactersToEscape = charactersToEscape + ('\\' to "\\\\")
+        private val COLLATE_IDENTIFIER_REGEX = Regex("^[A-Za-z0-9_.\\-]+$")
     }
 }
 
@@ -1237,7 +1291,7 @@ open class BasicBinaryColumnType : ColumnType<ByteArray>() {
     /**
      * Renders the value as a dialect-specific hex literal, so that raw bytes never appear in rendered SQL text.
      */
-    override fun nonNullValueToString(value: ByteArray): String = BlobColumnType().nonNullValueToString(ExposedBlob(value))
+    override fun nonNullValueToString(value: ByteArray): String = value.toDialectHexLiteral()
 
     override fun clone(): IColumnType<ByteArray> = BasicBinaryColumnType().also { it.nullable = nullable }
 }
@@ -1508,30 +1562,17 @@ class EnumerationNameColumnType<T : Enum<T>>(
 
         other as EnumerationNameColumnType<*>
 
-        return klass == other.klass
+        return klass == other.klass && colLength == other.colLength
     }
 
     override fun hashCode(): Int {
         var result = super.hashCode()
         result = 31 * result + klass.hashCode()
+        result = 31 * result + colLength
         return result
     }
 
-    private fun escape(value: String): String {
-        val escapeMap = if (currentDialect is MysqlDialect) mysqlCharactersToEscape else charactersToEscape
-        return value.map { escapeMap[it] ?: it }.joinToString("")
-    }
-
-    companion object {
-        private val charactersToEscape = mapOf(
-            '\'' to "\'\'",
-            '\r' to "\\r",
-            '\n' to "\\n"
-        )
-
-        // on MySQL and MariaDB a backslash is also an escape character in a string literal, so it must be doubled too
-        private val mysqlCharactersToEscape = charactersToEscape + ('\\' to "\\\\")
-    }
+    private fun escape(value: String): String = escapeSqlStringLiteral(value)
 }
 
 /**
@@ -1560,10 +1601,7 @@ class CustomEnumerationColumnType<T : Enum<T>>(
         append('\'')
     }
 
-    private fun escape(value: String): String {
-        val escapeMap = if (currentDialect is MysqlDialect) mysqlCharactersToEscape else charactersToEscape
-        return value.map { escapeMap[it] ?: it }.joinToString("")
-    }
+    private fun escape(value: String): String = escapeSqlStringLiteral(value)
 
     override fun clone(): IColumnType<T> =
         CustomEnumerationColumnType(name, sql, fromDb, toDb).also { it.nullable = nullable }
@@ -1581,17 +1619,6 @@ class CustomEnumerationColumnType<T : Enum<T>>(
         result = 31 * result + name.hashCode()
         result = 31 * result + (sql?.hashCode() ?: 0)
         return result
-    }
-
-    companion object {
-        private val charactersToEscape = mapOf(
-            '\'' to "\'\'",
-            '\r' to "\\r",
-            '\n' to "\\n"
-        )
-
-        // on MySQL and MariaDB a backslash is also an escape character in a string literal, so it must be doubled too
-        private val mysqlCharactersToEscape = charactersToEscape + ('\\' to "\\\\")
     }
 }
 
@@ -1738,7 +1765,7 @@ class ArrayColumnType<T, R : List<Any?>>(
         // For PostgreSQL, add a cast for date/time arrays that matches declared sqlType to ensure they're properly recognized;
         // DurationColumnType does not implement IDateColumnType, so it will not be caught by this branch
         if (currentDialect is PostgreSQLDialect && delegate is IDateColumnType) {
-            val pgType = "${delegate.sqlType().lowercase()}[]"
+            val pgType = "${delegate.sqlType().lowercase()}${"[]".repeat(dimensions)}"
             return "?::$pgType"
         }
 
@@ -1767,15 +1794,15 @@ class ArrayColumnType<T, R : List<Any?>>(
     }
 }
 
-private fun isArrayOfByteArrays(value: Array<*>) =
-    value.all { it is ByteArray }
+internal fun isArrayOfByteArrays(value: Array<*>) =
+    value.isNotEmpty() && value.all { it is ByteArray }
 
 /**
  * Possible dimension formats for a stored VECTOR data type.
  *
  * **Note** Not every database supports formats beyond FLOAT32. Please check your documentation.
  *
- * Currently only float (32-bit and 16-bit) and integer formats are supported.
+ * Currently only float (32-bit and 64-bit) and integer formats are supported.
  */
 enum class VectorFormat {
     /** Each dimension is formatted as 32-bit IEEE floating-point numbers. */
@@ -1884,7 +1911,12 @@ class FloatVectorColumnType(
         else -> super.readObject(rs, index)
     }
 
-    override fun formatToString(value: FloatArray): String = "'${value.contentToString()}'"
+    override fun formatToString(value: FloatArray): String {
+        for (v in value) {
+            require(v.isFinite()) { "Vector element must be finite, got: $v" }
+        }
+        return "'${value.contentToString()}'"
+    }
 
     @Suppress("UNCHECKED_CAST")
     override fun valueFromDB(value: Any): FloatArray = when (value) {
@@ -2098,7 +2130,8 @@ internal fun QueryBuilder.appendForJsonBCast(expression: Expression<*>) {
             if (marker != null && marker.usesBinaryFormat && marker.needsBinaryFormatCast) {
                 append(CastToJson(delegate, (delegate as ExpressionWithColumnType<*>).columnType))
                 append(" ")
-                append(expression.alias)
+                @OptIn(InternalApi::class)
+                append(currentTransactionOrNull()?.db?.identifierManager?.quoteIfNecessary(expression.alias) ?: expression.alias)
             } else {
                 append(expression)
             }
@@ -2142,7 +2175,7 @@ fun <T : Any> resolveColumnType(
         String::class -> TextColumnType()
         Char::class -> CharacterColumnType()
         ByteArray::class -> BasicBinaryColumnType()
-        BigDecimal::class -> DecimalColumnType.INSTANCE
+        BigDecimal::class -> DecimalColumnType(MathContext.DECIMAL64.precision, 20)
         Uuid::class -> UuidColumnType()
         else -> defaultType
     } as? ColumnType<T>

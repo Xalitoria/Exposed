@@ -4,7 +4,6 @@ import org.jetbrains.exposed.v1.core.statements.StatementContext
 import org.jetbrains.exposed.v1.core.statements.StatementInterceptor
 import org.jetbrains.exposed.v1.core.statements.api.PreparedStatementApi
 import org.jetbrains.exposed.v1.core.statements.expandArgs
-import org.jetbrains.exposed.v1.core.transactions.currentTransaction
 
 /** Base class representing a provider of log messages. */
 interface SqlLogger {
@@ -14,7 +13,7 @@ interface SqlLogger {
 
 /** Returns an [ExposedLogger] named specifically for Exposed log messages. */
 val exposedLogger: ExposedLogger
-    get() = ExposedLoggerFactory.getLogger("Exposed")
+    get() = ExposedLoggerFactory.getExposedLogger()
 
 /** Class representing a provider of log messages sent to standard output stream. */
 object StdOutSqlLogger : SqlLogger {

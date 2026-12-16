@@ -2,7 +2,24 @@
 
 A pure **Kotlin Multiplatform** fork of [JetBrains/Exposed](https://github.com/JetBrains/Exposed) with **zero reliance on the JVM** (`java.*`, `javax.*`, JDBC, R2DBC, SLF4J, or `kotlin-reflect`) in any `commonMain` source set or non-JVM target.
 
-Maven group: `com.xalitoria.exposed`
+Maven group: `com.xalitoria.exposed` (Kotlin imports intentionally remain `org.jetbrains.exposed.v1.*` for source compatibility with upstream Exposed).
+
+## Installation
+
+```kotlin
+kotlin {
+    sourceSets {
+        commonMain.dependencies {
+            implementation(project.dependencies.platform("com.xalitoria.exposed:exposed-bom:2.0.0-kmp-SNAPSHOT"))
+            implementation("com.xalitoria.exposed:exposed-core")
+            implementation("com.xalitoria.exposed:exposed-driver")
+            implementation("com.xalitoria.exposed:exposed-driver-sqlite") // or exposed-driver-postgres
+        }
+    }
+}
+```
+
+See [exposed-bom/README.md](exposed-bom/README.md) and [exposed-version-catalog/README.md](exposed-version-catalog/README.md) for BOM and Gradle version catalog usage.
 
 ## Supported Targets
 
@@ -82,6 +99,9 @@ val db = KmpDatabase.connect(driver)
 WASM modules can plug in a host-provided SQLite bridge or TCP/TLS socket transport:
 
 ```kotlin
+import org.jetbrains.exposed.v1.driver.postgres.PgTransportRegistry
+import org.jetbrains.exposed.v1.driver.sqlite.SqliteHostRegistry
+
 // SQLite host bridge (global registry or per-driver via SqliteDriverConfig(bridge = ...))
 SqliteHostRegistry.bridge = myHostSqliteBridge
 
@@ -90,6 +110,10 @@ PgTransportRegistry.factory = myHostSocketTransportFactory
 ```
 
 ## Building & Testing
+
+**Prerequisites:** JDK 21 (bytecode targets JVM 17 via `-Xjdk-release=17`), and `libsqlite3-dev` on Linux for `:exposed-driver-sqlite:linuxX64Test`.
+
+> Note: `wasmJsNodeTest` and `wasmWasiNodeTest` are run on `exposed-core`, `exposed-driver`, and `exposed-driver-postgres`. The remaining 6 modules rely on `exposed-driver-sqlite` integration tests, which require a host-provided `SqliteHostBridge` at runtime on WebAssembly; their Wasm targets are still verified via compilation.
 
 ```bash
 # Run tests across JVM, Linux Native, Node.js JS, WasmJS, and WasmWasi

@@ -2,6 +2,7 @@ package org.jetbrains.exposed.v1.core.vendors
 
 import org.jetbrains.exposed.v1.core.InternalApi
 import org.jetbrains.exposed.v1.core.Table
+import org.jetbrains.exposed.v1.core.transactions.currentTransaction
 
 /**
  * Clauses that perform a locking read at row-level for SELECT statements.
@@ -22,21 +23,23 @@ sealed class ForUpdateOption(open val querySuffix: String) {
 
     /** Common class since this is being used by at least two DBs **/
     abstract class ForUpdateBase(
-        querySuffix: String,
+        private val baseQuerySuffix: String,
         private val mode: ForUpdateOrShareMode? = null,
         private vararg val ofTables: Table
     ) : ForUpdateOption("") {
-        private val preparedQuerySuffix = buildString {
-            append(querySuffix)
-            ofTables.takeIf { it.isNotEmpty() }?.let { tables ->
-                append(" OF ")
-                tables.joinTo(this, separator = ",") { it.tableName }
+        @OptIn(InternalApi::class)
+        final override val querySuffix: String
+            get() = buildString {
+                append(baseQuerySuffix)
+                ofTables.takeIf { it.isNotEmpty() }?.let { tables ->
+                    append(" OF ")
+                    val transaction = currentTransaction()
+                    tables.joinTo(this, separator = ",") { transaction.identity(it) }
+                }
+                mode?.let {
+                    append(" ${it.statement}")
+                }
             }
-            mode?.let {
-                append(" ${it.statement}")
-            }
-        }
-        final override val querySuffix: String = preparedQuerySuffix
     }
 
     /** Common clause that locks the rows retrieved by a SELECT statement against concurrent updates. */

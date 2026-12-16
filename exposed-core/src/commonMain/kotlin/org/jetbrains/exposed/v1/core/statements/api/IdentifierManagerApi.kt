@@ -39,6 +39,10 @@ abstract class IdentifierManagerApi {
         ANSI_SQL_2003_KEYWORDS + VENDORS_KEYWORDS[currentDialect.name].orEmpty() + dbKeywords()
     }
 
+    private val uppercaseKeywords: Set<String> by lazy {
+        keywords.mapTo(HashSet(keywords.size)) { it.uppercase() }
+    }
+
     /** The database-specific special characters that can be additionally used in unquoted identifiers. */
     protected abstract val extraNameCharacters: String
 
@@ -62,17 +66,18 @@ abstract class IdentifierManagerApi {
     }
 
     private val checkedIdentitiesCache = IdentifiersCache<Boolean>()
-    private val checkedKeywordsCache = IdentifiersCache<Boolean>()
     private val shouldQuoteIdentifiersCache = IdentifiersCache<Boolean>()
     private val identifiersInProperCaseCache = IdentifiersCache<String>()
     private val quotedIdentifiersCache = IdentifiersCache<String>()
 
+    private fun rejectNulByte(identity: String) {
+        require('\u0000' !in identity) { "SQL identifier must not contain NUL characters" }
+    }
+
     private fun String.isIdentifier() = isNotEmpty() && first().isIdentifierStart() && all { it.isIdentifierStart() || it in '0'..'9' }
     private fun Char.isIdentifierStart(): Boolean = this in 'a'..'z' || this in 'A'..'Z' || this == '_' || this in extraNameCharacters
 
-    private fun String.isAKeyword(): Boolean = checkedKeywordsCache.getOrPut(lowercase()) {
-        keywords.any { this.equals(it, true) }
-    }
+    private fun String.isAKeyword(): Boolean = uppercase() in uppercaseKeywords
 
     @OptIn(InternalApi::class)
     private val shouldPreserveKeywordCasing: Boolean
@@ -84,15 +89,31 @@ abstract class IdentifierManagerApi {
 
     /** Returns whether an SQL token should be wrapped in quotations and caches the returned value. */
     fun needQuotes(identity: String): Boolean {
+        rejectNulByte(identity)
         return checkedIdentitiesCache.getOrPut(identity.lowercase()) {
             !identity.isAlreadyQuoted() && (identity.isAKeyword() || !identity.isIdentifier())
         }
     }
 
-    private fun String.isAlreadyQuoted() = startsWith(quoteString) && endsWith(quoteString)
+    private fun String.isAlreadyQuoted(): Boolean {
+        val q = quoteString
+        if (q.isEmpty() || length < 2 * q.length || !startsWith(q) || !endsWith(q)) return false
+        val end = length - q.length
+        var i = q.length
+        while (i < end) {
+            if (startsWith(q, i)) {
+                if (i + q.length >= end || !startsWith(q, i + q.length)) return false
+                i += 2 * q.length
+            } else {
+                i++
+            }
+        }
+        return true
+    }
 
     /** Returns whether an [identity] should be wrapped in quotations and caches the returned value. */
     fun shouldQuoteIdentifier(identity: String): Boolean {
+        rejectNulByte(identity)
         // When preserveIdentifierCasing is enabled, bypass cache to ensure correct behavior
         if (shouldPreserveIdentifierCasing) {
             return !identity.isAlreadyQuoted()
@@ -120,6 +141,7 @@ abstract class IdentifierManagerApi {
      * then caches the returned value.
      */
     fun inProperCase(identity: String): String {
+        rejectNulByte(identity)
         // When preserveIdentifierCasing is enabled, bypass cache and preserve original case
         if (shouldPreserveIdentifierCasing) {
             return identity
@@ -143,11 +165,41 @@ abstract class IdentifierManagerApi {
 
     /** Returns an SQL token wrapped in quotations, if validated as necessary. */
     fun quoteIfNecessary(identity: String): String {
+        rejectNulByte(identity)
         return if (isDotPrefixedAndUnquoted(identity)) {
-            identity.split('.').joinToString(".") { quoteTokenIfNecessary(it) }
+            splitQualifiedIdentifier(identity).joinToString(".") { quoteTokenIfNecessary(it) }
         } else {
             quoteTokenIfNecessary(identity)
         }
+    }
+
+    private fun splitQualifiedIdentifier(identity: String): List<String> {
+        val q = quoteString
+        if (q.isEmpty() || !identity.contains('.')) return listOf(identity)
+        val parts = mutableListOf<String>()
+        var start = 0
+        var i = 0
+        var inQuotes = false
+        while (i < identity.length) {
+            when {
+                identity.startsWith(q, i) -> {
+                    if (inQuotes && identity.startsWith(q, i + q.length)) {
+                        i += 2 * q.length
+                    } else {
+                        inQuotes = !inQuotes
+                        i += q.length
+                    }
+                }
+                !inQuotes && identity[i] == '.' -> {
+                    parts.add(identity.substring(start, i))
+                    start = i + 1
+                    i++
+                }
+                else -> i++
+            }
+        }
+        parts.add(identity.substring(start))
+        return parts
     }
 
     /** Returns whether an [identity] is both unquoted and contains dot characters. */
@@ -155,6 +207,7 @@ abstract class IdentifierManagerApi {
 
     /** Returns an [identity] wrapped in quotations, if validated as necessary. */
     fun quoteIdentifierWhenWrongCaseOrNecessary(identity: String): String {
+        rejectNulByte(identity)
         val inProperCase = inProperCase(identity)
         return if (shouldQuoteIdentifier(identity) && inProperCase != identity) {
             quote(identity)
@@ -164,7 +217,26 @@ abstract class IdentifierManagerApi {
     }
 
     /** Returns an [identity] wrapped in quotations and containing no more than the maximum [identifierLengthLimit]. */
-    fun cutIfNecessaryAndQuote(identity: String) = quoteIfNecessary(identity.take(identifierLengthLimit))
+    fun cutIfNecessaryAndQuote(identity: String): String {
+        rejectNulByte(identity)
+        val limit = identifierLengthLimit
+        return if (isDotPrefixedAndUnquoted(identity)) {
+            splitQualifiedIdentifier(identity).joinToString(".") { cutTokenIfNecessaryAndQuote(it, limit) }
+        } else {
+            cutTokenIfNecessaryAndQuote(identity, limit)
+        }
+    }
+
+    private fun cutTokenIfNecessaryAndQuote(token: String, limit: Int): String {
+        return if (token.isAlreadyQuoted()) {
+            val q = quoteString
+            val unquoted = token.substring(q.length, token.length - q.length).replace("$q$q", q)
+            val truncated = if (unquoted.length > limit) unquoted.take(limit) else unquoted
+            quote(truncated)
+        } else {
+            quoteTokenIfNecessary(if (token.length > limit) token.take(limit) else token)
+        }
+    }
 
     private fun quoteTokenIfNecessary(token: String): String {
         if (shouldPreserveIdentifierCasing && !token.isAlreadyQuoted()) {
@@ -174,7 +246,14 @@ abstract class IdentifierManagerApi {
         return if (needQuotes(token)) quote(token) else token
     }
 
-    private fun quote(identity: String) = quotedIdentifiersCache.getOrPut(identity) { "$quoteString$identity$quoteString".trim() }
+    private fun quote(identity: String): String {
+        rejectNulByte(identity)
+        return quotedIdentifiersCache.getOrPut(identity) {
+            val q = quoteString
+            val escaped = if (q.isNotEmpty()) identity.replace(q, "$q$q") else identity
+            "$q$escaped$q"
+        }
+    }
 }
 
 @OptIn(InternalApi::class)
@@ -183,14 +262,19 @@ private class IdentifiersCache<V : Any>(initialCapacity: Int = 100, private val 
     private val delegate = LinkedHashMap<String, V>(initialCapacity)
 
     inline fun getOrPut(key: String, defaultValue: () -> V): V = lock.withLock {
-        delegate[key] ?: defaultValue().also { value ->
-            if (delegate.size >= cacheSize) {
-                val eldestKey = delegate.keys.firstOrNull()
-                if (eldestKey != null) {
-                    delegate.remove(eldestKey)
-                }
-            }
-            delegate[key] = value
+        val existing = delegate.remove(key)
+        if (existing != null) {
+            delegate[key] = existing
+            return existing
         }
+        val value = defaultValue()
+        if (delegate.size >= cacheSize) {
+            val eldestKey = delegate.keys.firstOrNull()
+            if (eldestKey != null) {
+                delegate.remove(eldestKey)
+            }
+        }
+        delegate[key] = value
+        value
     }
 }

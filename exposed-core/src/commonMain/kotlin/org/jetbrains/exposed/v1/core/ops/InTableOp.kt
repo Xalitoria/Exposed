@@ -2,9 +2,11 @@ package org.jetbrains.exposed.v1.core.ops
 
 import org.jetbrains.exposed.v1.core.ComplexExpression
 import org.jetbrains.exposed.v1.core.Expression
+import org.jetbrains.exposed.v1.core.InternalApi
 import org.jetbrains.exposed.v1.core.Op
 import org.jetbrains.exposed.v1.core.QueryBuilder
 import org.jetbrains.exposed.v1.core.Table
+import org.jetbrains.exposed.v1.core.transactions.currentTransaction
 
 /**
  * Represents an SQL operator that checks if [expr] is equal to any element from a single-column [table].
@@ -19,13 +21,14 @@ class InTableOp(
     /** Returns `false` if the check is inverted, `true` otherwise. */
     val isInTable: Boolean = true
 ) : Op<Boolean>(), ComplexExpression {
+    @OptIn(InternalApi::class)
     override fun toQueryBuilder(queryBuilder: QueryBuilder) = queryBuilder {
         +expr
         +" "
         +if (isInTable) "" else "NOT "
         +"IN ("
         +"TABLE "
-        +table.tableName
+        +currentTransaction().identity(table)
         +')'
     }
 }

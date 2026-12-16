@@ -43,7 +43,7 @@ abstract class VendorDialect(
         val baseString = function.toString()
         return when (currentDialect) {
             // SQLite & Oracle do not support "." operator (with table prefix) in index expressions
-            is SQLiteDialect, is OracleDialect -> baseString.replace(Regex("""[^( ]*\."""), "")
+            is SQLiteDialect, is OracleDialect -> baseString.replace(INDEX_FUNC_TABLE_PREFIX_REGEX, "")
             is MysqlDialect -> if (baseString.first() != '(') "($baseString)" else baseString
             else -> baseString
         }
@@ -101,6 +101,7 @@ abstract class VendorDialect(
     }
 
     protected open fun createIndexWithType(name: String, table: String, columns: String, type: String, filterCondition: String): String {
+        validateIndexType(type)
         return "CREATE INDEX $name ON $table $columns USING $type$filterCondition"
     }
 
@@ -119,6 +120,13 @@ abstract class VendorDialect(
         val constraint = pkName?.let { " CONSTRAINT ${identifierManager.quoteIfNecessary(it)} " } ?: " "
         return "ALTER TABLE ${transaction.identity(table)} ADD${constraint}PRIMARY KEY $columns"
     }
+}
+
+private val INDEX_FUNC_TABLE_PREFIX_REGEX = Regex("""[^( ]*\.""")
+private val INDEX_TYPE_REGEX = Regex("^[A-Za-z][A-Za-z0-9_\\s]*$")
+
+internal fun validateIndexType(type: String) {
+    require(INDEX_TYPE_REGEX.matches(type)) { "Invalid SQL index type: $type" }
 }
 
 /**

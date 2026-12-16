@@ -404,7 +404,7 @@ class Lag<T>(
 class Lead<T>(
     /** Returns the expression from which the rows are counted. */
     val expr: ExpressionWithColumnType<T>,
-    /** Returns number of rows before the current row. */
+    /** Returns number of rows after the current row. */
     val offset: ExpressionWithColumnType<Int> = intLiteral(1),
     /** Returns value that is used if no row found at such offset. */
     val defaultValue: ExpressionWithColumnType<T>? = null

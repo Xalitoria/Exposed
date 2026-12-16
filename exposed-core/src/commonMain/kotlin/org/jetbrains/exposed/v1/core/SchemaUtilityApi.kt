@@ -4,6 +4,8 @@ import org.jetbrains.exposed.v1.core.vendors.*
 import org.jetbrains.exposed.v1.core.decimal.BigDecimal
 import kotlin.time.Clock
 
+private val PG_JSONB_SPACING_REGEX = Regex("([\"}])([:,])([\\[{\"])")
+
 /**
  * Base class representing helper functions necessary for creating, altering, and dropping database schema objects.
  */
@@ -538,7 +540,7 @@ abstract class SchemaUtilityApi {
                                 when (this) {
                                     is PostgreSQLDialect -> {
                                         if (column.columnType.usesBinaryFormat) {
-                                            processed.replace(Regex("([\"}])([:,])([\\[{\"])"), "$1$2 $3")
+                                            processed.replace(PG_JSONB_SPACING_REGEX, "$1$2 $3")
                                         } else {
                                             processed
                                         }

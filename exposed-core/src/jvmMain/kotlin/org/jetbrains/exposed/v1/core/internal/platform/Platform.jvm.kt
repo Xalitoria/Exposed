@@ -17,13 +17,13 @@ import kotlin.coroutines.CoroutineContext
 @InternalApi
 actual val PlatformIoDispatcher: CoroutineDispatcher = Dispatchers.IO
 
-private val jvmSecureRandom = SecureRandom()
+private val jvmSecureRandom: ThreadLocal<SecureRandom> = ThreadLocal.withInitial(::SecureRandom)
 
 @InternalApi
 actual fun secureRandomBytes(size: Int): ByteArray {
     require(size >= 0) { "size must be non-negative: $size" }
     if (size == 0) return ByteArray(0)
-    return ByteArray(size).also { jvmSecureRandom.nextBytes(it) }
+    return ByteArray(size).also { jvmSecureRandom.get().nextBytes(it) }
 }
 
 @InternalApi
@@ -50,7 +50,7 @@ actual class ConcurrentDeque<T : Any> actual constructor() : Iterable<T> {
     actual fun remove(element: T): Boolean = delegate.remove(element)
     actual operator fun contains(element: T): Boolean = delegate.contains(element)
     actual fun clear() = delegate.clear()
-    override fun iterator(): Iterator<T> = delegate.iterator()
+    actual override fun iterator(): Iterator<T> = delegate.iterator()
 }
 
 @InternalApi
@@ -77,7 +77,7 @@ actual class TransactionContextElement actual constructor(
 
     override fun updateThreadContext(context: CoroutineContext): Transaction? {
         val previousTransaction = TransactionsHolderProvider.holder.getTransactionOrNull()
-        if (previousTransaction?.transactionId == transaction.transactionId) return null
+        if (previousTransaction === transaction || previousTransaction?.transactionId == transaction.transactionId) return null
 
         TransactionsHolderProvider.holder.storeTransaction(transaction)
         return transaction
@@ -94,7 +94,7 @@ actual class TransactionContextElement actual constructor(
             return
         }
 
-        if (currentTransaction.transactionId != transaction.transactionId) {
+        if (currentTransaction !== transaction && currentTransaction.transactionId != transaction.transactionId) {
             exposedLogger.warn(
                 "restoreThreadContext called for transaction ${transaction.transactionId} but top of stack is ${currentTransaction.transactionId}."
             )

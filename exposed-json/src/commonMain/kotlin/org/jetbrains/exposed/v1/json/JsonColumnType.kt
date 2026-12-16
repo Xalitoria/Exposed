@@ -57,11 +57,6 @@ open class JsonColumnType<T : Any>(
 
     override fun notNullValueToDB(value: T): Any = serialize(value)
 
-    override fun valueToString(value: T?): String = when (value) {
-        is Iterable<*> -> nonNullValueToString(value)
-        else -> super.valueToString(value)
-    }
-
     override fun nonNullValueToString(value: T): String {
         val raw = notNullValueToDB(value).toString()
         val escaped = escapeJsonSqlLiteral(raw)
@@ -71,18 +66,40 @@ open class JsonColumnType<T : Any>(
         }
     }
 
-    private fun escapeJsonSqlLiteral(rawJson: String): String {
-        val backslashEscaped = if (currentDialect is MysqlDialect) {
-            rawJson.replace("\\", "\\\\")
-        } else {
-            rawJson
+    internal fun escapeJsonSqlLiteral(rawJson: String): String {
+        val isMysql = currentDialect is MysqlDialect
+        var needsEscape = false
+        for (i in rawJson.indices) {
+            val c = rawJson[i]
+            require(c != '\u0000') { "JSON SQL literal cannot contain NUL (\\u0000) character" }
+            if (c == '\'' || (isMysql && (c == '\\' || c == '\r' || c == '\n'))) {
+                needsEscape = true
+            }
         }
-        return backslashEscaped.replace("'", "''")
+        if (!needsEscape) return rawJson
+        val sb = StringBuilder(rawJson.length + 8)
+        for (i in rawJson.indices) {
+            when (val c = rawJson[i]) {
+                '\'' -> sb.append("''")
+                '\\' -> if (isMysql) sb.append("\\\\") else sb.append(c)
+                '\r' -> if (isMysql) sb.append("\\r") else sb.append(c)
+                '\n' -> if (isMysql) sb.append("\\n") else sb.append(c)
+                else -> sb.append(c)
+            }
+        }
+        return sb.toString()
     }
 
     override fun setParameter(stmt: PreparedStatementApi, index: Int, value: Any?) {
         val parameterValue = when (currentDialect) {
-            is H2Dialect -> (value as? String)?.encodeToByteArray()
+            is H2Dialect -> when (value) {
+                null -> null
+                is String -> value.encodeToByteArray()
+                is ByteArray -> value
+                else -> throw IllegalArgumentException(
+                    "Expected JSON String parameter for H2, got ${value::class.simpleName}"
+                )
+            }
             else -> value
         }
         super.setParameter(stmt, index, parameterValue)
@@ -91,6 +108,21 @@ open class JsonColumnType<T : Any>(
     override fun readObject(rs: RowApi, index: Int): Any? {
         if (currentDialect is PostgreSQLDialect) return rs.getString(index)
         return super.readObject(rs, index)
+    }
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other == null || this::class != other::class) return false
+        if (!super.equals(other)) return false
+        other as JsonColumnType<*>
+        return serialize == other.serialize && deserialize == other.deserialize
+    }
+
+    override fun hashCode(): Int {
+        var result = super.hashCode()
+        result = 31 * result + serialize.hashCode()
+        result = 31 * result + deserialize.hashCode()
+        return result
     }
 }
 
@@ -123,7 +155,7 @@ fun <T : Any> Table.json(
  * @param jsonConfig Configured instance of the `Json` class
  * @param kSerializer Serializer responsible for the representation of a serial form of type [T].
  * Defaults to a generic serializer for type [T]
- * @sample org.jetbrains.exposed.v1.json.JsonColumnTests.testLoggerWithJsonCollections
+ * @sample org.jetbrains.exposed.v1.json.JsonColumnKmpTest.testJsonSerializationRoundTrip
  */
 inline fun <reified T : Any> Table.json(
     name: String,

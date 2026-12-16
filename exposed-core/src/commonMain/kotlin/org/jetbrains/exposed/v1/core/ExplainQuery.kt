@@ -10,6 +10,7 @@ import org.jetbrains.exposed.v1.core.statements.api.RowApi
  *
  * @param analyze Whether the statement whose execution plan is being queried should actually be executed as well.
  * @param options String of comma-separated parameters to append after the `EXPLAIN` keyword.
+ * Must contain only alphanumeric characters, underscores, commas, `=`, and whitespace; never pass untrusted user input.
  */
 open class ExplainQuery(
     val analyze: Boolean,

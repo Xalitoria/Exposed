@@ -42,12 +42,12 @@ abstract class TransactionManagersContainerImpl<DB : DatabaseApi>(
     override fun getTransactionManager(db: DB): TransactionManagerApi? = registeredDatabases[db]
 
     override fun registerDatabaseManager(db: DB, manager: TransactionManagerApi) {
-        databases.addDatabase(db)
         registeredDatabases[db] = manager
+        databases.addDatabase(db)
     }
 
     override fun closeAndUnregisterDatabase(db: DB) {
-        registeredDatabases.remove(db)
         databases.removeDatabase(db)
+        registeredDatabases.remove(db)
     }
 }

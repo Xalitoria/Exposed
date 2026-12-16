@@ -26,19 +26,32 @@ private fun loadNodeBuiltin(moduleName: String): dynamic {
     )
 }
 
+private fun jsGlobal(): dynamic = js("globalThis")
+
+private fun coerceNodeTimeout(ms: Long): Int = ms.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+
+private fun byteArrayAsUint8View(bytes: ByteArray): Uint8Array {
+    val view: Uint8Array = js("new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)")
+    return view
+}
+
 private fun isIpAddressLiteral(host: String): Boolean {
     if (':' in host) return true
     val parts = host.split('.')
     return parts.size == 4 && parts.all { p -> p.toIntOrNull()?.let { it in 0..255 } == true }
 }
 
-private class NodeNetPgTransport(private val socket: dynamic) : PgTransport {
+private class NodeNetPgTransport(
+    private val socket: dynamic,
+    private val options: PgConnectOptions
+) : PgTransport {
     private class PendingRead(
         val needed: Int,
         val continuation: CancellableContinuation<ByteArray>
     )
 
     private val chunks = ArrayDeque<Uint8Array>()
+    private val writeQueue = mutableListOf<Uint8Array>()
     private var headOffset: Int = 0
     private var bufferedBytes: Int = 0
     private var paused: Boolean = false
@@ -119,15 +132,18 @@ private class NodeNetPgTransport(private val socket: dynamic) : PgTransport {
 
     private fun drainBytes(count: Int): ByteArray {
         val out = ByteArray(count)
+        val outView = byteArrayAsUint8View(out)
         var written = 0
         while (written < count) {
             val head = chunks.first()
-            val headDyn: dynamic = head
             val available = head.length - headOffset
             val toCopy = minOf(count - written, available)
-            for (i in 0 until toCopy) {
-                out[written + i] = (headDyn[headOffset + i] as Int).toByte()
+            val slice = if (headOffset == 0 && toCopy == head.length) {
+                head
+            } else {
+                head.subarray(headOffset, headOffset + toCopy)
             }
+            outView.set(slice, written)
             written += toCopy
             headOffset += toCopy
             bufferedBytes -= toCopy
@@ -175,10 +191,33 @@ private class NodeNetPgTransport(private val socket: dynamic) : PgTransport {
         }
         if (bytes.isEmpty()) return
 
-        val arr = Uint8Array(bytes.size)
-        val dyn: dynamic = arr
-        for (i in bytes.indices) {
-            dyn[i] = bytes[i].toInt() and 0xFF
+        val copy = Uint8Array(bytes.size)
+        copy.set(byteArrayAsUint8View(bytes), 0)
+        writeQueue.add(copy)
+    }
+
+    override suspend fun flush() {
+        check(!closed) { "PostgreSQL transport is closed" }
+        socketError?.let { throw it }
+        if (eof || socket.destroyed == true) {
+            throw IllegalStateException("PostgreSQL socket is closed")
+        }
+        if (writeQueue.isEmpty()) return
+
+        val queued = writeQueue.toList()
+        writeQueue.clear()
+        val payload = if (queued.size == 1) {
+            queued[0]
+        } else {
+            var total = 0
+            for (chunk in queued) total += chunk.length
+            val merged = Uint8Array(total)
+            var offset = 0
+            for (chunk in queued) {
+                merged.set(chunk, offset)
+                offset += chunk.length
+            }
+            merged
         }
 
         suspendCancellableCoroutine<Unit> { cont ->
@@ -186,7 +225,7 @@ private class NodeNetPgTransport(private val socket: dynamic) : PgTransport {
             cont.invokeOnCancellation {
                 pendingWrites.remove(cont)
             }
-            socket.write(arr) { err: dynamic ->
+            socket.write(payload) { err: dynamic ->
                 pendingWrites.remove(cont)
                 if (!cont.isActive) return@write
                 if (err != null && err != undefined) {
@@ -197,10 +236,6 @@ private class NodeNetPgTransport(private val socket: dynamic) : PgTransport {
                 }
             }
         }
-    }
-
-    override suspend fun flush() {
-        // Node.js net.Socket writes directly to the kernel socket buffer
     }
 
     override suspend fun readExact(count: Int): ByteArray {
@@ -230,6 +265,7 @@ private class NodeNetPgTransport(private val socket: dynamic) : PgTransport {
     override suspend fun upgradeToTls(host: String, sslMode: PgSslMode): PgTransport {
         check(!closed) { "PostgreSQL transport is closed" }
         check(pendingRead == null) { "Cannot upgrade to TLS while a read is pending" }
+        flush()
         // Guard against STARTTLS plaintext injection (CVE-2021-23222)
         if (bufferedBytes > 0) {
             throw PgProtocolException("Unexpected buffered plaintext data received before PostgreSQL TLS handshake")
@@ -240,9 +276,12 @@ private class NodeNetPgTransport(private val socket: dynamic) : PgTransport {
             paused = false
             socket.resume()
         }
+        socket.setTimeout(0)
 
         val tlsOpts: dynamic = js("({})")
         tlsOpts.socket = socket
+        tlsOpts.host = host
+        tlsOpts.minVersion = "TLSv1.2"
         if (!isIpAddressLiteral(host)) {
             tlsOpts.servername = host
         }
@@ -252,24 +291,43 @@ private class NodeNetPgTransport(private val socket: dynamic) : PgTransport {
             tlsOpts.checkServerIdentity = { _: dynamic, _: dynamic -> undefined }
         }
 
+        val handshakeTimeoutMs = coerceNodeTimeout(options.connectTimeoutMs)
+        val socketTimeoutMs = coerceNodeTimeout(options.socketTimeoutMs)
+        val global = jsGlobal()
+
         return suspendCancellableCoroutine { cont ->
             var tlsSocket: dynamic = null
+            var timerId: dynamic = null
+            lateinit var onSecure: () -> Unit
             lateinit var onTlsErr: (dynamic) -> Unit
             lateinit var onTlsClose: () -> Unit
-            val onSecure: () -> Unit = {
-                tlsSocket.off("error", onTlsErr)
-                tlsSocket.off("close", onTlsClose)
+
+            fun cleanup() {
+                if (timerId != null) {
+                    val id = timerId
+                    timerId = null
+                    global.clearTimeout(id)
+                }
+                if (tlsSocket != null) {
+                    tlsSocket.off("secureConnect", onSecure)
+                    tlsSocket.off("error", onTlsErr)
+                    tlsSocket.off("close", onTlsClose)
+                }
+            }
+
+            onSecure = {
+                cleanup()
+                tlsSocket.setTimeout(socketTimeoutMs)
                 if (cont.isActive) {
                     closed = true
-                    cont.resume(NodeNetPgTransport(tlsSocket))
+                    cont.resume(NodeNetPgTransport(tlsSocket, options))
                 } else {
                     runCatching { tlsSocket.destroy() }
                 }
             }
             onTlsErr = { err: dynamic ->
-                tlsSocket.off("secureConnect", onSecure)
-                tlsSocket.off("close", onTlsClose)
-                runCatching { tlsSocket.destroy() }
+                cleanup()
+                runCatching { tlsSocket?.destroy() }
                 if (cont.isActive) {
                     cont.resumeWithException(
                         RuntimeException("PostgreSQL TLS handshake failed: ${err?.message ?: err}")
@@ -277,20 +335,33 @@ private class NodeNetPgTransport(private val socket: dynamic) : PgTransport {
                 }
             }
             onTlsClose = {
-                tlsSocket.off("secureConnect", onSecure)
-                tlsSocket.off("error", onTlsErr)
+                cleanup()
                 if (cont.isActive) {
                     cont.resumeWithException(
                         IllegalStateException("PostgreSQL socket closed during TLS handshake")
                     )
                 }
             }
+            val onTlsTimeout: () -> Unit = {
+                cleanup()
+                runCatching { tlsSocket?.destroy() }
+                if (cont.isActive) {
+                    cont.resumeWithException(
+                        RuntimeException("PostgreSQL TLS handshake timed out after ${options.connectTimeoutMs}ms")
+                    )
+                }
+            }
+
             tlsSocket = tls.connect(tlsOpts)
+            if (handshakeTimeoutMs > 0) {
+                timerId = global.setTimeout(onTlsTimeout, handshakeTimeoutMs)
+            }
             tlsSocket.once("secureConnect", onSecure)
             tlsSocket.once("error", onTlsErr)
             tlsSocket.once("close", onTlsClose)
             cont.invokeOnCancellation {
-                runCatching { tlsSocket.destroy() }
+                cleanup()
+                runCatching { tlsSocket?.destroy() }
             }
         }
     }
@@ -298,6 +369,7 @@ private class NodeNetPgTransport(private val socket: dynamic) : PgTransport {
     override suspend fun close() {
         if (closed) return
         closed = true
+        writeQueue.clear()
         val closeEx = IllegalStateException("PostgreSQL transport closed")
         failAllPendingWrites(closeEx)
         pendingRead?.let { pending ->
@@ -310,20 +382,37 @@ private class NodeNetPgTransport(private val socket: dynamic) : PgTransport {
             detachListeners()
             return
         }
-        // Gracefully flush pending Terminate message via socket.end() before destroying
+        val global = jsGlobal()
+        // Gracefully flush pending Terminate message via socket.end() with a bounded timeout so zero-window peers cannot stall shutdown.
         try {
             suspendCancellableCoroutine<Unit> { cont ->
                 var finished = false
+                var timerId: dynamic = null
                 val done: () -> Unit = {
                     if (!finished) {
                         finished = true
+                        if (timerId != null) {
+                            val id = timerId
+                            timerId = null
+                            global.clearTimeout(id)
+                        }
                         if (cont.isActive) cont.resume(Unit)
                     }
                 }
+                val onEndTimeout: () -> Unit = {
+                    runCatching { socket.destroy() }
+                    done()
+                }
+                timerId = global.setTimeout(onEndTimeout, CLOSE_TIMEOUT_MS)
                 socket.once("close", done)
                 socket.once("error") { _: dynamic -> done() }
                 socket.end { done() }
                 cont.invokeOnCancellation {
+                    if (timerId != null) {
+                        val id = timerId
+                        timerId = null
+                        global.clearTimeout(id)
+                    }
                     runCatching { socket.destroy() }
                 }
             }
@@ -336,6 +425,7 @@ private class NodeNetPgTransport(private val socket: dynamic) : PgTransport {
     private companion object {
         const val HIGH_WATER_MARK = 1024 * 1024 // 1 MiB
         const val LOW_WATER_MARK = 256 * 1024 // 256 KiB
+        const val CLOSE_TIMEOUT_MS = 1000
     }
 }
 
@@ -360,9 +450,9 @@ actual fun defaultPgTransportFactory(): PgTransportFactory = object : PgTranspor
             onConnect = {
                 cleanupConnectListeners()
                 socket.setNoDelay(true)
-                socket.setTimeout(options.socketTimeoutMs.toDouble())
+                socket.setTimeout(coerceNodeTimeout(options.socketTimeoutMs))
                 if (cont.isActive) {
-                    cont.resume(NodeNetPgTransport(socket))
+                    cont.resume(NodeNetPgTransport(socket, options))
                 } else {
                     runCatching { socket.destroy() }
                 }
@@ -388,7 +478,7 @@ actual fun defaultPgTransportFactory(): PgTransportFactory = object : PgTranspor
 
             socket = net.createConnection(port, host)
             if (options.connectTimeoutMs > 0L) {
-                socket.setTimeout(options.connectTimeoutMs.toDouble())
+                socket.setTimeout(coerceNodeTimeout(options.connectTimeoutMs))
             }
             socket.once("connect", onConnect)
             socket.once("error", onError)

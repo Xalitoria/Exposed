@@ -2,20 +2,15 @@ package org.jetbrains.exposed.v1.core.datetime
 
 import kotlinx.datetime.LocalDate
 import kotlinx.datetime.LocalDateTime
-import kotlinx.datetime.LocalTime
 import kotlinx.datetime.TimeZone
-import kotlinx.datetime.atTime
-import kotlinx.datetime.toInstant
 import kotlinx.datetime.toLocalDateTime
 import org.jetbrains.exposed.v1.core.ColumnType
 import org.jetbrains.exposed.v1.core.IDateColumnType
 import org.jetbrains.exposed.v1.core.statements.api.RowApi
-import org.jetbrains.exposed.v1.core.vendors.H2Dialect
 import org.jetbrains.exposed.v1.core.vendors.OracleDialect
 import org.jetbrains.exposed.v1.core.vendors.PostgreSQLDialect
 import org.jetbrains.exposed.v1.core.vendors.SQLiteDialect
 import org.jetbrains.exposed.v1.core.vendors.currentDialect
-import org.jetbrains.exposed.v1.core.vendors.h2Mode
 import kotlin.time.Instant
 
 private fun formatDate(localDate: LocalDate): String = LocalDate.Formats.ISO.format(localDate)
@@ -82,8 +77,4 @@ abstract class LocalDateColumnType<T> : ColumnType<T>(), IDateColumnType {
     }
 
     override fun readObject(rs: RowApi, index: Int): Any? = rs.getObject(index)
-}
-
-private fun LocalDate.atStartOfDayIn(timeZone: TimeZone): Instant {
-    return this.atTime(LocalTime(0, 0, 0)).toInstant(timeZone)
 }

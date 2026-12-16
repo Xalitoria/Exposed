@@ -39,7 +39,7 @@ abstract class IdTable<T : Any>(name: String = "") : Table(name) {
     /** The identity column of this [IdTable], for storing values of type [T] wrapped as [EntityID] instances. */
     abstract val id: Column<EntityID<T>>
 
-    private val _idColumns = HashSet<Column<out Any>>()
+    private val _idColumns = LinkedHashSet<Column<out Any>>()
 
     /** All base columns that make up this [IdTable]'s identifier column. */
     val idColumns: Set<Column<out Any>>
@@ -83,7 +83,7 @@ open class IntIdTable(name: String = "", columnName: String = "id", sequenceName
  * @param sequenceName Optional parameter to provide a name for the auto-incrementing sequence, if supported by the underlying database
  */
 open class UIntIdTable(name: String = "", columnName: String = "id", sequenceName: String? = null) : IdTable<UInt>(name) {
-    /** The identity column of this [IntIdTable], for storing 4-byte unsigned integers wrapped as [EntityID] instances. */
+    /** The identity column of this [UIntIdTable], for storing 4-byte unsigned integers wrapped as [EntityID] instances. */
     final override val id: Column<EntityID<UInt>> = uinteger(columnName).autoIncrement(sequenceName).entityId()
     final override val primaryKey = PrimaryKey(id)
 }
@@ -131,7 +131,7 @@ open class UuidTable(name: String = "", columnName: String = "id") : IdTable<Uui
      * Identity table with a primary key consisting of an auto-generating [kotlin.uuid.Uuid] value.
      *
      * **Note** The specific UUID column type used depends on the database.
-     * BY default, the stored identity value will be auto-generated on the client side, just before insertion of a new row,
+     * By default, the stored identity value will be auto-generated on the client side, just before insertion of a new row,
      * by calling `Uuid.generateV4()`. If a specific [uuidVersion] is set, the appropriate Uuid companion method will be called,
      * but only for the `id` column. Other Uuid column(s) registered to this table will not be affected by this setting
      * and will rely on their own specified version definition.

@@ -72,21 +72,26 @@ class QueryBuilder(
     }
 
     /** Adds the specified [argument] as a value of the specified [sqlType]. */
-    fun <T> registerArgument(sqlType: IColumnType<*>, argument: T): Unit = registerArguments(sqlType, listOf(argument))
+    @Suppress("UNCHECKED_CAST")
+    fun <T> registerArgument(sqlType: IColumnType<*>, argument: T) {
+        val sqlTypeT = sqlType as IColumnType<T>
+        if (prepared) {
+            _args.add(sqlType to argument)
+            append(sqlTypeT.parameterMarker(argument))
+        } else {
+            append(sqlTypeT.valueToString(argument))
+        }
+    }
 
     /** Adds the specified sequence of [arguments] as values of the specified [sqlType]. */
+    @Suppress("UNCHECKED_CAST")
     fun <T> registerArguments(sqlType: IColumnType<*>, arguments: Iterable<T>) {
-        val sqlTypeT = (sqlType as IColumnType<T>)
+        val sqlTypeT = sqlType as IColumnType<T>
 
         // avoid potentially expensive valueToString call unless we need to sort values
         if (arguments is Collection && arguments.size <= 1) {
-            arguments.forEach {
-                if (prepared) {
-                    _args.add(sqlType to it)
-                    append(sqlTypeT.parameterMarker(it))
-                } else {
-                    append(sqlTypeT.valueToString(it))
-                }
+            for (arg in arguments) {
+                registerArgument(sqlType, arg)
             }
         } else {
             fun toString(value: T) = when {

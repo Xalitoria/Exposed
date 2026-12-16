@@ -10,6 +10,21 @@ import org.jetbrains.exposed.v1.core.vendors.currentDialect
 import kotlin.internal.LowPriorityInOverloadResolution
 import kotlin.jvm.JvmName
 
+@PublishedApi
+internal object UnresolvedJsonScalarColumnType : ColumnType<Any>() {
+    override fun sqlType(): String = error("UnresolvedJsonScalarColumnType must never be used directly")
+    override fun valueFromDB(value: Any): Any? = error("UnresolvedJsonScalarColumnType must never be used directly")
+    override fun clone(): IColumnType<Any> = this
+}
+
+@PublishedApi
+internal fun requireJsonColumnType(columnType: IColumnType<*>) {
+    val unwrapped = (columnType as? ColumnWithTransform<*, *>)?.originalColumnType ?: columnType
+    require(unwrapped is JsonColumnMarker) {
+        "JSON extract requires a JSON or JSONB column expression, got ${unwrapped::class.simpleName}"
+    }
+}
+
 // Function Classes
 
 /**
@@ -27,6 +42,10 @@ class Extract<T>(
     val jsonType: IColumnType<*>,
     columnType: IColumnType<T & Any>
 ) : Function<T>(columnType) {
+    init {
+        requireJsonColumnType(jsonType)
+    }
+
     override fun toQueryBuilder(queryBuilder: QueryBuilder) =
         currentDialect.functionProvider.jsonExtract(expression, path = path, toScalar, jsonType, queryBuilder)
 }
@@ -37,28 +56,43 @@ class Extract<T>(
  * Returns the extracted data from a JSON object at the specified [path], either as a JSON representation or as a scalar value.
  *
  * Returns a nullable [Extract] because SQL JSON extraction returns `NULL` when [path] does not match
- * or resolves to JSON `null`.
+ * or resolves to JSON `null`. The receiver must be backed by a JSON or JSONB column type (implementing
+ * [JsonColumnMarker], after unwrapping any [ColumnWithTransform]).
  *
  * @param path String(s) representing JSON path/keys that match fields to be extracted.
- * If none are provided, the root context item `'$'` will be used by default.
+ * On dialects using JSONPath syntax (e.g. SQLite, MySQL, SQL Server, Oracle), omitting [path] selects the root
+ * context item `'$'`. **Note (PostgreSQL):** PostgreSQL's `json_extract_path` / `jsonb_extract_path` interprets
+ * `'$'` as a literal object key rather than the root document, so pass explicit key/index segments on PostgreSQL
+ * (or select the column directly for the root value).
  * @param toScalar If `true`, the extracted result is a scalar or text value; otherwise, it is decoded as JSON via [jsonConfig].
  * @param jsonConfig Custom [Json] configuration used when decoding non-scalar JSON values (defaults to [Json]).
- * @sample org.jetbrains.exposed.v1.json.JsonColumnTests.testJsonExtractWithArrays
+ * @throws IllegalArgumentException if [this] expression does not have a JSON/JSONB column type.
+ * @sample org.jetbrains.exposed.v1.json.AuditRemediationJsonTest.testJsonExtractNullSafetyAndQuotesRoundTrip
  */
 inline fun <reified T : Any> ExpressionWithColumnType<*>.extract(
     vararg path: String,
     toScalar: Boolean = true,
     jsonConfig: Json = Json
 ): Extract<T?> {
-    val jsonFallback = JsonColumnType<T>(
-        { jsonConfig.encodeToString(serializer<T>(), it) },
-        { jsonConfig.decodeFromString(serializer<T>(), it) }
-    )
+    requireJsonColumnType(this.columnType)
     @OptIn(InternalApi::class)
     val resolvedType: IColumnType<T> = if (toScalar) {
-        resolveColumnType(T::class, defaultType = jsonFallback).clone()
+        val candidate = resolveColumnType<T>(T::class, defaultType = UnresolvedJsonScalarColumnType)
+        if ((candidate as IColumnType<*>) === UnresolvedJsonScalarColumnType) {
+            val kSerializer = serializer<T>()
+            JsonColumnType(
+                { jsonConfig.encodeToString(kSerializer, it) },
+                { jsonConfig.decodeFromString(kSerializer, it) }
+            )
+        } else {
+            candidate.clone()
+        }
     } else {
-        jsonFallback
+        val kSerializer = serializer<T>()
+        JsonColumnType(
+            { jsonConfig.encodeToString(kSerializer, it) },
+            { jsonConfig.decodeFromString(kSerializer, it) }
+        )
     }
     resolvedType.nullable = true
     return Extract(this, path = path, toScalar, this.columnType, resolvedType)
@@ -80,9 +114,10 @@ inline fun <reified T : Any, E : T?> ExpressionWithColumnType<E>.castToJson(
     val nonBinaryType = if (existing != null) {
         JsonColumnType(existing.serialize, existing.deserialize)
     } else {
+        val kSerializer = serializer<T>()
         JsonColumnType(
-            { jsonConfig.encodeToString(serializer<T>(), it) },
-            { jsonConfig.decodeFromString(serializer<T>(), it) }
+            { jsonConfig.encodeToString(kSerializer, it) },
+            { jsonConfig.decodeFromString(kSerializer, it) }
         )
     }
     nonBinaryType.nullable = this.columnType.nullable
@@ -93,23 +128,22 @@ inline fun <reified T : Any, E : T?> ExpressionWithColumnType<E>.castToJson(
 /**
  * Specifies a casting of the calling expression's data type to the non-binary JSON data type for a target type [T].
  *
- * @return An expression with a non-binary [JsonColumnType] that can handle the type specified by parameter [T] in JSON format.
+ * Always constructs a fresh serializer for [T] via [serializer] rather than reusing the receiver's erased
+ * serializer. Returns a nullable [CastToJson] because the star-projected receiver may be nullable, while
+ * propagating `this.columnType.nullable` onto the underlying [JsonColumnType].
+ *
+ * @return An expression with a non-binary [JsonColumnType] that handles [T] in JSON format.
  * @see org.jetbrains.exposed.v1.core.castTo
  */
 @LowPriorityInOverloadResolution
 inline fun <reified T : Any> ExpressionWithColumnType<*>.castToJson(
     jsonConfig: Json = Json
-): CastToJson<T> {
-    @Suppress("UNCHECKED_CAST")
-    val existing = this.columnType as? JsonColumnType<T>
-    val nonBinaryType = if (existing != null) {
-        JsonColumnType(existing.serialize, existing.deserialize)
-    } else {
-        JsonColumnType(
-            { jsonConfig.encodeToString(serializer<T>(), it) },
-            { jsonConfig.decodeFromString(serializer<T>(), it) }
-        )
-    }
+): CastToJson<T?> {
+    val kSerializer = serializer<T>()
+    val nonBinaryType = JsonColumnType(
+        { jsonConfig.encodeToString(kSerializer, it) },
+        { jsonConfig.decodeFromString(kSerializer, it) }
+    )
     nonBinaryType.nullable = this.columnType.nullable
     return CastToJson(this, nonBinaryType)
 }

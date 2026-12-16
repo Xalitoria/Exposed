@@ -59,6 +59,12 @@ data class Schema(
 
         return listOf(currentDialect.setSchema(this))
     }
+
+    override fun toString(): String {
+        val redactedPassword = if (password != null) "***" else "null"
+        return "Schema(name=$name, authorization=$authorization, password=$redactedPassword, " +
+            "defaultTablespace=$defaultTablespace, temporaryTablespace=$temporaryTablespace, quota=$quota, on=$on)"
+    }
 }
 
 /** Appends both [str1] and [str2] to the receiver [StringBuilder] if [str2] is not `null`. */

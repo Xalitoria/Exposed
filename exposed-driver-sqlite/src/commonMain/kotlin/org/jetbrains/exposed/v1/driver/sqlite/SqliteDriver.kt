@@ -2,11 +2,34 @@ package org.jetbrains.exposed.v1.driver.sqlite
 
 import kotlinx.coroutines.CoroutineDispatcher
 import org.jetbrains.exposed.v1.core.SqlTypes
+import org.jetbrains.exposed.v1.core.Version
+import org.jetbrains.exposed.v1.core.statements.api.IdentifierManagerApi
+import org.jetbrains.exposed.v1.core.vendors.DatabaseDialect
+import org.jetbrains.exposed.v1.driver.spi.SqlConnection
 import org.jetbrains.exposed.v1.driver.spi.SqlDriver
 import kotlin.concurrent.atomics.AtomicReference
 
 /**
  * Configuration options for [SqliteDriver].
+ *
+ * @property path File path, `":memory:"` for an in-memory SQLite database, or (only when
+ *   [allowUri] is `true`) an SQLite `file:` URI (e.g., `"file::memory:?cache=shared"`). Must be
+ *   non-blank, must not contain NUL (`'\u0000'`), and must not start with `":resource:"`.
+ * @property busyTimeoutMs Non-negative busy timeout in milliseconds applied via
+ *   `PRAGMA busy_timeout` (when `> 0`) when SQLite encounters a locked database.
+ * @property foreignKeys Whether to execute `PRAGMA foreign_keys = ON` (or `OFF` when `false`) on
+ *   connection initialization.
+ * @property walMode Whether to enable Write-Ahead Logging (`PRAGMA journal_mode = WAL`) for
+ *   file-backed databases. Ignored for in-memory paths (`:memory:`, `file::memory:...`, or
+ *   `file:` URIs with `mode=memory`).
+ * @property bridge Optional per-driver [SqliteHostBridge] override (for multi-instance Wasm hosts).
+ *   Takes precedence over [SqliteHostRegistry.bridge].
+ * @property ioDispatcher Optional I/O dispatcher for blocking Native/JVM SQLite operations
+ *   (defaults to `Dispatchers.IO`).
+ * @property allowUri Whether `file:` URI syntax (including query parameters such as `cache=shared`
+ *   or `mode=memory`) is permitted in [path]. Defaults to `false` to prevent accidental URI
+ *   parameter injection (`vfs`, `nolock`, `immutable`, etc.) on Native (`SQLITE_OPEN_URI`), JVM,
+ *   and JS backends.
  */
 data class SqliteDriverConfig(
     /** File path or `":memory:"` for an in-memory SQLite database. */
@@ -20,26 +43,91 @@ data class SqliteDriverConfig(
     /** Optional per-driver [SqliteHostBridge] override (for multi-instance Wasm hosts). */
     val bridge: SqliteHostBridge? = null,
     /** Optional I/O dispatcher for blocking Native/JVM SQLite operations (defaults to `Dispatchers.IO`). */
-    val ioDispatcher: CoroutineDispatcher? = null
-)
+    val ioDispatcher: CoroutineDispatcher? = null,
+    /** Whether `file:` SQLite URIs are permitted in [path] (defaults to `false`). */
+    val allowUri: Boolean = false
+) {
+    init {
+        require(path.isNotBlank()) { "SQLite database path must not be blank" }
+        require('\u0000' !in path) { "SQLite database path must not contain NUL characters" }
+        require(!path.startsWith(":resource:", ignoreCase = true)) {
+            "SQLite ':resource:' paths are not permitted"
+        }
+        require(allowUri || !path.startsWith("file:", ignoreCase = true)) {
+            "SQLite URI paths ('file:...') require allowUri = true"
+        }
+        require(busyTimeoutMs >= 0) { "busyTimeoutMs must be non-negative: $busyTimeoutMs" }
+    }
+}
 
 /**
  * Host bridge SPI enabling WebAssembly (`wasmJs` / `wasmWasi`) modules and custom embedders
- * to delegate SQLite operations to a host runtime (e.g., a Chasm WASM host).
+ * to delegate SQLite operations to a host runtime (for example, a Chasm WASM host).
+ *
+ * ### Contract for Embedders
+ * - **Handle lifecycle**: [open] returns an opaque handle ID identifying an open SQLite database
+ *   connection. Every successful [open] call is paired with a [close] call when the corresponding
+ *   `SqlConnection` (for file-backed databases) or `SqliteDriver` (for in-memory databases) closes.
+ *   For in-memory databases, `BridgedSqliteDriver` opens a single shared handle lazily and
+ *   serializes access across callers with a coroutine mutex.
+ * - **PRAGMAs**: After [open], `BridgedSqliteDriver` automatically executes `PRAGMA busy_timeout`
+ *   (when `config.busyTimeoutMs > 0`), `PRAGMA foreign_keys`, and (for file-backed databases with
+ *   `config.walMode == true`) `PRAGMA journal_mode = WAL`. Read-only transactions execute
+ *   `PRAGMA query_only = ON` and restore `OFF` on commit/rollback/release.
+ * - **Parameter types**: Elements of `params` in [execute] and [query] are normalized to
+ *   `null`, [Long], [Double], [String], or [ByteArray].
+ * - **Result types**: Cells in [SqliteQueryResult.rows] should be returned as `null`, [Long] (or
+ *   [Int]/[Number] for integers), [Double] (for reals), [String] (for text), or [ByteArray] (for
+ *   blobs). Each row must have the same length as [SqliteQueryResult.columns].
+ * - **Error propagation**: Throw [org.jetbrains.exposed.v1.exceptions.SqlException] (preserving
+ *   SQLite `errorCode` / `sqlState`) or any `RuntimeException` (which `BridgedSqliteDriver` wraps
+ *   in `SqlException`).
+ * - **Thread safety**: Each handle is serialized by an internal coroutine mutex per connection, but
+ *   distinct file-backed handles (or [version]) may be called concurrently on multi-threaded hosts.
+ *   [version] is cached per bridge instance identity (`===`).
  */
 interface SqliteHostBridge {
+    /** Opens a SQLite database connection according to [config] and returns an opaque handle. */
     fun open(config: SqliteDriverConfig): Long
+
+    /** Closes the SQLite database connection previously returned by [open]. */
     fun close(handle: Long)
+
+    /**
+     * Executes a non-query SQL statement (or multi-statement DDL script when [params] is empty)
+     * on [handle] with positional 1-based parameters from [params] and returns change metadata.
+     */
     fun execute(handle: Long, sql: String, params: List<Any?>): SqliteExecResult
+
+    /**
+     * Executes a SQL query (or `INSERT ... RETURNING`) on [handle] with positional parameters from
+     * [params] and returns column labels alongside materialized row values.
+     */
     fun query(handle: Long, sql: String, params: List<Any?>): SqliteQueryResult
+
+    /** Returns the host SQLite version string (e.g., `"3.45.0"`), cached per bridge instance. */
     fun version(): String = "3.45.0"
 }
 
+/**
+ * Execution summary returned by [SqliteHostBridge.execute].
+ *
+ * @property changes Number of rows directly inserted, updated, or deleted (or total changes for a
+ *   multi-statement script).
+ * @property lastInsertRowId Rowid of the most recent successful `INSERT` into a rowid table on the
+ *   connection (`sqlite3_last_insert_rowid`), used when `returnKeys = true`.
+ */
 data class SqliteExecResult(
     val changes: Int,
     val lastInsertRowId: Long
 )
 
+/**
+ * Materialized query result returned by [SqliteHostBridge.query].
+ *
+ * @property columns Column labels in projection order (duplicates are preserved positionally).
+ * @property rows Row values in column order; each inner list must match [columns] in length.
+ */
 data class SqliteQueryResult(
     val columns: List<String>,
     val rows: List<List<Any?>>
@@ -47,10 +135,14 @@ data class SqliteQueryResult(
 
 /**
  * Global host bridge registration for WASM runtimes without direct C-interop or Node.js bindings.
+ *
+ * Backed by an [AtomicReference] for safe cross-thread publication. Prefer passing a bridge via
+ * [SqliteDriverConfig.bridge] when isolating multiple embedder instances in the same process.
  */
 object SqliteHostRegistry {
     private val bridgeRef = AtomicReference<SqliteHostBridge?>(null)
 
+    /** Fallback [SqliteHostBridge] used when [SqliteDriverConfig.bridge] is `null`. */
     var bridge: SqliteHostBridge?
         get() = bridgeRef.load()
         set(value) {
@@ -59,14 +151,31 @@ object SqliteHostRegistry {
 }
 
 /**
- * Pure Kotlin Multiplatform SQLite [SqlDriver] implementation.
+ * Kotlin Multiplatform SQLite [SqlDriver] implementation.
  *
  * - **Native (Linux, macOS, iOS, Windows)**: Direct C-interop to `libsqlite3`.
- * - **JVM / Android**: Standard SQLite engine.
- * - **JS (Node.js)**: Built-in `node:sqlite` (`DatabaseSync`).
- * - **WasmJS / WasmWasi**: Pluggable [SqliteHostBridge] via [SqliteHostRegistry] or [SqliteDriverConfig.bridge].
+ * - **JVM**: Delegates to `org.xerial:sqlite-jdbc` (dispatched onto [SqliteDriverConfig.ioDispatcher]
+ *   or `Dispatchers.IO`).
+ * - **JS (Node.js)**: Built-in `node:sqlite` (`DatabaseSync`, requires Node.js >= 22.5).
+ * - **WasmJS / WasmWasi**: Pluggable [SqliteHostBridge] via [SqliteDriverConfig.bridge] or
+ *   [SqliteHostRegistry.bridge].
+ *
+ * For in-memory paths (`":memory:"`, `"file::memory:..."`, or `file:` URIs with `mode=memory`),
+ * [supportsConnectionPooling] is `false`: a single underlying SQLite handle is retained for the
+ * lifetime of the driver so data survives across transactions, and concurrent [openConnection]
+ * callers are serialized through an internal coroutine mutex (and any uncommitted transaction or
+ * `PRAGMA query_only` flag is cleaned up on release).
  */
-expect class SqliteDriver(config: SqliteDriverConfig = SqliteDriverConfig()) : SqlDriver
+expect class SqliteDriver(config: SqliteDriverConfig = SqliteDriverConfig()) : SqlDriver {
+    override val url: String
+    override val vendor: String
+    override val dialect: DatabaseDialect
+    override val fullVersion: String
+    override val version: Version
+    override val identifierManager: IdentifierManagerApi
+    override suspend fun openConnection(): SqlConnection
+    override suspend fun close()
+}
 
 /** Creates a [SqliteDriver] for a file or `:memory:` path. */
 fun SqliteDriver(
@@ -102,9 +211,172 @@ internal fun inferSqliteSqlType(typeStr: String): Int {
     }
 }
 
+internal const val SQLITE_MAX_VARIABLE_NUMBER = 32766
+
+internal fun requireValidSqliteParamIndex(index: Int) {
+    require(index in 1..SQLITE_MAX_VARIABLE_NUMBER) {
+        "Parameter index must be in 1..$SQLITE_MAX_VARIABLE_NUMBER, got $index"
+    }
+}
+
+internal fun isSqliteMemoryPath(path: String): Boolean {
+    if (path == ":memory:") return true
+    if (!path.startsWith("file:", ignoreCase = true)) return false
+    val afterScheme = path.substring(5)
+    if (afterScheme.startsWith(":memory:")) {
+        val next = afterScheme.getOrNull(8)
+        if (next == null || next == '?' || next == '#') return true
+    }
+    val queryStart = afterScheme.indexOf('?')
+    if (queryStart < 0) return false
+    val queryEnd = afterScheme.indexOf('#', queryStart + 1).let { if (it < 0) afterScheme.length else it }
+    val query = afterScheme.substring(queryStart + 1, queryEnd)
+    return query.split('&').any { param ->
+        val eq = param.indexOf('=')
+        eq > 0 &&
+            param.substring(0, eq).equals("mode", ignoreCase = true) &&
+            param.substring(eq + 1).equals("memory", ignoreCase = true)
+    }
+}
+
+internal fun encodeSqliteArray(array: Array<*>): String = buildString {
+    appendSqliteJsonArray(array)
+}
+
+private fun StringBuilder.appendSqliteJsonArray(array: Array<*>) {
+    append('[')
+    for (i in array.indices) {
+        if (i > 0) append(',')
+        appendSqliteJsonValue(array[i])
+    }
+    append(']')
+}
+
+private fun StringBuilder.appendSqliteJsonValue(value: Any?) {
+    when (value) {
+        null -> append("null")
+        is Boolean -> append(if (value) "true" else "false")
+        is Byte, is Short, is Int, is Long -> append(value.toString())
+        is UByte, is UShort, is UInt, is ULong -> append(value.toString())
+        is Float -> if (value.isFinite()) append(value.toString()) else append("null")
+        is Double -> if (value.isFinite()) append(value.toString()) else append("null")
+        is org.jetbrains.exposed.v1.core.decimal.BigInteger -> append(value.toString())
+        is org.jetbrains.exposed.v1.core.decimal.BigDecimal -> append(value.toString())
+        is Array<*> -> appendSqliteJsonArray(value)
+        is ByteArray -> {
+            append('[')
+            for (i in value.indices) {
+                if (i > 0) append(',')
+                append(value[i].toInt())
+            }
+            append(']')
+        }
+        is ShortArray -> {
+            append('[')
+            for (i in value.indices) {
+                if (i > 0) append(',')
+                append(value[i].toInt())
+            }
+            append(']')
+        }
+        is IntArray -> {
+            append('[')
+            for (i in value.indices) {
+                if (i > 0) append(',')
+                append(value[i])
+            }
+            append(']')
+        }
+        is LongArray -> {
+            append('[')
+            for (i in value.indices) {
+                if (i > 0) append(',')
+                append(value[i])
+            }
+            append(']')
+        }
+        is FloatArray -> {
+            append('[')
+            for (i in value.indices) {
+                if (i > 0) append(',')
+                val v = value[i]
+                if (v.isFinite()) append(v.toString()) else append("null")
+            }
+            append(']')
+        }
+        is DoubleArray -> {
+            append('[')
+            for (i in value.indices) {
+                if (i > 0) append(',')
+                val v = value[i]
+                if (v.isFinite()) append(v.toString()) else append("null")
+            }
+            append(']')
+        }
+        is BooleanArray -> {
+            append('[')
+            for (i in value.indices) {
+                if (i > 0) append(',')
+                append(if (value[i]) "true" else "false")
+            }
+            append(']')
+        }
+        else -> appendJsonString(value.toString())
+    }
+}
+
+private fun StringBuilder.appendJsonString(text: String) {
+    append('"')
+    for (c in text) {
+        when (c) {
+            '\\' -> append("\\\\")
+            '"' -> append("\\\"")
+            '\b' -> append("\\b")
+            '\u000C' -> append("\\f")
+            '\n' -> append("\\n")
+            '\r' -> append("\\r")
+            '\t' -> append("\\t")
+            else -> if (c.code < 0x20) {
+                append("\\u")
+                val hex = c.code.toString(16)
+                repeat(4 - hex.length) { append('0') }
+                append(hex)
+            } else {
+                append(c)
+            }
+        }
+    }
+    append('"')
+}
+
 internal fun isSqliteInsertStatement(sql: String): Boolean {
-    val trimmed = sql.trimStart()
-    return trimmed.startsWith("INSERT", ignoreCase = true) || trimmed.startsWith("REPLACE", ignoreCase = true)
+    var i = 0
+    val len = sql.length
+    while (i < len) {
+        val c = sql[i]
+        when {
+            c.isWhitespace() -> i++
+            c == '-' && i + 1 < len && sql[i + 1] == '-' -> {
+                val nl = sql.indexOf('\n', i + 2)
+                i = if (nl < 0) len else nl + 1
+            }
+            c == '/' && i + 1 < len && sql[i + 1] == '*' -> {
+                val end = sql.indexOf("*/", i + 2)
+                i = if (end < 0) len else end + 2
+            }
+            else -> break
+        }
+    }
+    if (i >= len) return false
+    return matchesKeywordAt(sql, i, "INSERT") || matchesKeywordAt(sql, i, "REPLACE")
+}
+
+private fun matchesKeywordAt(sql: String, start: Int, keyword: String): Boolean {
+    if (!sql.regionMatches(start, keyword, 0, keyword.length, ignoreCase = true)) return false
+    val after = start + keyword.length
+    if (after >= sql.length) return true
+    val next = sql[after]
+    return !next.isLetterOrDigit() && next != '_'
 }
 
 internal fun normalizeSqliteParam(value: Any?): Any? = when (value) {

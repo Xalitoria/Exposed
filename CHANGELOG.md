@@ -1,3 +1,21 @@
+# 2.0.0-kmp (Unreleased)
+
+Pure Kotlin Multiplatform fork of `JetBrains/Exposed` (`Xalitoria/Exposed`, branch `kmp`).
+
+### Highlights & Breaking Changes
+* **Maven coordinates**: Published under group `com.xalitoria.exposed` (Kotlin package names intentionally remain `org.jetbrains.exposed.v1.*` for source compatibility).
+* **Supported KMP targets**: `jvm` (JVM 17 bytecode via `-Xjdk-release=17`), `linuxX64`, `linuxArm64`, `macosArm64`, `iosArm64`, `iosSimulatorArm64`, `mingwX64`, `js` (Node.js/Browser), `wasmJs`, and `wasmWasi`.
+* **Zero JVM reliance in `commonMain`**: Replaced `java.*`, `javax.*`, JDBC, R2DBC, SLF4J, and `kotlin-reflect` with pure-KMP `BigDecimal`/`BigInteger`, `OffsetDateTime`, `SqlTypes`, `ExposedBlob`, `ExposedLogger`, OS/runtime CSPRNG (`secureRandomBytes`), OS recursive `PlatformLock`, weak-referenced `PlatformThreadLocal`, and coroutine-safe `TransactionCoroutineContext`.
+* **New modules**:
+  * `exposed-driver` — Pure-KMP `SqlDriver` SPI, `PooledSqlDriver`, `KmpDatabase`, `KmpTransaction`, `suspendTransaction`, `Query`, `Queries`, and `SchemaUtils`.
+  * `exposed-driver-sqlite` — Multiplatform SQLite driver (`libsqlite3` cinterop on Native, `node:sqlite` on JS, `SqliteHostBridge` on WasmJS/WasmWasi, `org.xerial:sqlite-jdbc` on JVM).
+  * `exposed-driver-postgres` — Pure-KMP PostgreSQL Wire Protocol v3.0 driver with `SSLRequest` TLS negotiation, SCRAM-SHA-256 / MD5 / opt-in Cleartext auth, extended query pipelining, and `PgTransportRegistry` for WasmJS/WasmWasi.
+* **Removed JVM-only modules**: `exposed-jdbc`, `exposed-r2dbc`, `exposed-dao-r2dbc`, `exposed-java-time`, `exposed-jodatime`, `exposed-money`, `exposed-spring-boot*-starter`, `spring*-transaction`, `exposed-migration-jdbc`, `exposed-migration-r2dbc`, `exposed-gradle-plugin`, and `exposed-maven-plugin`.
+* **Security & performance hardening**:
+  * Pure-KMP NIST SP 800-38D AES-256-GCM and domain-separated ChaCha20-HMAC-SHA256 in `exposed-crypt`; `Pbkdf2Hasher` defaults to OWASP-recommended 600,000 iterations with bounded salt/digest sizes and midstate-optimized PBKDF2.
+  * Hardened identifier quoting/escaping (`IdentifierManagerApi`), `BigDecimal`/`BigInteger` expansion bounds, SQLite Native `isInTransaction` atomic state, `readOnly` (`PRAGMA query_only`), Postgres `CopyInResponse` framing, password-redacted URL parser errors, fail-closed `libpq` TLS options, and cleartext-auth opt-in over non-TLS.
+  * Coroutine-context `EntityCache` scoping, LRU eviction, owning-transaction checks, and symlink/path-traversal confinement in `exposed-migration-core`.
+
 # 1.6.1
 
 Bug fixes:

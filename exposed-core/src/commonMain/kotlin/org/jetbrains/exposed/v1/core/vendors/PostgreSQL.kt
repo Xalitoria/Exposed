@@ -54,7 +54,7 @@ internal object PostgreSQLDataTypeProvider : DataTypeProvider() {
 internal object PostgreSQLFunctionProvider : FunctionProvider() {
 
     override fun nextVal(seq: Sequence, builder: QueryBuilder): Unit = builder {
-        append("NEXTVAL('", seq.identifier, "')")
+        append("NEXTVAL('", seq.identifier.escapeSingleQuotes(), "')")
     }
 
     override fun <T : String?> groupConcat(expr: GroupConcat<T>, queryBuilder: QueryBuilder) {
@@ -68,8 +68,8 @@ internal object PostgreSQLFunctionProvider : FunctionProvider() {
                 append(expr.expr, ", ")
                 appendStringArgument(expr.separator)
                 if (expr.orderBy.isNotEmpty()) {
-                    expr.orderBy.appendTo(prefix = " ORDER BY ") {
-                        append(it.first, " ", it.second.name)
+                    expr.orderBy.appendTo(prefix = " ORDER BY ") { (col, order) ->
+                        currentDialect.dataTypeProvider.precessOrderByClause(this, col, order)
                     }
                 }
                 append(")")
@@ -190,13 +190,21 @@ internal object PostgreSQLFunctionProvider : FunctionProvider() {
         jsonType: IColumnType<*>,
         queryBuilder: QueryBuilder
     ) = queryBuilder {
-        append("${jsonType.sqlType()}_EXTRACT_PATH")
-        if (toScalar) append("_TEXT")
-        append("(", expression, ", ")
-        // a literal, not a bound parameter: PostgreSQL matches a GROUP BY expression to the select list by its text,
-        // so a separate parameter in each clause is never recognized as the same expression (EXPOSED-1117)
-        path.ifEmpty { arrayOf("$") }.appendTo { appendStringLiteral(it) }
-        append(")")
+        if (path.isEmpty()) {
+            if (toScalar) {
+                append("(", expression, ") #>> '{}'")
+            } else {
+                append(expression)
+            }
+        } else {
+            append("${jsonType.sqlType()}_EXTRACT_PATH")
+            if (toScalar) append("_TEXT")
+            append("(", expression, ", ")
+            // a literal, not a bound parameter: PostgreSQL matches a GROUP BY expression to the select list by its text,
+            // so a separate parameter in each clause is never recognized as the same expression (EXPOSED-1117)
+            path.appendTo { appendStringLiteral(it) }
+            append(")")
+        }
     }
 
     override fun jsonContains(
@@ -325,7 +333,7 @@ internal object PostgreSQLFunctionProvider : FunctionProvider() {
         }
 
         return with(QueryBuilder(true)) {
-            +insert(false, table, data.unzip().first, expression, transaction)
+            +insert(false, table, data.map { it.first }, expression, transaction)
 
             +" ON CONFLICT "
             keyColumns.appendTo(prefix = "(", postfix = ")") { column ->
@@ -397,6 +405,7 @@ internal object PostgreSQLFunctionProvider : FunctionProvider() {
     }
 
     override fun StringBuilder.appendOptionsToExplain(options: String) {
+        validateExplainOptions(options)
         append("($options) ")
     }
 
@@ -426,7 +435,7 @@ open class PostgreSQLDialect(override val name: String = dialectName) : VendorDi
     override val supportsWindowFrameGroupsMode: Boolean = true
 
     @Deprecated(
-        "The parameter was moved to JdbcExposedDatabaseMetadata/R2dbcExposedDatabaseMetadata classes",
+        "The parameter was moved to ExposedDatabaseMetadata.",
         ReplaceWith("TransactionManager.current().db.supportsSelectForUpdate")
     )
     override val supportsSelectForUpdate: Boolean = true
@@ -445,7 +454,7 @@ open class PostgreSQLDialect(override val name: String = dialectName) : VendorDi
                     add("ALTER COLUMN $colName DROP DEFAULT")
                 } else {
                     val fallbackSequenceName = fallbackSequenceName(tableName = column.table.tableName, columnName = column.name)
-                    add("ALTER COLUMN $colName SET DEFAULT nextval('$fallbackSequenceName')")
+                    add("ALTER COLUMN $colName SET DEFAULT nextval('${fallbackSequenceName.escapeSingleQuotes()}')")
                 }
             } else if (columnDiff.autoInc && column.autoIncColumnType == null) {
                 // based on logic in SchemaUtils.isIncorrectAutoInc this should only be possible if the existing
@@ -477,8 +486,7 @@ open class PostgreSQLDialect(override val name: String = dialectName) : VendorDi
             list.add(
                 buildString {
                     val fallbackSequenceName = fallbackSequenceName(tableName = column.table.tableName, columnName = column.name)
-                    val q = if (column.table.tableName.contains('.')) "\"" else ""
-                    append("ALTER SEQUENCE $fallbackSequenceName OWNED BY $q${column.table.tableName.replace("\"", "")}.${column.name}$q")
+                    append("ALTER SEQUENCE ${identifierManager.quoteIfNecessary(fallbackSequenceName)} OWNED BY ${transaction.fullIdentity(column)}")
                 }
             )
         }
@@ -490,19 +498,20 @@ open class PostgreSQLDialect(override val name: String = dialectName) : VendorDi
 
     override fun createDatabase(name: String): String {
         @OptIn(InternalApi::class)
-        return "CREATE DATABASE ${name.inProperCase()}"
+        return "CREATE DATABASE ${identifierManager.quoteIfNecessary(name.inProperCase())}"
     }
 
     override fun listDatabases(): String = "SELECT datname FROM pg_database"
 
     override fun dropDatabase(name: String): String {
         @OptIn(InternalApi::class)
-        return "DROP DATABASE ${name.inProperCase()}"
+        return "DROP DATABASE ${identifierManager.quoteIfNecessary(name.inProperCase())}"
     }
 
     override fun setSchema(schema: Schema): String = "SET search_path TO ${schema.identifier}"
 
     override fun createIndexWithType(name: String, table: String, columns: String, type: String, filterCondition: String): String {
+        validateIndexType(type)
         return "CREATE INDEX $name ON $table USING $type $columns$filterCondition"
     }
 

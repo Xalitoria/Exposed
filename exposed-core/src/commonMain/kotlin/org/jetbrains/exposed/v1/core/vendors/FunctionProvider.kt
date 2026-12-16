@@ -174,7 +174,7 @@ abstract class FunctionProvider {
     /**
      * SQL function that extracts the date field from a given temporal expression.
      *
-     * @param expr Expression to extract the year from.
+     * @param expr Expression to extract the date from.
      * @param queryBuilder Query builder to append the SQL function to.
      */
     open fun <T> date(expr: Expression<T>, queryBuilder: QueryBuilder): Unit = queryBuilder {
@@ -186,7 +186,7 @@ abstract class FunctionProvider {
     /**
      * SQL function that extracts the time field from a given temporal expression.
      *
-     * @param expr Expression to extract the year from.
+     * @param expr Expression to extract the time from.
      * @param queryBuilder Query builder to append the SQL function to.
      */
     open fun <T> time(expr: Expression<T>, queryBuilder: QueryBuilder) {
@@ -594,7 +594,8 @@ abstract class FunctionProvider {
 
         return with(QueryBuilder(true)) {
             +"MERGE INTO ${transaction.identity(dest)} "
-            +"USING ( $using ) ${if (currentDialect is OracleDialect) "" else "as"} ${source.alias} "
+            val quotedAlias = transaction.db.identifierManager.quoteIfNecessary(source.alias)
+            +"USING ( $using ) ${if (currentDialect is OracleDialect) "" else "as"} $quotedAlias "
             +"ON $onRaw "
             addClausesToMergeStatement(transaction, dest, clauses)
             toString()
@@ -759,7 +760,7 @@ abstract class FunctionProvider {
             transaction.throwUnsupportedException("UPSERT requires a unique key or constraint as a conflict target")
         }
 
-        val dataColumns = data.unzip().first
+        val dataColumns = data.map { it.first }
         val autoIncColumn = table.autoIncColumn
         val nextValExpression = autoIncColumn?.autoIncColumnType?.nextValExpression
         val dataColumnsWithoutAutoInc = autoIncColumn?.let { dataColumns - autoIncColumn } ?: dataColumns
@@ -923,6 +924,7 @@ abstract class FunctionProvider {
 
     /** Appends optional parameters to an EXPLAIN query. */
     protected open fun StringBuilder.appendOptionsToExplain(options: String) {
+        validateExplainOptions(options)
         append("$options ")
     }
 
@@ -997,6 +999,9 @@ private fun QueryBuilder.addClausesToMergeStatement(transaction: Transaction, ta
                         appendValueAlias(column, value)
                     }
                 } else {
+                    if (clause.overridingSystemValue || clause.overridingUserValue) {
+                        +" "
+                    }
                     +"DEFAULT VALUES"
                 }
                 if (currentDialect is OracleDialect) {
@@ -1035,4 +1040,10 @@ private fun QueryBuilder.addClausesToMergeStatement(transaction: Transaction, ta
             }
         }
     }
+}
+
+private val EXPLAIN_OPTIONS_REGEX = Regex("^[A-Za-z0-9_,=\\s]+$")
+
+internal fun validateExplainOptions(options: String) {
+    require(EXPLAIN_OPTIONS_REGEX.matches(options)) { "Invalid EXPLAIN options: $options" }
 }

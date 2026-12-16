@@ -15,17 +15,31 @@ import org.jetbrains.exposed.v1.core.vendors.SQLiteDialect
 import org.jetbrains.exposed.v1.driver.spi.*
 import org.jetbrains.exposed.v1.exceptions.SqlException
 import kotlin.concurrent.atomics.AtomicBoolean
+import kotlin.concurrent.atomics.AtomicReference
 
 /**
  * Shared [SqliteHostBridge]-backed [SqlDriver] implementation used on WasmJS and WasmWasi targets.
+ *
+ * Applies configured PRAGMAs (`busy_timeout`, `foreign_keys`, and `journal_mode = WAL` for
+ * file-backed databases) immediately after [SqliteHostBridge.open], caches [fullVersion] /
+ * [version] per bridge instance identity (`===`), and enforces `readOnly` transactions via
+ * `PRAGMA query_only`.
  */
 internal class BridgedSqliteDriver(
     private val config: SqliteDriverConfig
 ) : SqlDriver {
+    private class CachedBridgeVersion(
+        val bridge: SqliteHostBridge?,
+        val fullVersion: String,
+        val version: Version
+    )
+
+    private val isMemory: Boolean = isSqliteMemoryPath(config.path)
     private val mutex = Mutex()
     private val closed = AtomicBoolean(false)
     private var sharedHandle: Long? = null
     private var sharedBridge: SqliteHostBridge? = null
+    private val cachedVersionRef = AtomicReference<CachedBridgeVersion?>(null)
 
     private fun requireBridge(): SqliteHostBridge =
         config.bridge ?: SqliteHostRegistry.bridge ?: error(
@@ -33,19 +47,52 @@ internal class BridgedSqliteDriver(
                 "Register a host SQLite bridge before opening connections in WebAssembly."
         )
 
+    private fun resolveVersion(): CachedBridgeVersion {
+        val activeBridge = config.bridge ?: sharedBridge ?: SqliteHostRegistry.bridge
+            ?: return DEFAULT_CACHED_VERSION
+        val cached = cachedVersionRef.load()
+        if (cached != null && cached.bridge === activeBridge) {
+            return cached
+        }
+        val verStr = activeBridge.version()
+        val entry = CachedBridgeVersion(activeBridge, verStr, Version.from(verStr))
+        cachedVersionRef.store(entry)
+        return entry
+    }
+
+    private fun configureHandle(bridge: SqliteHostBridge, handle: Long) {
+        try {
+            if (config.busyTimeoutMs > 0) {
+                wrapBridgeCall {
+                    bridge.execute(handle, "PRAGMA busy_timeout = ${config.busyTimeoutMs}", emptyList())
+                }
+            }
+            wrapBridgeCall {
+                bridge.execute(handle, "PRAGMA foreign_keys = ${if (config.foreignKeys) "ON" else "OFF"}", emptyList())
+            }
+            if (config.walMode && !isMemory) {
+                wrapBridgeCall {
+                    bridge.execute(handle, "PRAGMA journal_mode = WAL", emptyList())
+                }
+            }
+        } catch (t: Throwable) {
+            runCatching { bridge.close(handle) }
+            throw t
+        }
+    }
+
     override val url: String = "sqlite:${config.path}"
     override val vendor: String = "sqlite"
     override val dialect: DatabaseDialect = SQLiteDialect()
-    override val fullVersion: String get() = (config.bridge ?: sharedBridge ?: SqliteHostRegistry.bridge)?.version() ?: "3.45.0"
-    override val version: Version get() = Version.from(fullVersion)
+    override val fullVersion: String get() = resolveVersion().fullVersion
+    override val version: Version get() = resolveVersion().version
     override val identifierManager: IdentifierManagerApi = DefaultIdentifierManager.sqlite()
     override val supportsAlterTableWithDropColumn: Boolean get() = version.covers(3, 35, 0)
     override val supportsSelectForUpdate: Boolean = false
-    override val supportsConnectionPooling: Boolean = config.path != ":memory:"
+    override val supportsConnectionPooling: Boolean = !isMemory
 
     override suspend fun openConnection(): SqlConnection {
         check(!closed.load()) { "SqliteDriver is closed" }
-        val isMemory = config.path == ":memory:"
         return if (isMemory) {
             mutex.lock()
             try {
@@ -57,6 +104,7 @@ internal class BridgedSqliteDriver(
                 } else {
                     val b = requireBridge()
                     val h = wrapBridgeCall { b.open(config) }
+                    configureHandle(b, h)
                     sharedBridge = b
                     sharedHandle = h
                     b to h
@@ -75,6 +123,11 @@ internal class BridgedSqliteDriver(
         } else {
             val bridge = requireBridge()
             val handle = wrapBridgeCall { bridge.open(config) }
+            if (closed.load()) {
+                runCatching { bridge.close(handle) }
+                error("SqliteDriver is closed")
+            }
+            configureHandle(bridge, handle)
             if (closed.load()) {
                 runCatching { bridge.close(handle) }
                 error("SqliteDriver is closed")
@@ -115,6 +168,10 @@ internal class BridgedSqliteDriver(
             }
         }
     }
+
+    companion object {
+        private val DEFAULT_CACHED_VERSION = CachedBridgeVersion(null, "3.45.0", Version.from("3.45.0"))
+    }
 }
 
 private inline fun <R> wrapBridgeCall(block: () -> R): R = try {
@@ -138,9 +195,20 @@ private class BridgedSqliteConnection(
     private val closedFlag = AtomicBoolean(false)
     private val releasedFlag = AtomicBoolean(false)
     private val inTxFlag = AtomicBoolean(false)
+    private val readOnlyFlag = AtomicBoolean(false)
+    private val taintedFlag = AtomicBoolean(false)
 
     override val isClosed: Boolean get() = closedFlag.load()
     override val isInTransaction: Boolean get() = !closedFlag.load() && inTxFlag.load()
+    override suspend fun isValid(): Boolean = !closedFlag.load() && !inTxFlag.load() && !taintedFlag.load()
+
+    private fun resetReadOnly(b: SqliteHostBridge, h: Long) {
+        if (readOnlyFlag.exchange(false)) {
+            if (runCatching { b.execute(h, "PRAGMA query_only = OFF", emptyList()) }.isFailure) {
+                taintedFlag.store(true)
+            }
+        }
+    }
 
     internal suspend fun <R> withBridge(block: (SqliteHostBridge, Long) -> R): R = connMutex.withLock {
         check(!closedFlag.load()) { "SQLite connection is closed" }
@@ -158,8 +226,19 @@ private class BridgedSqliteConnection(
 
     override suspend fun beginTransaction(isolation: IsolationLevel, readOnly: Boolean) {
         withBridge { b, h ->
-            b.execute(h, sqliteBeginSql(readOnly, isMemory), emptyList())
-            inTxFlag.store(true)
+            if (readOnly) {
+                b.execute(h, "PRAGMA query_only = ON", emptyList())
+                readOnlyFlag.store(true)
+            }
+            try {
+                b.execute(h, sqliteBeginSql(readOnly, isMemory), emptyList())
+                inTxFlag.store(true)
+            } catch (t: Throwable) {
+                if (readOnly) {
+                    resetReadOnly(b, h)
+                }
+                throw t
+            }
         }
     }
 
@@ -167,6 +246,7 @@ private class BridgedSqliteConnection(
         withBridge { b, h ->
             b.execute(h, "COMMIT", emptyList())
             inTxFlag.store(false)
+            resetReadOnly(b, h)
         }
     }
 
@@ -174,9 +254,12 @@ private class BridgedSqliteConnection(
         withBridge { b, h ->
             try {
                 b.execute(h, "ROLLBACK", emptyList())
-            } finally {
                 inTxFlag.store(false)
+            } catch (t: Throwable) {
+                taintedFlag.store(true)
+                throw t
             }
+            resetReadOnly(b, h)
         }
     }
 
@@ -235,6 +318,7 @@ private class BridgedSqliteConnection(
                 if (inTxFlag.exchange(false)) {
                     runCatching { bridge.execute(handle, "ROLLBACK", emptyList()) }
                 }
+                resetReadOnly(bridge, handle)
             }
             unlockOnRelease?.invoke()
         }
@@ -272,26 +356,26 @@ private class BridgedSqlitePreparedStatement(
 
     override fun set(index: Int, value: Any, columnType: IColumnType<*>) {
         checkOpen()
-        require(index >= 1) { "Parameter index must be >= 1, got $index" }
+        requireValidSqliteParamIndex(index)
         params[index] = normalizeSqliteParam(value)
     }
 
     override fun setNull(index: Int, columnType: IColumnType<*>) {
         checkOpen()
-        require(index >= 1) { "Parameter index must be >= 1, got $index" }
+        requireValidSqliteParamIndex(index)
         params[index] = null
     }
 
     override fun setBlob(index: Int, bytes: ByteArray, setAsBlobObject: Boolean) {
         checkOpen()
-        require(index >= 1) { "Parameter index must be >= 1, got $index" }
+        requireValidSqliteParamIndex(index)
         params[index] = bytes
     }
 
     override fun setArray(index: Int, type: ArrayColumnType<*, *>, array: Array<*>) {
         checkOpen()
-        require(index >= 1) { "Parameter index must be >= 1, got $index" }
-        params[index] = array.joinToString(prefix = "[", postfix = "]") { it?.toString() ?: "null" }
+        requireValidSqliteParamIndex(index)
+        params[index] = encodeSqliteArray(array)
     }
 
     private fun orderedParams(map: Map<Int, Any?>): List<Any?> {
@@ -305,7 +389,8 @@ private class BridgedSqlitePreparedStatement(
         val ordered = orderedParams(params)
         return conn.withBridge { b, h ->
             val res = b.query(h, sql, ordered)
-            ListSqlResult(res.rows.map { ListSqlRow(res.columns, it) })
+            val indexMap = ListSqlRow.buildColumnIndexMap(res.columns)
+            ListSqlResult(res.rows.map { ListSqlRow(res.columns, it, indexMap) })
         }
     }
 
@@ -352,7 +437,9 @@ private class BridgedSqlitePreparedStatement(
 
     override suspend fun generatedKeys(): SqlResult? {
         if (lastInsertedIds.isEmpty()) return null
-        val rows = lastInsertedIds.map { id -> ListSqlRow(listOf("last_insert_rowid()"), listOf(id)) }
+        val cols = listOf("last_insert_rowid()")
+        val indexMap = ListSqlRow.buildColumnIndexMap(cols)
+        val rows = lastInsertedIds.map { id -> ListSqlRow(cols, listOf(id), indexMap) }
         return ListSqlResult(rows)
     }
 

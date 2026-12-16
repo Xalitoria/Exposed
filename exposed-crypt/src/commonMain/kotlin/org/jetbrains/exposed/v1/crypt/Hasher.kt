@@ -8,8 +8,10 @@ package org.jetbrains.exposed.v1.crypt
  * such as passwords.
  *
  * [Pbkdf2Hasher] provides pure Kotlin Multiplatform PBKDF2-HMAC-SHA256 hashing with per-hash CSPRNG salts
- * and constant-time verification following the
- * [OWASP password storage cheat sheet](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html).
+ * and constant-time verification. Its default iteration count ([Pbkdf2Hasher.DEFAULT_ITERATIONS] = 600,000)
+ * follows the 2023+ [OWASP password storage cheat sheet](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html)
+ * recommendation for PBKDF2-HMAC-SHA256 (consider Argon2id for new server-side deployments if available, and
+ * tune iterations or offload work off the UI thread on single-threaded JS/Wasm targets).
  * To hash with another algorithm, implement the two operations declared here:
  *
  * ```kotlin

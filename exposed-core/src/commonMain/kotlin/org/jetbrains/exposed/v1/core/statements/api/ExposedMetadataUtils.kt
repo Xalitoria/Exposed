@@ -15,6 +15,10 @@ import org.jetbrains.exposed.v1.core.SqlTypes as Types
 /** @suppress */
 @InternalApi
 object ExposedMetadataUtils {
+    private val CHAR_VARYING_REGEX = Regex("CHARACTER VARYING(?:\\(\\d+\\))?")
+    private val CHAR_REGEX = Regex("CHARACTER(?:\\(\\d+\\))?")
+    private val BINARY_VARYING_REGEX = Regex("BINARY VARYING(?:\\(\\d+\\))?")
+
     /** Extracts result data about a specific column as [ColumnMetadata]. */
     fun RowApi.asColumnMetadata(prefetchedColumnTypes: Map<String, String> = emptyMap()): ColumnMetadata {
         val defaultDbValue = getObject("COLUMN_DEF", String::class)?.let {
@@ -60,12 +64,12 @@ object ExposedMetadataUtils {
     private fun normalizedColumnType(columnType: String): String {
         val h2Mode = currentDialect.h2Mode
         return when {
-            columnType.matches(Regex("CHARACTER VARYING(?:\\(\\d+\\))?")) -> when (h2Mode) {
+            CHAR_VARYING_REGEX.matches(columnType) -> when (h2Mode) {
                 H2CompatibilityMode.Oracle -> columnType.replace("CHARACTER VARYING", "VARCHAR2")
                 else -> columnType.replace("CHARACTER VARYING", "VARCHAR")
             }
-            columnType.matches(Regex("CHARACTER(?:\\(\\d+\\))?")) -> columnType.replace("CHARACTER", "CHAR")
-            columnType.matches(Regex("BINARY VARYING(?:\\(\\d+\\))?")) -> when (h2Mode) {
+            CHAR_REGEX.matches(columnType) -> columnType.replace("CHARACTER", "CHAR")
+            BINARY_VARYING_REGEX.matches(columnType) -> when (h2Mode) {
                 H2CompatibilityMode.PostgreSQL -> "bytea"
                 H2CompatibilityMode.Oracle -> columnType.replace("BINARY VARYING", "RAW")
                 else -> columnType.replace("BINARY VARYING", "VARBINARY")

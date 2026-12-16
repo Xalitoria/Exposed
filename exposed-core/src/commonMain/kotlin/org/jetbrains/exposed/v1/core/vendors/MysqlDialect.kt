@@ -51,8 +51,7 @@ internal open class MysqlDataTypeProvider : DataTypeProvider() {
 
     override fun processForDefaultValue(e: Expression<*>): String {
         @Suppress("MagicNumber")
-        @OptIn(InternalApi::class)
-        val coversMySql8Patch13 = ((currentDialect as? MysqlDialect)?.fullVersion ?: Version(0, 0, 0)).covers(8, 0, 13)
+        val coversMySql8Patch13 = ((currentDialect as? MysqlDialect)?.fullVersion ?: ZERO_VERSION).covers(8, 0, 13)
         return when (e) {
             is LiteralOp<*> if e.columnType is JsonColumnMarker -> when {
                 coversMySql8Patch13 -> "(${super.processForDefaultValue(e)})"
@@ -82,7 +81,7 @@ internal open class MysqlDataTypeProvider : DataTypeProvider() {
             SortOrder.ASC_NULLS_FIRST -> super.precessOrderByClause(queryBuilder, expression, SortOrder.ASC)
             SortOrder.DESC_NULLS_LAST -> super.precessOrderByClause(queryBuilder, expression, SortOrder.DESC)
             else -> {
-                val exp = (expression as? IExpressionAlias<*>)?.alias ?: expression
+                val exp = (expression as? IExpressionAlias<*>)?.aliasOnlyExpression() ?: expression
                 val nullExp = if (sortOrder == SortOrder.ASC_NULLS_LAST) " IS NULL" else " IS NOT NULL"
                 val order = if (sortOrder == SortOrder.ASC_NULLS_LAST) SortOrder.ASC else SortOrder.DESC
                 queryBuilder.append(exp, nullExp, ", ", exp, " ", order.code)
@@ -93,6 +92,8 @@ internal open class MysqlDataTypeProvider : DataTypeProvider() {
     override fun hexToDb(hexString: String): String = "0x$hexString"
 
     companion object {
+        @OptIn(InternalApi::class)
+        private val ZERO_VERSION = Version(0, 0, 0)
         internal val INSTANCE = MysqlDataTypeProvider()
     }
 }
@@ -281,7 +282,7 @@ internal open class MysqlFunctionProvider : FunctionProvider() {
         }
 
         return with(QueryBuilder(true)) {
-            +insert(false, table, data.unzip().first, expression, transaction)
+            +insert(false, table, data.map { it.first }, expression, transaction)
             if (isUpsertAliasSupported(transaction.db.dialect)) {
                 +" AS NEW"
             }
@@ -391,7 +392,7 @@ open class MysqlDialect : VendorDialect(dialectName, MysqlDataTypeProvider.INSTA
     override val supportsDualTableConcept: Boolean = true
 
     @Deprecated(
-        "The parameter was moved to JdbcExposedDatabaseMetadata/R2dbcExposedDatabaseMetadata classes",
+        "The parameter was moved to ExposedDatabaseMetadata.",
         ReplaceWith("TransactionManager.current().db.supportsSelectForUpdate")
     )
     override val supportsSelectForUpdate: Boolean = true
@@ -456,7 +457,7 @@ open class MysqlDialect : VendorDialect(dialectName, MysqlDataTypeProvider.INSTA
     override fun setColumnComment(column: Column<*>, comment: String?): List<String> {
         @OptIn(InternalApi::class)
         val tableName = currentTransaction().identity(column.table)
-        val columnDef = column.descriptionDdl(modify = true)
+        val columnDef = column.withComment(comment).descriptionDdl(modify = true)
         return listOf("ALTER TABLE $tableName MODIFY COLUMN $columnDef")
     }
 

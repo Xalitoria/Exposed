@@ -1,12 +1,10 @@
 # exposed-version-catalog
 
-A [Gradle version catalog](https://docs.gradle.org/current/userguide/version_catalogs.html#sec:importing-published-catalog)
-for all published Exposed modules. It lets you reference Exposed dependencies through type-safe
-accessors instead of hard-coding coordinates and versions.
+A [Gradle version catalog](https://docs.gradle.org/current/userguide/version_catalogs.html#sec:importing-published-catalog) for all published Exposed KMP modules under `com.xalitoria.exposed`.
 
 ## Usage
 
-Import the catalog in your `settings.gradle.kts`:
+Import the catalog in `settings.gradle.kts`:
 
 ```kotlin
 dependencyResolutionManagement {
@@ -15,48 +13,49 @@ dependencyResolutionManagement {
     }
     versionCatalogs {
         create("exposedLibs") {
-            from("org.jetbrains.exposed:exposed-version-catalog:1.6.1")
+            from("com.xalitoria.exposed:exposed-version-catalog:2.0.0-kmp-SNAPSHOT")
         }
     }
 }
 ```
 
-Then reference modules in your `build.gradle.kts`:
+Reference modules in a Kotlin Multiplatform `build.gradle.kts`:
 
 ```kotlin
-dependencies {
-    implementation(exposedLibs.core)
-    implementation(exposedLibs.jdbc)
-    implementation(exposedLibs.kotlin.datetime)
-}
-```
-
-The accessor for each module is its module name with the `exposed-` prefix removed and dashes turned
-into nested accessors, for example:
-
-| Module                    | Accessor                          |
-|---------------------------|-----------------------------------|
-| `exposed-core`            | `exposedLibs.core`                |
-| `exposed-jdbc`            | `exposedLibs.jdbc`                |
-| `exposed-r2dbc`           | `exposedLibs.r2dbc`               |
-| `exposed-dao-r2dbc`       | `exposedLibs.dao.r2dbc`           |
-| `exposed-kotlin-datetime` | `exposedLibs.kotlin.datetime`     |
-| `spring7-transaction`     | `exposedLibs.spring7.transaction` |
-
-All libraries share the `exposed` version, so you can override the whole Exposed version in one place:
-
-```kotlin
-versionCatalogs {
-    create("exposedLibs") {
-        from("org.jetbrains.exposed:exposed-version-catalog:1.6.1")
-        version("exposed", "1.6.1")
+kotlin {
+    sourceSets {
+        commonMain.dependencies {
+            implementation(exposedLibs.core)
+            implementation(exposedLibs.driver)
+            implementation(exposedLibs.driver.sqlite)
+            implementation(exposedLibs.kotlin.datetime)
+        }
     }
 }
 ```
 
-> **Why `exposedLibs` and not `exposed`?**
-> The [Exposed Gradle plugin](../exposed-gradle-plugin) registers a project extension named `exposed`
-> (the `exposed { migrations { } }` DSL). A version catalog is also exposed as a project extension named
-> after the catalog, so naming this catalog `exposed` would clash with the plugin
-> (`Cannot add extension with name 'exposed'`). Naming it `exposedLibs` keeps both usable in the same
-> project. If you don't apply the Exposed Gradle plugin, you're free to name the catalog `exposed`.
+## Available Accessors
+
+| Module | Accessor |
+| --- | --- |
+| `exposed-bom` | `exposedLibs.bom` |
+| `exposed-core` | `exposedLibs.core` |
+| `exposed-crypt` | `exposedLibs.crypt` |
+| `exposed-dao` | `exposedLibs.dao` |
+| `exposed-driver` | `exposedLibs.driver` |
+| `exposed-driver-postgres` | `exposedLibs.driver.postgres` |
+| `exposed-driver-sqlite` | `exposedLibs.driver.sqlite` |
+| `exposed-json` | `exposedLibs.json` |
+| `exposed-kotlin-datetime` | `exposedLibs.kotlin.datetime` |
+| `exposed-migration-core` | `exposedLibs.migration.core` |
+
+Override the shared `exposed` version in one place:
+
+```kotlin
+versionCatalogs {
+    create("exposedLibs") {
+        from("com.xalitoria.exposed:exposed-version-catalog:2.0.0-kmp-SNAPSHOT")
+        version("exposed", "2.0.0-kmp-SNAPSHOT")
+    }
+}
+```

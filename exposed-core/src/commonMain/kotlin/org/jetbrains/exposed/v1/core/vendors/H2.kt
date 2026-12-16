@@ -15,17 +15,17 @@ internal object H2DataTypeProvider : DataTypeProvider() {
 
     override fun uuidToDB(value: Uuid): Any = value
 
-    override fun dateTimeType(): String {
-        @Suppress("MagicNumber")
-        @OptIn(InternalApi::class)
-        val breakingVersion = Version(2, 4, 240)
+    @OptIn(InternalApi::class)
+    @Suppress("MagicNumber")
+    private val TIMESTAMP_BREAKING_VERSION = Version(2, 4, 240)
 
+    override fun dateTimeType(): String {
         @OptIn(InternalApi::class)
         val currentVersion = Version.from(
             currentTransaction().db.fullVersion.substringBefore('(').trim()
         )
 
-        return if (currentVersion.covers(breakingVersion)) timestampType() else "DATETIME(9)"
+        return if (currentVersion.covers(TIMESTAMP_BREAKING_VERSION)) timestampType() else "DATETIME(9)"
     }
 
     override fun timestampType(): String = "TIMESTAMP(9)"
@@ -336,7 +336,7 @@ open class H2Dialect : VendorDialect(dialectName, H2DataTypeProvider, H2Function
     override val supportsColumnTypeChange: Boolean get() = true
 
     @Deprecated(
-        "The parameter was moved to JdbcExposedDatabaseMetadata/R2dbcExposedDatabaseMetadata classes",
+        "The parameter was moved to ExposedDatabaseMetadata.",
         ReplaceWith("TransactionManager.current().db.supportsSelectForUpdate")
     )
     override val supportsSelectForUpdate: Boolean get() = true
@@ -377,7 +377,7 @@ open class H2Dialect : VendorDialect(dialectName, H2DataTypeProvider, H2Function
 
     override fun createDatabase(name: String): String {
         @OptIn(InternalApi::class)
-        return "CREATE SCHEMA IF NOT EXISTS ${name.inProperCase()}"
+        return "CREATE SCHEMA IF NOT EXISTS ${identifierManager.quoteIfNecessary(name.inProperCase())}"
     }
 
     override fun listDatabases(): String = "SHOW SCHEMAS"
@@ -387,7 +387,7 @@ open class H2Dialect : VendorDialect(dialectName, H2DataTypeProvider, H2Function
 
     override fun dropDatabase(name: String): String {
         @OptIn(InternalApi::class)
-        return "DROP SCHEMA IF EXISTS ${name.inProperCase()}"
+        return "DROP SCHEMA IF EXISTS ${identifierManager.quoteIfNecessary(name.inProperCase())}"
     }
 
     @Suppress("CyclomaticComplexMethod")
@@ -413,11 +413,11 @@ open class H2Dialect : VendorDialect(dialectName, H2DataTypeProvider, H2Function
             return true
         }
 
-        if (listOf(columnMetadataSqlType, columnType).all { it.matches(Regex("VARCHAR(?:\\((?:MAX|\\d+)\\))?")) }) {
+        if (VARCHAR_REGEX.matches(columnMetadataSqlType) && VARCHAR_REGEX.matches(columnType)) {
             return true
         }
 
-        if (listOf(columnMetadataSqlType, columnType).all { it.matches(Regex("VARBINARY(?:\\((?:MAX|\\d+)\\))?")) }) {
+        if (VARBINARY_REGEX.matches(columnMetadataSqlType) && VARBINARY_REGEX.matches(columnType)) {
             return true
         }
 
@@ -434,13 +434,11 @@ open class H2Dialect : VendorDialect(dialectName, H2DataTypeProvider, H2Function
                     columnType == "DATE" && columnMetadataSqlType == "TIMESTAMP(0)" -> true
                     // Unlike Oracle, H2 Oracle mode does not distinguish between VARCHAR2(4000) and VARCHAR2(4000 CHAR).
                     // It treats the length as a character count and does not enforce a separate byte limit.
-                    listOf(columnMetadataSqlType, columnType).all { it.matches(Regex("VARCHAR2(?:\\((?:MAX|\\d+)(?:\\s+CHAR)?\\))?")) } -> true
+                    VARCHAR2_REGEX.matches(columnMetadataSqlType) && VARCHAR2_REGEX.matches(columnType) -> true
                     else -> {
                         // H2 maps NUMBER to NUMERIC
-                        val numberRegex = Regex("NUMBER(?:\\((\\d+)(?:,\\s?(\\d+))?\\))?")
-                        val numericRegex = Regex("NUMERIC(?:\\((\\d+)(?:,\\s?(\\d+))?\\))?")
-                        val numberMatch = numberRegex.find(columnType)
-                        val numericMatch = numericRegex.find(columnMetadataSqlType)
+                        val numberMatch = NUMBER_REGEX.find(columnType)
+                        val numericMatch = NUMERIC_REGEX.find(columnMetadataSqlType)
                         if (numberMatch != null && numericMatch != null) {
                             numberMatch.groupValues[1] == numericMatch.groupValues[1] // compare precision
                         } else {
@@ -456,11 +454,9 @@ open class H2Dialect : VendorDialect(dialectName, H2DataTypeProvider, H2Function
                     columnType.contains(" IDENTITY") ->
                         areEquivalentColumnTypes(columnMetadataSqlType, columnMetadataJdbcType, columnType.substringBefore(" IDENTITY"))
                     // H2 maps DATETIME2 to TIMESTAMP
-                    columnType.matches(Regex("DATETIME2(?:\\(\\d+\\))?")) &&
-                        columnMetadataSqlType.matches(Regex("TIMESTAMP(?:\\(\\d+\\))?")) -> true
+                    DATETIME2_REGEX.matches(columnType) && TIMESTAMP_REGEX.matches(columnMetadataSqlType) -> true
                     // H2 maps NVARCHAR to VARCHAR
-                    columnType.matches(Regex("NVARCHAR(?:\\((\\d+|MAX)\\))?")) &&
-                        columnMetadataSqlType.matches(Regex("VARCHAR(?:\\((\\d+|MAX)\\))?")) -> true
+                    NVARCHAR_REGEX.matches(columnType) && VARCHAR_REGEX.matches(columnMetadataSqlType) -> true
                     else -> false
                 }
             null, H2CompatibilityMode.MySQL, H2CompatibilityMode.MariaDB ->
@@ -469,8 +465,7 @@ open class H2Dialect : VendorDialect(dialectName, H2DataTypeProvider, H2Function
                     columnType.contains(" AUTO_INCREMENT") ->
                         areEquivalentColumnTypes(columnMetadataSqlType, columnMetadataJdbcType, columnType.substringBefore(" AUTO_INCREMENT"))
                     // H2 maps DATETIME to TIMESTAMP
-                    columnType.matches(Regex("DATETIME(?:\\(\\d+\\))?")) &&
-                        columnMetadataSqlType.matches(Regex("TIMESTAMP(?:\\(\\d+\\))?")) -> true
+                    DATETIME_REGEX.matches(columnType) && TIMESTAMP_REGEX.matches(columnMetadataSqlType) -> true
                     else -> false
                 }
         }
@@ -481,7 +476,7 @@ open class H2Dialect : VendorDialect(dialectName, H2DataTypeProvider, H2Function
         val tableName = currentTransaction().identity(column.table)
         // H2 only supports comments in MySQL/MariaDB compatibility mode
         return if (h2Mode == H2CompatibilityMode.MySQL || h2Mode == H2CompatibilityMode.MariaDB) {
-            val columnDef = column.descriptionDdl(modify = true)
+            val columnDef = column.withComment(comment).descriptionDdl(modify = true)
             listOf("ALTER TABLE $tableName ALTER COLUMN $columnDef")
         } else {
             if (comment != null) {
@@ -491,7 +486,17 @@ open class H2Dialect : VendorDialect(dialectName, H2DataTypeProvider, H2Function
         }
     }
 
-    companion object : DialectNameProvider("H2")
+    companion object : DialectNameProvider("H2") {
+        internal val VARCHAR_REGEX = Regex("VARCHAR(?:\\((?:MAX|\\d+)\\))?")
+        internal val VARBINARY_REGEX = Regex("VARBINARY(?:\\((?:MAX|\\d+)\\))?")
+        internal val VARCHAR2_REGEX = Regex("VARCHAR2(?:\\((?:MAX|\\d+)(?:\\s+CHAR)?\\))?")
+        internal val NUMBER_REGEX = Regex("NUMBER(?:\\((\\d+)(?:,\\s?(\\d+))?\\))?")
+        internal val NUMERIC_REGEX = Regex("NUMERIC(?:\\((\\d+)(?:,\\s?(\\d+))?\\))?")
+        internal val DATETIME2_REGEX = Regex("DATETIME2(?:\\(\\d+\\))?")
+        internal val DATETIME_REGEX = Regex("DATETIME(?:\\(\\d+\\))?")
+        internal val TIMESTAMP_REGEX = Regex("TIMESTAMP(?:\\(\\d+\\))?")
+        internal val NVARCHAR_REGEX = Regex("NVARCHAR(?:\\((\\d+|MAX)\\))?")
+    }
 }
 
 /** The current H2 database compatibility mode or `null` if the current database is not H2. */

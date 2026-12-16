@@ -69,7 +69,7 @@ object PiFunction : CustomFunction<BigDecimal>(
 )
 
 /**
- * Convert a radian value into degrees:
+ * Converts a degree value into radians.
  */
 class RadiansFunction<T : Number?>(expression: ExpressionWithColumnType<T>) : CustomFunction<BigDecimal?>(
     functionName = "RADIANS",

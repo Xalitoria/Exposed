@@ -26,8 +26,10 @@ class Encryptor(
     },
     /** Convert the expected input byte length into the maximum raw ciphertext byte length to be stored. */
     val maxByteLengthFn: (Int) -> Int = { inputByteSize ->
-        val base64Len = ((inputByteSize + 2) / 3) * 4
-        maxColLengthFn(base64Len)
+        require(inputByteSize >= 0) { "inputByteSize must be >= 0, got $inputByteSize" }
+        val base64Len = ((inputByteSize.toLong() + 2L) / 3L) * 4L
+        require(base64Len <= Int.MAX_VALUE) { "Encoded byte length overflows Int for inputByteSize=$inputByteSize" }
+        maxColLengthFn(base64Len.toInt())
     }
 ) {
     /** Returns an encrypted string using [encryptFn]. */

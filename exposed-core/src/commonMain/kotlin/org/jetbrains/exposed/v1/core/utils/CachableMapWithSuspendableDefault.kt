@@ -14,6 +14,12 @@ class CachableMapWithSuspendableDefault<K : Any, V : Any>(
     val default: suspend (K) -> V
 ) : CacheWithSuspendableDefault<K, V> {
     override suspend fun get(key: K): V {
-        return map.getOrPut(key) { default(key) }
+        map[key]?.let { return it }
+        val computed = default(key)
+        return if (map is ConcurrentMap<K, V>) {
+            map.putIfAbsent(key, computed) ?: computed
+        } else {
+            map[key] ?: computed.also { map[key] = it }
+        }
     }
 }

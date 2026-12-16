@@ -1,42 +1,36 @@
-
 #### Description
 
-**Summary of the change**: Provide a concise summary of this PR. Describe the changes made in a single sentence or short paragraph.
+**Summary of the change**: Provide a concise summary of this PR.
 
 **Detailed description**:
-- **Why**: Explain the reasons behind the changes. Why were they necessary?
-- **What**: Detail what changes have been made in the PR.
-- **How**: Describe how the changes were implemented, including any key aspects of the code modified or new features added.
+- **Why**: Explain why the changes are necessary.
+- **What**: Detail what changed.
+- **How**: Describe key implementation details.
 
 ---
 
 #### Type of Change
 
-Please mark the relevant options with an "X":
 - [ ] Bug fix
 - [ ] New feature
+- [ ] Security / input sanitization
+- [ ] Performance
 - [ ] Documentation update
+- [ ] Breaking change
 
-Updates/remove existing public API methods:
-- [ ] Is breaking change
-
-Affected databases:
-- [ ] MariaDB
-- [ ] Mysql5
-- [ ] Mysql8
-- [ ] Oracle
-- [ ] Postgres
-- [ ] Redshift
-- [ ] SqlServer
-- [ ] H2
+Affected targets / backends:
+- [ ] `jvm`
+- [ ] Native (`linuxX64`, `linuxArm64`, `macosArm64`, `ios*`, `mingwX64`)
+- [ ] `js` (Node.js)
+- [ ] `wasmJs` / `wasmWasi`
 - [ ] SQLite
+- [ ] PostgreSQL
 
 #### Checklist
 
-- [ ] Unit tests are in place
-- [ ] The build is green (including the Detekt check)
-- [ ] All public methods affected by my PR has up to date API docs
-- [ ] Documentation for my change is up to date
+- [ ] Unit/regression tests added and passing
+- [ ] Zero JVM-only imports added in non-JVM source sets
+- [ ] Public API KDocs and README updated if applicable
 
 ---
 

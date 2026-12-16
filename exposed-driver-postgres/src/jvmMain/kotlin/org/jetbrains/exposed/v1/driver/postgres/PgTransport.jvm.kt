@@ -3,6 +3,7 @@ package org.jetbrains.exposed.v1.driver.postgres
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
+import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.EOFException
 import java.io.InputStream
@@ -19,11 +20,20 @@ import javax.net.ssl.X509TrustManager
 import kotlin.concurrent.atomics.AtomicBoolean
 
 private class JvmSocketPgTransport(
-    private val socket: Socket
+    private val socket: Socket,
+    private val options: PgConnectOptions
 ) : PgTransport {
-    private val input: InputStream = socket.getInputStream()
+    private val rawInput: InputStream = socket.getInputStream()
+    @Volatile
+    private var input: InputStream = rawInput
     private val output: BufferedOutputStream = BufferedOutputStream(socket.getOutputStream(), 8192)
     private val closed = AtomicBoolean(false)
+
+    override fun enableReadBuffering() {
+        if (input === rawInput) {
+            input = BufferedInputStream(rawInput, 8192)
+        }
+    }
 
     override suspend fun write(bytes: ByteArray) = withContext(Dispatchers.IO) {
         check(!closed.load()) { "PostgreSQL transport is closed" }
@@ -38,10 +48,11 @@ private class JvmSocketPgTransport(
     override suspend fun readExact(count: Int): ByteArray = withContext(Dispatchers.IO) {
         check(!closed.load()) { "PostgreSQL transport is closed" }
         if (count == 0) return@withContext ByteArray(0)
+        val stream = input
         val buf = ByteArray(count)
         var offset = 0
         while (offset < count) {
-            val read = input.read(buf, offset, count - offset)
+            val read = stream.read(buf, offset, count - offset)
             if (read < 0) {
                 throw EOFException("Unexpected EOF from PostgreSQL server (expected $count bytes, got $offset)")
             }
@@ -54,22 +65,40 @@ private class JvmSocketPgTransport(
         check(!closed.load()) { "PostgreSQL transport is closed" }
         output.flush()
         // Guard against STARTTLS plaintext injection (CVE-2021-23222)
-        if (input.available() > 0) {
+        if (input.available() > 0 || rawInput.available() > 0) {
             throw PgProtocolException("Unexpected buffered plaintext data received before PostgreSQL TLS handshake")
         }
-        val sslFactory = createSslSocketFactory(sslMode)
+        val sslFactory = getSslSocketFactory(sslMode)
         val sslSocket = sslFactory.createSocket(socket, host, socket.port, true) as SSLSocket
         try {
+            val allowedProtocols = sslSocket.supportedProtocols
+                .filter { it == "TLSv1.3" || it == "TLSv1.2" }
+                .toTypedArray()
+            if (allowedProtocols.isNotEmpty()) {
+                sslSocket.enabledProtocols = allowedProtocols
+            }
             val sslParams = sslSocket.sslParameters
-            if (!isIpAddressLiteral(host)) {
+            if (!isIpAddressLiteral(host) && isValidSniHostname(host)) {
                 sslParams.serverNames = listOf(SNIHostName(host))
             }
             sslParams.endpointIdentificationAlgorithm = if (sslMode == PgSslMode.VERIFY_FULL) "HTTPS" else null
             sslSocket.sslParameters = sslParams
+            val handshakeTimeout = if (options.connectTimeoutMs > 0L) {
+                options.connectTimeoutMs.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+            } else {
+                0
+            }
+            val readTimeout = if (options.socketTimeoutMs > 0L) {
+                options.socketTimeoutMs.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+            } else {
+                0
+            }
+            sslSocket.soTimeout = handshakeTimeout
             sslSocket.startHandshake()
+            sslSocket.soTimeout = readTimeout
             // Ownership of underlying socket transferred to sslSocket
             closed.store(true)
-            JvmSocketPgTransport(sslSocket)
+            JvmSocketPgTransport(sslSocket, options)
         } catch (t: Throwable) {
             runCatching { sslSocket.close() }
             closed.store(true)
@@ -80,29 +109,38 @@ private class JvmSocketPgTransport(
     override suspend fun close() {
         if (!closed.compareAndSet(false, true)) return
         withContext(NonCancellable + Dispatchers.IO) {
-            runCatching { output.flush() }
+            // Do not call output.flush() here: it could race with a concurrent write() on BufferedOutputStream.
             runCatching { socket.close() }
         }
     }
 
     private companion object {
-        private fun createSslSocketFactory(sslMode: PgSslMode): SSLSocketFactory = when (sslMode) {
-            PgSslMode.PREFER, PgSslMode.REQUIRE -> {
-                val trustAll = arrayOf<TrustManager>(
-                    object : X509TrustManager {
-                        override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
-                        override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
-                        override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
-                    }
-                )
-                SSLContext.getInstance("TLS").apply {
-                    init(null, trustAll, SecureRandom())
-                }.socketFactory
-            }
-            PgSslMode.VERIFY_CA, PgSslMode.VERIFY_FULL -> {
-                SSLSocketFactory.getDefault() as SSLSocketFactory
-            }
+        private val SNI_HOSTNAME_REGEX = Regex("^[A-Za-z0-9-]+(\\.[A-Za-z0-9-]+)*$")
+
+        private val trustAllSocketFactory: SSLSocketFactory by lazy {
+            val trustAll = arrayOf<TrustManager>(
+                object : X509TrustManager {
+                    override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
+                    override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
+                    override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+                }
+            )
+            SSLContext.getInstance("TLS").apply {
+                init(null, trustAll, SecureRandom())
+            }.socketFactory
+        }
+
+        private fun getSslSocketFactory(sslMode: PgSslMode): SSLSocketFactory = when (sslMode) {
+            PgSslMode.PREFER, PgSslMode.REQUIRE -> trustAllSocketFactory
+            PgSslMode.VERIFY_CA, PgSslMode.VERIFY_FULL -> SSLSocketFactory.getDefault() as SSLSocketFactory
             PgSslMode.DISABLE -> error("upgradeToTls called with sslMode=DISABLE")
+        }
+
+        private fun isValidSniHostname(host: String): Boolean {
+            if (host.isEmpty() || host.length > 253 || !SNI_HOSTNAME_REGEX.matches(host)) return false
+            return host.split('.').all { label ->
+                label.length in 1..63 && !label.startsWith('-') && !label.endsWith('-')
+            }
         }
 
         private fun isIpAddressLiteral(host: String): Boolean {
@@ -127,7 +165,7 @@ actual fun defaultPgTransportFactory(): PgTransportFactory = object : PgTranspor
                 }
                 val connectTimeout = options.connectTimeoutMs.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
                 socket.connect(InetSocketAddress(host, port), connectTimeout)
-                JvmSocketPgTransport(socket)
+                JvmSocketPgTransport(socket, options)
             } catch (t: Throwable) {
                 runCatching { socket.close() }
                 throw t

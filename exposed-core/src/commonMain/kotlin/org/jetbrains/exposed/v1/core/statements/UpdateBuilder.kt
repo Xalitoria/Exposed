@@ -39,8 +39,8 @@ abstract class UpdateBuilder<out T>(type: StatementType, targets: List<Table>) :
             "Trying to set null to not nullable column $column"
         }
 
-        if (column.isEntityIdentifier() && (value as EntityID<*>).value is CompositeID) {
-            (value.value as CompositeID).setComponentValues()
+        if (column.isEntityIdentifier() && (value as? EntityID<*>)?.value is CompositeID) {
+            ((value as EntityID<*>).value as CompositeID).setComponentValues()
         } else {
             column.columnType.validateValueBeforeUpdate(value)
             @OptIn(InternalApi::class)

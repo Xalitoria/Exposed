@@ -209,6 +209,9 @@ abstract class AbstractQuery<T : AbstractQuery<T>>(
     }
 
     private fun validateCommentContent(content: String) {
+        require('\u0000' !in content) {
+            "SQL comment content cannot contain NUL characters"
+        }
         require(!content.contains("/*") && !content.contains("*/")) {
             "SQL comment content cannot contain '/*' or '*/' as these sequences break out of the block comment wrapper: \"$content\""
         }

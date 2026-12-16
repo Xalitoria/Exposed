@@ -88,7 +88,7 @@ actual class ConcurrentDeque<T : Any> actual constructor() : Iterable<T> {
     actual fun remove(element: T): Boolean = deque.remove(element)
     actual operator fun contains(element: T): Boolean = deque.contains(element)
     actual fun clear() = deque.clear()
-    override fun iterator(): Iterator<T> = deque.toList().iterator()
+    actual override fun iterator(): Iterator<T> = deque.toList().iterator()
 }
 
 @InternalApi

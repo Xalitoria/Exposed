@@ -208,6 +208,18 @@ class ResultRow private constructor(
             return columnTypes
         }
 
+        /**
+         * Creates a [ResultRow] from a pre-populated [data] array, reusing [fieldIndex] and [columnTypes]
+         * without allocating intermediate maps.
+         * @suppress
+         */
+        @InternalApi
+        fun createFromValues(
+            fieldIndex: Map<Expression<*>, Int>,
+            data: Array<Any?>,
+            columnTypes: Array<IColumnType<*>?> = columnTypesOf(fieldIndex)
+        ): ResultRow = ResultRow(fieldIndex, data, columnTypes)
+
         /** Creates a [ResultRow] using the expressions and values provided by [data]. */
         fun createAndFillValues(data: Map<Expression<*>, Any?>): ResultRow {
             val fieldIndex = HashMap<Expression<*>, Int>(data.size)

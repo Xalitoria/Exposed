@@ -11,7 +11,13 @@ import org.jetbrains.exposed.v1.core.vendors.DatabaseDialect
 /**
  * Pure Kotlin Multiplatform savepoint handle.
  */
-class DriverSavepoint(name: String) : ExposedSavepoint(name)
+class DriverSavepoint(name: String) : ExposedSavepoint(name) {
+    init {
+        require(name.isNotEmpty() && '\u0000' !in name) {
+            "Savepoint name must be non-empty and must not contain NUL"
+        }
+    }
+}
 
 /**
  * Pure Kotlin Multiplatform SQL result stream.
@@ -104,8 +110,10 @@ interface SqlConnection {
 /**
  * Pure Kotlin Multiplatform database driver SPI.
  *
- * Implementations provide native, wire-protocol, or host-bridged SQL execution across JVM,
- * Native, JS, WasmJS, and WasmWasi without relying on JDBC or R2DBC.
+ * The SPI itself has zero dependency on JDBC or R2DBC, enabling portable database code across JVM,
+ * Native, JS, WasmJS, and WasmWasi. Platform implementations provide native, wire-protocol, or
+ * host-bridged execution, and may wrap platform drivers internally (for example, `SqliteDriver` on
+ * JVM delegates to `org.xerial:sqlite-jdbc`).
  */
 interface SqlDriver {
     /** Connection URL or identifier. */

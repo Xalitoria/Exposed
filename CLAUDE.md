@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-This file provides guidance for working with `Xalitoria/Exposed` (Maven group `com.xalitoria.exposed`), a pure Kotlin Multiplatform (KMP) fork of JetBrains Exposed.
+This file provides guidance for working with `Xalitoria/Exposed` (branch `kmp`, Maven group `com.xalitoria.exposed`; Kotlin packages remain `org.jetbrains.exposed.v1.*`), a pure Kotlin Multiplatform (KMP) fork of JetBrains Exposed.
 
 ## Architecture Overview
 
@@ -27,6 +27,8 @@ There is **zero reliance on the JVM** (`java.*`, `javax.*`, JDBC, R2DBC, SLF4J, 
 - **`exposed-bom`** & **`exposed-version-catalog`**: Dependency alignment and Gradle catalog (both configured with Maven Central POM metadata and PGP signing).
 
 ## Common Commands
+
+Prerequisites on Linux: JDK 21 (compiling to JVM 17 via `-Xjdk-release=17`) and `libsqlite3-dev` for `:linuxX64Test` cinterop. (`wasmJsNodeTest`/`wasmWasiNodeTest` are omitted for the 6 modules whose tests execute against SQLite, which requires a host `SqliteHostBridge` on Wasm; those targets are still cross-compiled.)
 
 ```bash
 # Run core, driver, and postgres tests across all 5 runtime targets

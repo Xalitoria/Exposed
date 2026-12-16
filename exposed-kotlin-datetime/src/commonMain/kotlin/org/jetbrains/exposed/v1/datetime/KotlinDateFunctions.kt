@@ -32,27 +32,35 @@ internal class DateInternal<R : LocalDate?>(
     }
 }
 
+/** Returns an SQL function extracting the [LocalDate] component from [expr]. */
 @JvmName("LocalDateDateFunction")
-fun Date(expr: Expression<LocalDate>): Function<LocalDate> = DateInternal(expr, KotlinLocalDateColumnType.INSTANCE)
+fun Date(expr: Expression<LocalDate>): Function<LocalDate> = DateInternal(expr, KotlinLocalDateColumnType.INSTANCE.clone())
 
+/** Returns an SQL function extracting the nullable [LocalDate] component from [expr]. */
 @JvmName("NullableLocalDateDateFunction")
 fun Date(expr: Expression<LocalDate?>): Function<LocalDate?> = DateInternal(expr, nullableDateColumnType())
 
+/** Returns an SQL function extracting the [LocalDate] component from [expr]. */
 @JvmName("LocalDateTimeDateFunction")
-fun Date(expr: Expression<LocalDateTime>): Function<LocalDate> = DateInternal(expr, KotlinLocalDateColumnType.INSTANCE)
+fun Date(expr: Expression<LocalDateTime>): Function<LocalDate> = DateInternal(expr, KotlinLocalDateColumnType.INSTANCE.clone())
 
+/** Returns an SQL function extracting the nullable [LocalDate] component from [expr]. */
 @JvmName("NullableLocalDateTimeDateFunction")
 fun Date(expr: Expression<LocalDateTime?>): Function<LocalDate?> = DateInternal(expr, nullableDateColumnType())
 
+/** Returns an SQL function extracting the [LocalDate] component from [expr]. */
 @JvmName("InstantDateFunction")
-fun Date(expr: Expression<Instant>): Function<LocalDate> = DateInternal(expr, KotlinLocalDateColumnType.INSTANCE)
+fun Date(expr: Expression<Instant>): Function<LocalDate> = DateInternal(expr, KotlinLocalDateColumnType.INSTANCE.clone())
 
+/** Returns an SQL function extracting the nullable [LocalDate] component from [expr]. */
 @JvmName("NullableInstantDateFunction")
 fun Date(expr: Expression<Instant?>): Function<LocalDate?> = DateInternal(expr, nullableDateColumnType())
 
+/** Returns an SQL function extracting the [LocalDate] component from [expr]. */
 @JvmName("OffsetDateTimeDateFunction")
-fun Date(expr: Expression<OffsetDateTime>): Function<LocalDate> = DateInternal(expr, KotlinLocalDateColumnType.INSTANCE)
+fun Date(expr: Expression<OffsetDateTime>): Function<LocalDate> = DateInternal(expr, KotlinLocalDateColumnType.INSTANCE.clone())
 
+/** Returns an SQL function extracting the nullable [LocalDate] component from [expr]. */
 @JvmName("NullableOffsetDateTimeDateFunction")
 fun Date(expr: Expression<OffsetDateTime?>): Function<LocalDate?> = DateInternal(expr, nullableDateColumnType())
 
@@ -71,30 +79,49 @@ internal class TimeInternal<R : LocalTime?>(
     }
 }
 
+/**
+ * Returns an SQL function extracting the [LocalTime] component from [expr].
+ *
+ * **Warning:** [LocalDate] has no time component; this fails on PostgreSQL and SQLite.
+ */
+@Deprecated("Extracting time from date-only LocalDate fails on PostgreSQL and SQLite; use LocalDateTime, Instant, OffsetDateTime, or LocalTime.")
 @JvmName("LocalDateTimeFunction")
-fun Time(expr: Expression<LocalDate>): Function<LocalTime> = TimeInternal(expr, KotlinLocalTimeColumnType.INSTANCE)
+fun Time(expr: Expression<LocalDate>): Function<LocalTime> = TimeInternal(expr, KotlinLocalTimeColumnType.INSTANCE.clone())
 
+/**
+ * Returns an SQL function extracting the nullable [LocalTime] component from [expr].
+ *
+ * **Warning:** [LocalDate] has no time component; this fails on PostgreSQL and SQLite.
+ */
+@Deprecated("Extracting time from date-only LocalDate fails on PostgreSQL and SQLite; use LocalDateTime, Instant, OffsetDateTime, or LocalTime.")
 @JvmName("NullableLocalDateTimeFunction")
 fun Time(expr: Expression<LocalDate?>): Function<LocalTime?> = TimeInternal(expr, nullableTimeColumnType())
 
+/** Returns an SQL function extracting the [LocalTime] component from [expr]. */
 @JvmName("LocalDateTimeTimeFunction")
-fun Time(expr: Expression<LocalDateTime>): Function<LocalTime> = TimeInternal(expr, KotlinLocalTimeColumnType.INSTANCE)
+fun Time(expr: Expression<LocalDateTime>): Function<LocalTime> = TimeInternal(expr, KotlinLocalTimeColumnType.INSTANCE.clone())
 
+/** Returns an SQL function extracting the nullable [LocalTime] component from [expr]. */
 @JvmName("NullableLocalDateTimeTimeFunction")
 fun Time(expr: Expression<LocalDateTime?>): Function<LocalTime?> = TimeInternal(expr, nullableTimeColumnType())
 
+/** Returns an SQL function extracting the [LocalTime] component from [expr]. */
 @JvmName("InstantTimeFunction")
-fun Time(expr: Expression<Instant>): Function<LocalTime> = TimeInternal(expr, KotlinLocalTimeColumnType.INSTANCE)
+fun Time(expr: Expression<Instant>): Function<LocalTime> = TimeInternal(expr, KotlinLocalTimeColumnType.INSTANCE.clone())
 
+/** Returns an SQL function extracting the nullable [LocalTime] component from [expr]. */
 @JvmName("NullableInstantTimeFunction")
 fun Time(expr: Expression<Instant?>): Function<LocalTime?> = TimeInternal(expr, nullableTimeColumnType())
 
+/** Returns an SQL function extracting the [LocalTime] component from [expr]. */
 @JvmName("OffsetDateTimeTimeFunction")
-fun Time(expr: Expression<OffsetDateTime>): Function<LocalTime> = TimeInternal(expr, KotlinLocalTimeColumnType.INSTANCE)
+fun Time(expr: Expression<OffsetDateTime>): Function<LocalTime> = TimeInternal(expr, KotlinLocalTimeColumnType.INSTANCE.clone())
 
+/** Returns an SQL function extracting the nullable [LocalTime] component from [expr]. */
 @JvmName("NullableOffsetDateTimeTimeFunction")
 fun Time(expr: Expression<OffsetDateTime?>): Function<LocalTime?> = TimeInternal(expr, nullableTimeColumnType())
 
+/** Base SQL function representing the current database timestamp (`CURRENT_TIMESTAMP`). */
 sealed class CurrentTimestampBase<T>(columnType: IColumnType<T & Any>) : Function<T>(columnType) {
     override fun toQueryBuilder(queryBuilder: QueryBuilder) = queryBuilder {
         +when {
@@ -104,7 +131,11 @@ sealed class CurrentTimestampBase<T>(columnType: IColumnType<T & Any>) : Functio
     }
 }
 
-object CurrentDateTime : CurrentTimestampBase<LocalDateTime>(KotlinLocalDateTimeColumnType.INSTANCE) {
+/** SQL expression representing the current date and time without time zone (`LOCALTIMESTAMP` on PostgreSQL). */
+object CurrentDateTime : CurrentTimestampBase<LocalDateTime>(KotlinLocalDateTimeColumnType.INSTANCE.clone()) {
+    override val columnType: IColumnType<LocalDateTime>
+        get() = KotlinLocalDateTimeColumnType.INSTANCE.clone()
+
     override fun toQueryBuilder(queryBuilder: QueryBuilder) = queryBuilder {
         +when {
             currentDialect is PostgreSQLDialect -> "LOCALTIMESTAMP"
@@ -114,21 +145,34 @@ object CurrentDateTime : CurrentTimestampBase<LocalDateTime>(KotlinLocalDateTime
     }
 }
 
-object CurrentTimestamp : CurrentTimestampBase<Instant>(KotlinInstantColumnType.INSTANCE)
-object CurrentTimestampWithTimeZone : CurrentTimestampBase<OffsetDateTime>(KotlinOffsetDateTimeColumnType.INSTANCE)
+/** SQL expression representing the current instant (`CURRENT_TIMESTAMP`). */
+object CurrentTimestamp : CurrentTimestampBase<Instant>(KotlinInstantColumnType.INSTANCE.clone()) {
+    override val columnType: IColumnType<Instant>
+        get() = KotlinInstantColumnType.INSTANCE.clone()
+}
 
-object CurrentDate : Function<LocalDate>(KotlinLocalDateColumnType.INSTANCE) {
+/** SQL expression representing the current timestamp with UTC offset (`CURRENT_TIMESTAMP`). */
+object CurrentTimestampWithTimeZone : CurrentTimestampBase<OffsetDateTime>(KotlinOffsetDateTimeColumnType.INSTANCE.clone()) {
+    override val columnType: IColumnType<OffsetDateTime>
+        get() = KotlinOffsetDateTimeColumnType.INSTANCE.clone()
+}
+
+/** SQL expression representing the current database date (`CURRENT_DATE`, or `CAST(GETDATE() AS DATE)` on SQL Server). */
+object CurrentDate : Function<LocalDate>(KotlinLocalDateColumnType.INSTANCE.clone()) {
+    override val columnType: IColumnType<LocalDate>
+        get() = KotlinLocalDateColumnType.INSTANCE.clone()
+
     override fun toQueryBuilder(queryBuilder: QueryBuilder) = queryBuilder {
         +when (currentDialect) {
             is MariaDBDialect -> "curdate()"
             is MysqlDialect -> "CURRENT_DATE"
-            is SQLServerDialect -> "GETDATE()"
+            is SQLServerDialect -> "CAST(GETDATE() AS DATE)"
             else -> "CURRENT_DATE"
         }
     }
 }
 
-class YearInternal<R : Int?>(
+internal class YearInternal<R : Int?>(
     val expr: Expression<*>,
     columnType: IColumnType<R & Any>
 ) : Function<R>(columnType) {
@@ -142,6 +186,7 @@ class YearInternal<R : Int?>(
     }
 }
 
+/** Returns an SQL function extracting the year field from [expr]. */
 @JvmName("LocalDateYearFunction")
 fun Year(expr: Expression<LocalDate>): Function<Int> = YearInternal(expr, IntegerColumnType())
 
@@ -180,6 +225,7 @@ internal class MonthInternal<R : Int?>(
     }
 }
 
+/** Returns an SQL function extracting the month field (1–12) from [expr]. */
 @JvmName("LocalDateMonthFunction")
 fun Month(expr: Expression<LocalDate>): Function<Int> = MonthInternal(expr, IntegerColumnType())
 
@@ -218,6 +264,7 @@ internal class DayInternal<R : Int?>(
     }
 }
 
+/** Returns an SQL function extracting the day-of-month field (1–31) from [expr]. */
 @JvmName("LocalDateDayFunction")
 fun Day(expr: Expression<LocalDate>): Function<Int> = DayInternal(expr, IntegerColumnType())
 
@@ -256,15 +303,21 @@ internal class HourInternal<R : Int?>(
     }
 }
 
+/** Returns an SQL function extracting the hour field (0–23) from [expr]. */
 @JvmName("LocalTimeHourFunction")
 fun Hour(expr: Expression<LocalTime>): Function<Int> = HourInternal(expr, IntegerColumnType())
 
+/** Returns an SQL function extracting the nullable hour field (0–23) from [expr]. */
 @JvmName("NullableLocalTimeHourFunction")
 fun Hour(expr: Expression<LocalTime?>): Function<Int?> = HourInternal(expr, nullableIntColumnType())
 
+/** **Warning:** [LocalDate] has no time component; extracting hour fails on PostgreSQL and SQLite. */
+@Deprecated("Extracting hour from date-only LocalDate fails on PostgreSQL and SQLite; use LocalDateTime, Instant, OffsetDateTime, or LocalTime.")
 @JvmName("LocalDateHourFunction")
 fun Hour(expr: Expression<LocalDate>): Function<Int> = HourInternal(expr, IntegerColumnType())
 
+/** **Warning:** [LocalDate] has no time component; extracting hour fails on PostgreSQL and SQLite. */
+@Deprecated("Extracting hour from date-only LocalDate fails on PostgreSQL and SQLite; use LocalDateTime, Instant, OffsetDateTime, or LocalTime.")
 @JvmName("NullableLocalDateHourFunction")
 fun Hour(expr: Expression<LocalDate?>): Function<Int?> = HourInternal(expr, nullableIntColumnType())
 
@@ -300,15 +353,21 @@ internal class MinuteInternal<R : Int?>(
     }
 }
 
+/** Returns an SQL function extracting the minute field (0–59) from [expr]. */
 @JvmName("LocalTimeMinuteFunction")
 fun Minute(expr: Expression<LocalTime>): Function<Int> = MinuteInternal(expr, IntegerColumnType())
 
+/** Returns an SQL function extracting the nullable minute field (0–59) from [expr]. */
 @JvmName("NullableLocalTimeMinuteFunction")
 fun Minute(expr: Expression<LocalTime?>): Function<Int?> = MinuteInternal(expr, nullableIntColumnType())
 
+/** **Warning:** [LocalDate] has no time component; extracting minute fails on PostgreSQL and SQLite. */
+@Deprecated("Extracting minute from date-only LocalDate fails on PostgreSQL and SQLite; use LocalDateTime, Instant, OffsetDateTime, or LocalTime.")
 @JvmName("LocalDateMinuteFunction")
 fun Minute(expr: Expression<LocalDate>): Function<Int> = MinuteInternal(expr, IntegerColumnType())
 
+/** **Warning:** [LocalDate] has no time component; extracting minute fails on PostgreSQL and SQLite. */
+@Deprecated("Extracting minute from date-only LocalDate fails on PostgreSQL and SQLite; use LocalDateTime, Instant, OffsetDateTime, or LocalTime.")
 @JvmName("NullableLocalDateMinuteFunction")
 fun Minute(expr: Expression<LocalDate?>): Function<Int?> = MinuteInternal(expr, nullableIntColumnType())
 
@@ -344,15 +403,21 @@ internal class SecondInternal<R : Int?>(
     }
 }
 
+/** Returns an SQL function extracting the second field (0–59) from [expr]. */
 @JvmName("LocalTimeSecondFunction")
 fun Second(expr: Expression<LocalTime>): Function<Int> = SecondInternal(expr, IntegerColumnType())
 
+/** Returns an SQL function extracting the nullable second field (0–59) from [expr]. */
 @JvmName("NullableLocalTimeSecondFunction")
 fun Second(expr: Expression<LocalTime?>): Function<Int?> = SecondInternal(expr, nullableIntColumnType())
 
+/** **Warning:** [LocalDate] has no time component; extracting second fails on PostgreSQL and SQLite. */
+@Deprecated("Extracting second from date-only LocalDate fails on PostgreSQL and SQLite; use LocalDateTime, Instant, OffsetDateTime, or LocalTime.")
 @JvmName("LocalDateSecondFunction")
 fun Second(expr: Expression<LocalDate>): Function<Int> = SecondInternal(expr, IntegerColumnType())
 
+/** **Warning:** [LocalDate] has no time component; extracting second fails on PostgreSQL and SQLite. */
+@Deprecated("Extracting second from date-only LocalDate fails on PostgreSQL and SQLite; use LocalDateTime, Instant, OffsetDateTime, or LocalTime.")
 @JvmName("NullableLocalDateSecondFunction")
 fun Second(expr: Expression<LocalDate?>): Function<Int?> = SecondInternal(expr, nullableIntColumnType())
 
@@ -400,9 +465,15 @@ fun Expression<OffsetDateTime>.date(): Function<LocalDate> = Date(this)
 @JvmName("NullableOffsetDateTimeDateExt")
 fun Expression<OffsetDateTime?>.date(): Function<LocalDate?> = Date(this)
 
+/** **Warning:** [LocalDate] has no time component; extracting time fails on PostgreSQL and SQLite. */
+@Suppress("DEPRECATION")
+@Deprecated("Extracting time from date-only LocalDate fails on PostgreSQL and SQLite; use LocalDateTime, Instant, OffsetDateTime, or LocalTime.")
 @JvmName("LocalDateTimeExt")
 fun Expression<LocalDate>.time(): Function<LocalTime> = Time(this)
 
+/** **Warning:** [LocalDate] has no time component; extracting time fails on PostgreSQL and SQLite. */
+@Suppress("DEPRECATION")
+@Deprecated("Extracting time from date-only LocalDate fails on PostgreSQL and SQLite; use LocalDateTime, Instant, OffsetDateTime, or LocalTime.")
 @JvmName("NullableLocalDateTimeExt")
 fun Expression<LocalDate?>.time(): Function<LocalTime?> = Time(this)
 
@@ -502,9 +573,15 @@ fun Expression<LocalTime>.hour(): Function<Int> = Hour(this)
 @JvmName("NullableLocalTimeHourExt")
 fun Expression<LocalTime?>.hour(): Function<Int?> = Hour(this)
 
+/** **Warning:** [LocalDate] has no time component; extracting hour fails on PostgreSQL and SQLite. */
+@Suppress("DEPRECATION")
+@Deprecated("Extracting hour from date-only LocalDate fails on PostgreSQL and SQLite; use LocalDateTime, Instant, OffsetDateTime, or LocalTime.")
 @JvmName("LocalDateHourExt")
 fun Expression<LocalDate>.hour(): Function<Int> = Hour(this)
 
+/** **Warning:** [LocalDate] has no time component; extracting hour fails on PostgreSQL and SQLite. */
+@Suppress("DEPRECATION")
+@Deprecated("Extracting hour from date-only LocalDate fails on PostgreSQL and SQLite; use LocalDateTime, Instant, OffsetDateTime, or LocalTime.")
 @JvmName("NullableLocalDateHourExt")
 fun Expression<LocalDate?>.hour(): Function<Int?> = Hour(this)
 
@@ -532,9 +609,15 @@ fun Expression<LocalTime>.minute(): Function<Int> = Minute(this)
 @JvmName("NullableLocalTimeMinuteExt")
 fun Expression<LocalTime?>.minute(): Function<Int?> = Minute(this)
 
+/** **Warning:** [LocalDate] has no time component; extracting minute fails on PostgreSQL and SQLite. */
+@Suppress("DEPRECATION")
+@Deprecated("Extracting minute from date-only LocalDate fails on PostgreSQL and SQLite; use LocalDateTime, Instant, OffsetDateTime, or LocalTime.")
 @JvmName("LocalDateMinuteExt")
 fun Expression<LocalDate>.minute(): Function<Int> = Minute(this)
 
+/** **Warning:** [LocalDate] has no time component; extracting minute fails on PostgreSQL and SQLite. */
+@Suppress("DEPRECATION")
+@Deprecated("Extracting minute from date-only LocalDate fails on PostgreSQL and SQLite; use LocalDateTime, Instant, OffsetDateTime, or LocalTime.")
 @JvmName("NullableLocalDateMinuteExt")
 fun Expression<LocalDate?>.minute(): Function<Int?> = Minute(this)
 
@@ -562,9 +645,15 @@ fun Expression<LocalTime>.second(): Function<Int> = Second(this)
 @JvmName("NullableLocalTimeSecondExt")
 fun Expression<LocalTime?>.second(): Function<Int?> = Second(this)
 
+/** **Warning:** [LocalDate] has no time component; extracting second fails on PostgreSQL and SQLite. */
+@Suppress("DEPRECATION")
+@Deprecated("Extracting second from date-only LocalDate fails on PostgreSQL and SQLite; use LocalDateTime, Instant, OffsetDateTime, or LocalTime.")
 @JvmName("LocalDateSecondExt")
 fun Expression<LocalDate>.second(): Function<Int> = Second(this)
 
+/** **Warning:** [LocalDate] has no time component; extracting second fails on PostgreSQL and SQLite. */
+@Suppress("DEPRECATION")
+@Deprecated("Extracting second from date-only LocalDate fails on PostgreSQL and SQLite; use LocalDateTime, Instant, OffsetDateTime, or LocalTime.")
 @JvmName("NullableLocalDateSecondExt")
 fun Expression<LocalDate?>.second(): Function<Int?> = Second(this)
 
@@ -588,39 +677,99 @@ fun Expression<OffsetDateTime?>.second(): Function<Int?> = Second(this)
 
 // Query Parameters & Literals
 
-fun dateParam(value: LocalDate): Expression<LocalDate> = QueryParameter(value, KotlinLocalDateColumnType.INSTANCE)
-fun timeParam(value: LocalTime): Expression<LocalTime> = QueryParameter(value, KotlinLocalTimeColumnType.INSTANCE)
-fun dateTimeParam(value: LocalDateTime): Expression<LocalDateTime> = QueryParameter(value, KotlinLocalDateTimeColumnType.INSTANCE)
-fun timestampParam(value: Instant): Expression<Instant> = QueryParameter(value, KotlinInstantColumnType.INSTANCE)
+/** Returns a bound SQL query parameter for a [LocalDate] [value]. */
+fun dateParam(value: LocalDate): Expression<LocalDate> = QueryParameter(value, KotlinLocalDateColumnType.INSTANCE.clone())
+
+/** Returns a bound SQL query parameter for a [LocalTime] [value]. */
+fun timeParam(value: LocalTime): Expression<LocalTime> = QueryParameter(value, KotlinLocalTimeColumnType.INSTANCE.clone())
+
+/** Returns a bound SQL query parameter for a [LocalDateTime] [value]. */
+fun dateTimeParam(value: LocalDateTime): Expression<LocalDateTime> =
+    QueryParameter(value, KotlinLocalDateTimeColumnType.INSTANCE.clone())
+
+/** Returns a bound SQL query parameter for an [Instant] [value]. */
+fun timestampParam(value: Instant): Expression<Instant> = QueryParameter(value, KotlinInstantColumnType.INSTANCE.clone())
+
+/** Returns a bound SQL query parameter for an [OffsetDateTime] [value]. */
 fun timestampWithTimeZoneParam(value: OffsetDateTime): Expression<OffsetDateTime> =
-    QueryParameter(value, KotlinOffsetDateTimeColumnType.INSTANCE)
-fun durationParam(value: Duration): Expression<Duration> = QueryParameter(value, KotlinDurationColumnType.INSTANCE)
+    QueryParameter(value, KotlinOffsetDateTimeColumnType.INSTANCE.clone())
 
-fun dateLiteral(value: LocalDate): LiteralOp<LocalDate> = LiteralOp(KotlinLocalDateColumnType.INSTANCE, value)
-fun timeLiteral(value: LocalTime): LiteralOp<LocalTime> = LiteralOp(KotlinLocalTimeColumnType.INSTANCE, value)
-fun dateTimeLiteral(value: LocalDateTime): LiteralOp<LocalDateTime> = LiteralOp(KotlinLocalDateTimeColumnType.INSTANCE, value)
-fun timestampLiteral(value: Instant): LiteralOp<Instant> = LiteralOp(KotlinInstantColumnType.INSTANCE, value)
+/** Returns a bound SQL query parameter for a [Duration] [value]. */
+fun durationParam(value: Duration): Expression<Duration> = QueryParameter(value, KotlinDurationColumnType.INSTANCE.clone())
+
+/** Returns an SQL literal expression for a [LocalDate] [value]. */
+fun dateLiteral(value: LocalDate): LiteralOp<LocalDate> = LiteralOp(KotlinLocalDateColumnType.INSTANCE.clone(), value)
+
+/** Returns an SQL literal expression for a [LocalTime] [value]. */
+fun timeLiteral(value: LocalTime): LiteralOp<LocalTime> = LiteralOp(KotlinLocalTimeColumnType.INSTANCE.clone(), value)
+
+/** Returns an SQL literal expression for a [LocalDateTime] [value]. */
+fun dateTimeLiteral(value: LocalDateTime): LiteralOp<LocalDateTime> =
+    LiteralOp(KotlinLocalDateTimeColumnType.INSTANCE.clone(), value)
+
+/** Returns an SQL literal expression for an [Instant] [value]. */
+fun timestampLiteral(value: Instant): LiteralOp<Instant> = LiteralOp(KotlinInstantColumnType.INSTANCE.clone(), value)
+
+/** Returns an SQL literal expression for an [OffsetDateTime] [value]. */
 fun timestampWithTimeZoneLiteral(value: OffsetDateTime): LiteralOp<OffsetDateTime> =
-    LiteralOp(KotlinOffsetDateTimeColumnType.INSTANCE, value)
-fun durationLiteral(value: Duration): LiteralOp<Duration> = LiteralOp(KotlinDurationColumnType.INSTANCE, value)
+    LiteralOp(KotlinOffsetDateTimeColumnType.INSTANCE.clone(), value)
 
+/** Returns an SQL literal expression for a [Duration] [value]. */
+fun durationLiteral(value: Duration): LiteralOp<Duration> = LiteralOp(KotlinDurationColumnType.INSTANCE.clone(), value)
+
+/**
+ * Calls a custom SQL function returning a nullable [LocalDate].
+ *
+ * **Security warning:** [functionName] is validated by [CustomFunction] and interpolated directly into SQL without
+ * parameter binding. Never pass untrusted user input as [functionName].
+ */
 fun CustomDateFunction(functionName: String, vararg params: Expression<*>): CustomFunction<LocalDate?> =
     CustomFunction(functionName, KotlinLocalDateColumnType().apply { nullable = true }, *params)
 
+/**
+ * Calls a custom SQL function returning a nullable [LocalTime].
+ *
+ * **Security warning:** [functionName] is validated by [CustomFunction] and interpolated directly into SQL without
+ * parameter binding. Never pass untrusted user input as [functionName].
+ */
 fun CustomTimeFunction(functionName: String, vararg params: Expression<*>): CustomFunction<LocalTime?> =
     CustomFunction(functionName, KotlinLocalTimeColumnType().apply { nullable = true }, *params)
 
+/**
+ * Calls a custom SQL function returning a nullable [LocalDateTime].
+ *
+ * **Security warning:** [functionName] is validated by [CustomFunction] and interpolated directly into SQL without
+ * parameter binding. Never pass untrusted user input as [functionName].
+ */
 fun CustomDateTimeFunction(functionName: String, vararg params: Expression<*>): CustomFunction<LocalDateTime?> =
     CustomFunction(functionName, KotlinLocalDateTimeColumnType().apply { nullable = true }, *params)
 
+/**
+ * Calls a custom SQL function returning a nullable [Instant].
+ *
+ * **Security warning:** [functionName] is validated by [CustomFunction] and interpolated directly into SQL without
+ * parameter binding. Never pass untrusted user input as [functionName].
+ */
 fun CustomTimeStampFunction(functionName: String, vararg params: Expression<*>): CustomFunction<Instant?> =
     CustomFunction(functionName, KotlinInstantColumnType().apply { nullable = true }, *params)
 
+/**
+ * Calls a custom SQL function returning a nullable [OffsetDateTime].
+ *
+ * **Security warning:** [functionName] is validated by [CustomFunction] and interpolated directly into SQL without
+ * parameter binding. Never pass untrusted user input as [functionName].
+ */
 fun CustomTimestampWithTimeZoneFunction(
     functionName: String,
     vararg params: Expression<*>
 ): CustomFunction<OffsetDateTime?> =
     CustomFunction(functionName, KotlinOffsetDateTimeColumnType().apply { nullable = true }, *params)
 
+/**
+ * Calls a custom SQL function returning a nullable [Duration].
+ *
+ * **Security warning:** [functionName] is validated by [CustomFunction] and interpolated directly into SQL without
+ * parameter binding. Never pass untrusted user input as [functionName].
+ */
 fun CustomDurationFunction(functionName: String, vararg params: Expression<*>): CustomFunction<Duration?> =
     CustomFunction(functionName, KotlinDurationColumnType().apply { nullable = true }, *params)

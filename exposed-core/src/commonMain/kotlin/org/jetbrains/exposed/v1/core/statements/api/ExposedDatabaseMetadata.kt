@@ -57,11 +57,11 @@ abstract class ExposedDatabaseMetadata(val database: String) {
             return true
         }
 
-        if (listOf(columnMetadataSqlType, columnType).all { it.matches(Regex("VARCHAR(?:\\((?:MAX|\\d+)\\))?")) }) {
+        if (H2Dialect.VARCHAR_REGEX.matches(columnMetadataSqlType) && H2Dialect.VARCHAR_REGEX.matches(columnType)) {
             return true
         }
 
-        if (listOf(columnMetadataSqlType, columnType).all { it.matches(Regex("VARBINARY(?:\\((?:MAX|\\d+)\\))?")) }) {
+        if (H2Dialect.VARBINARY_REGEX.matches(columnMetadataSqlType) && H2Dialect.VARBINARY_REGEX.matches(columnType)) {
             return true
         }
 
@@ -78,13 +78,11 @@ abstract class ExposedDatabaseMetadata(val database: String) {
                     columnType == "DATE" && columnMetadataSqlType == "TIMESTAMP(0)" -> true
                     // Unlike Oracle, H2 Oracle mode does not distinguish between VARCHAR2(4000) and VARCHAR2(4000 CHAR).
                     // It treats the length as a character count and does not enforce a separate byte limit.
-                    listOf(columnMetadataSqlType, columnType).all { it.matches(Regex("VARCHAR2(?:\\((?:MAX|\\d+)(?:\\s+CHAR)?\\))?")) } -> true
+                    H2Dialect.VARCHAR2_REGEX.matches(columnMetadataSqlType) && H2Dialect.VARCHAR2_REGEX.matches(columnType) -> true
                     else -> {
                         // H2 maps NUMBER to NUMERIC
-                        val numberRegex = Regex("NUMBER(?:\\((\\d+)(?:,\\s?(\\d+))?\\))?")
-                        val numericRegex = Regex("NUMERIC(?:\\((\\d+)(?:,\\s?(\\d+))?\\))?")
-                        val numberMatch = numberRegex.find(columnType)
-                        val numericMatch = numericRegex.find(columnMetadataSqlType)
+                        val numberMatch = H2Dialect.NUMBER_REGEX.find(columnType)
+                        val numericMatch = H2Dialect.NUMERIC_REGEX.find(columnMetadataSqlType)
                         if (numberMatch != null && numericMatch != null) {
                             numberMatch.groupValues[1] == numericMatch.groupValues[1] // compare precision
                         } else {
@@ -100,11 +98,9 @@ abstract class ExposedDatabaseMetadata(val database: String) {
                     columnType.contains(" IDENTITY") ->
                         areEquivalentColumnTypes(columnMetadataSqlType, columnMetadataJdbcType, columnType.substringBefore(" IDENTITY"))
                     // H2 maps DATETIME2 to TIMESTAMP
-                    columnType.matches(Regex("DATETIME2(?:\\(\\d+\\))?")) &&
-                        columnMetadataSqlType.matches(Regex("TIMESTAMP(?:\\(\\d+\\))?")) -> true
+                    H2Dialect.DATETIME2_REGEX.matches(columnType) && H2Dialect.TIMESTAMP_REGEX.matches(columnMetadataSqlType) -> true
                     // H2 maps NVARCHAR to VARCHAR
-                    columnType.matches(Regex("NVARCHAR(?:\\((\\d+|MAX)\\))?")) &&
-                        columnMetadataSqlType.matches(Regex("VARCHAR(?:\\((\\d+|MAX)\\))?")) -> true
+                    H2Dialect.NVARCHAR_REGEX.matches(columnType) && H2Dialect.VARCHAR_REGEX.matches(columnMetadataSqlType) -> true
                     else -> false
                 }
             null, H2CompatibilityMode.MySQL, H2CompatibilityMode.MariaDB ->
@@ -113,8 +109,7 @@ abstract class ExposedDatabaseMetadata(val database: String) {
                     columnType.contains(" AUTO_INCREMENT") ->
                         areEquivalentColumnTypes(columnMetadataSqlType, columnMetadataJdbcType, columnType.substringBefore(" AUTO_INCREMENT"))
                     // H2 maps DATETIME to TIMESTAMP
-                    columnType.matches(Regex("DATETIME(?:\\(\\d+\\))?")) &&
-                        columnMetadataSqlType.matches(Regex("TIMESTAMP(?:\\(\\d+\\))?")) -> true
+                    H2Dialect.DATETIME_REGEX.matches(columnType) && H2Dialect.TIMESTAMP_REGEX.matches(columnMetadataSqlType) -> true
                     else -> false
                 }
         }

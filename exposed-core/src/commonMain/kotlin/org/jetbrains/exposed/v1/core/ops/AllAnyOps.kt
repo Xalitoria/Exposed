@@ -1,6 +1,7 @@
 package org.jetbrains.exposed.v1.core.ops
 
 import org.jetbrains.exposed.v1.core.*
+import org.jetbrains.exposed.v1.core.transactions.currentTransaction
 
 /**
  * Represents an SQL operator that checks a value, based on the preceding comparison operator,
@@ -61,9 +62,10 @@ class AllAnyFromArrayOp<T : Any>(
  * **Note** This operation is only supported by MySQL, PostgreSQL, and H2 dialects.
  */
 class AllAnyFromTableOp<T>(isAny: Boolean, table: Table) : AllAnyFromBaseOp<T, Table>(isAny, table) {
+    @OptIn(InternalApi::class)
     override fun QueryBuilder.registerSubSearchArgument(subSearch: Table) {
         +"TABLE "
-        +subSearch.tableName
+        +currentTransaction().identity(subSearch)
     }
 }
 

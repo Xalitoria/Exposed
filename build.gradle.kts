@@ -9,6 +9,8 @@ allprojects {
     group = rootProject.group
     version = rootProject.version
 
+    // Keep mavenCentral() on each project because Kotlin Multiplatform registers project-level
+    // Node.js/Yarn distribution repositories under Gradle's default PREFER_PROJECT mode.
     repositories {
         mavenCentral()
     }
@@ -47,11 +49,15 @@ private fun preprocessPrivateGpgKey(key: String): String {
     val prefix = "-----BEGIN PGP PRIVATE KEY BLOCK-----"
     val suffix = "-----END PGP PRIVATE KEY BLOCK-----"
     if (normalized.startsWith(prefix) && normalized.endsWith(suffix)) {
-        val body = normalized
+        val inner = normalized
             .removePrefix(prefix)
             .removeSuffix(suffix)
             .trim()
-            .replace(" ", "\n")
+        require(!inner.contains(':')) {
+            "Single-line SIGNING_KEY contains ASCII-armor headers (':'). " +
+                "Provide a standard multi-line (or \\n-escaped) ASCII-armored PGP private key."
+        }
+        val body = inner.split(' ').filter { it.isNotEmpty() }.joinToString("\n")
         return "$prefix\n\n$body\n$suffix"
     }
     return normalized
