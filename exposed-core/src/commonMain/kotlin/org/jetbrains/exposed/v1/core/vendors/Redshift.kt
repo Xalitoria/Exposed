@@ -50,7 +50,10 @@ internal object RedshiftDataTypeProvider : DataTypeProvider() {
         throw UnsupportedByDialectException("Amazon Redshift does not support the VECTOR data type", currentDialect)
     }
 
-    override fun hexToDb(hexString: String): String = "FROM_HEX('$hexString')"
+    override fun hexToDb(hexString: String): String {
+        requireValidHexString(hexString)
+        return "FROM_HEX('$hexString')"
+    }
 }
 
 @OptIn(InternalApi::class)
@@ -336,14 +339,14 @@ open class RedshiftDialect : VendorDialect(dialectName, RedshiftDataTypeProvider
 
     override fun createDatabase(name: String): String {
         @OptIn(InternalApi::class)
-        return "CREATE DATABASE ${identifierManager.quoteIfNecessary(name.inProperCase())}"
+        return "CREATE DATABASE ${identifierManager.quoteSingleIdentifier(name.inProperCase())}"
     }
 
     override fun listDatabases(): String = "SELECT datname FROM pg_database"
 
     override fun dropDatabase(name: String): String {
         @OptIn(InternalApi::class)
-        return "DROP DATABASE ${identifierManager.quoteIfNecessary(name.inProperCase())}"
+        return "DROP DATABASE ${identifierManager.quoteSingleIdentifier(name.inProperCase())}"
     }
 
     override fun setSchema(schema: Schema): String = "SET search_path TO ${schema.identifier}"

@@ -36,12 +36,13 @@ actual class PlatformLock actual constructor() {
         try {
             memScoped {
                 val attr = alloc<pthread_mutexattr_t>()
-                check(pthread_mutexattr_init(attr.ptr) == 0) { "pthread_mutexattr_init failed" }
+                val attrInitRc = pthread_mutexattr_init(attr.ptr)
+                check(attrInitRc == 0) { "pthread_mutexattr_init failed (rc=$attrInitRc)" }
                 try {
-                    check(pthread_mutexattr_settype(attr.ptr, PTHREAD_MUTEX_RECURSIVE.convert()) == 0) {
-                        "pthread_mutexattr_settype failed"
-                    }
-                    check(pthread_mutex_init(m.ptr, attr.ptr) == 0) { "pthread_mutex_init failed" }
+                    val setTypeRc = pthread_mutexattr_settype(attr.ptr, PTHREAD_MUTEX_RECURSIVE.convert())
+                    check(setTypeRc == 0) { "pthread_mutexattr_settype failed (rc=$setTypeRc)" }
+                    val initRc = pthread_mutex_init(m.ptr, attr.ptr)
+                    check(initRc == 0) { "pthread_mutex_init failed (rc=$initRc)" }
                 } finally {
                     pthread_mutexattr_destroy(attr.ptr)
                 }
@@ -53,17 +54,25 @@ actual class PlatformLock actual constructor() {
     }
 
     @Suppress("unused")
-    private val cleaner = createCleaner(mutex) { m ->
-        pthread_mutex_destroy(m.ptr)
-        nativeHeap.free(m)
+    private val cleaner = try {
+        createCleaner(mutex) { m ->
+            pthread_mutex_destroy(m.ptr)
+            nativeHeap.free(m)
+        }
+    } catch (t: Throwable) {
+        pthread_mutex_destroy(mutex.ptr)
+        nativeHeap.free(mutex)
+        throw t
     }
 
     actual fun lock() {
-        check(pthread_mutex_lock(mutex.ptr) == 0) { "pthread_mutex_lock failed" }
+        val rc = pthread_mutex_lock(mutex.ptr)
+        check(rc == 0) { "pthread_mutex_lock failed (rc=$rc)" }
     }
 
     actual fun unlock() {
-        check(pthread_mutex_unlock(mutex.ptr) == 0) { "pthread_mutex_unlock failed" }
+        val rc = pthread_mutex_unlock(mutex.ptr)
+        check(rc == 0) { "pthread_mutex_unlock failed (rc=$rc)" }
     }
 }
 
@@ -71,8 +80,15 @@ actual class PlatformLock actual constructor() {
 actual fun secureRandomBytes(size: Int): ByteArray {
     require(size >= 0) { "size must be non-negative: $size" }
     if (size == 0) return ByteArray(0)
-    val fd = open("/dev/urandom", O_RDONLY or O_CLOEXEC)
-    check(fd >= 0) { "Failed to open /dev/urandom (errno=$errno)" }
+    var fd: Int
+    while (true) {
+        fd = open("/dev/urandom", O_RDONLY or O_CLOEXEC)
+        if (fd >= 0) break
+        val err = errno
+        if (err != EINTR) {
+            error("Failed to open /dev/urandom (errno=$err)")
+        }
+    }
     val out = ByteArray(size)
     try {
         out.usePinned { pinned ->
@@ -80,8 +96,9 @@ actual fun secureRandomBytes(size: Int): ByteArray {
             while (offset < size) {
                 val n = read(fd, pinned.addressOf(offset), (size - offset).convert()).toInt()
                 if (n < 0) {
-                    if (errno == EINTR) continue
-                    error("Failed to read from /dev/urandom (errno=$errno)")
+                    val err = errno
+                    if (err == EINTR) continue
+                    error("Failed to read from /dev/urandom (errno=$err)")
                 }
                 if (n == 0) error("Unexpected EOF reading /dev/urandom")
                 offset += n

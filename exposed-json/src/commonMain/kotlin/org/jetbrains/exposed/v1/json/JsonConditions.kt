@@ -66,7 +66,7 @@ fun ExpressionWithColumnType<*>.contains(candidate: Expression<*>, path: String?
  * It is bound as a query parameter, so it is treated as data and must be passed as is, without being escaped on the
  * client side.
  */
-fun <T> ExpressionWithColumnType<*>.contains(candidate: T, path: String? = null): Contains =
+fun <T> ExpressionWithColumnType<T>.contains(candidate: T, path: String? = null): Contains =
     Contains(this, wrap(candidate), path, columnType)
 
 /**
@@ -81,8 +81,9 @@ fun <T> ExpressionWithColumnType<*>.contains(candidate: T, path: String? = null)
  * @param optional String representing any optional vendor-specific clause or argument.
  * **Note:** [optional] function arguments are not supported by all vendors; please check the documentation.
  * It is bound as a query parameter on PostgreSQL, and must be either `one` or `all` on MySQL and MariaDB. On Oracle it
- * is a clause of the function and is appended to the statement as is, without being escaped, so it must never contain
- * user input there.
+ * is emitted as an SQL clause (not a bound parameter) and validated against an allowlist of `ON ERROR` / `ON EMPTY`
+ * clauses (`ERROR`, `TRUE`, or `FALSE`, at most one `ON ERROR` followed by at most one `ON EMPTY`, separated by ASCII
+ * spaces or tabs); invalid clauses are rejected, though callers should still pass only fixed, trusted clause strings.
  */
 fun ExpressionWithColumnType<*>.exists(vararg path: String, optional: String? = null): Exists =
     Exists(this, path = path, optional, columnType)

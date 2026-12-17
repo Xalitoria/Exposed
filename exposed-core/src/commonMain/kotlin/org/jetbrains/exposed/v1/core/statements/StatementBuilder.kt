@@ -87,7 +87,7 @@ interface StatementBuilder {
     /**
      * Represents the SQL statement that inserts a new row into a table.
      *
-     * @return Am [InsertStatement] that can be executed.
+     * @return An [InsertStatement] that can be executed.
      */
     fun <T : Table> T.insert(
         body: T.(InsertStatement<Number>) -> Unit
@@ -262,7 +262,7 @@ interface StatementBuilder {
     /**
      * Represents the SQL statement that updates rows of a table.
      *
-     * @param where Condition that determines which rows to update. If left `null`, all columns will be updated.
+     * @param where Condition that determines which rows to update. If left `null`, all rows will be updated.
      * @param limit Maximum number of rows to update.
      * @return An [UpdateStatement] that can be executed.
      */
@@ -277,7 +277,7 @@ interface StatementBuilder {
     /**
      * Represents the SQL statement that updates rows of a join relation.
      *
-     * @param where Condition that determines which rows to update. If left `null`, all columns will be updated.
+     * @param where Condition that determines which rows to update. If left `null`, all rows will be updated.
      * @param limit Maximum number of rows to update.
      * @return An [UpdateStatement] that can be executed.
      */
@@ -293,7 +293,7 @@ interface StatementBuilder {
      * Represents the SQL statement that updates rows of a table and returns specified data from the updated rows.
      *
      * @param returning Columns and expressions to include in the returned data. This defaults to all columns in the table.
-     * @param where Condition that determines which rows to update. If left `null`, all columns will be updated.
+     * @param where Condition that determines which rows to update. If left `null`, all rows will be updated.
      * @return A [ReturningStatement] that can be executed once iterated over.
      */
     fun <T : Table> T.updateReturning(
@@ -459,7 +459,7 @@ interface StatementBuilder {
 private object StatementBuilderImpl : StatementBuilder
 
 /**
- * Builder block for generating instances representing SQl statements, without the statement being sent to the database
+ * Builder block for generating instances representing SQL statements, without the statement being sent to the database
  * for execution.
  *
  * ```kotlin

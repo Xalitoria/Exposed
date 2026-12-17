@@ -4,7 +4,9 @@ import org.jetbrains.exposed.v1.core.dao.id.CompositeID
 import org.jetbrains.exposed.v1.core.dao.id.CompositeIdTable
 import org.jetbrains.exposed.v1.core.dao.id.EntityID
 import org.jetbrains.exposed.v1.core.dao.id.IdTable
+import org.jetbrains.exposed.v1.core.statements.api.IdentifierManagerApi
 import org.jetbrains.exposed.v1.core.transactions.currentTransactionOrNull
+import org.jetbrains.exposed.v1.core.vendors.MysqlDialect
 import org.jetbrains.exposed.v1.core.vendors.OracleDialect
 import org.jetbrains.exposed.v1.core.vendors.SQLServerDialect
 import org.jetbrains.exposed.v1.core.vendors.currentDialectIfAvailable
@@ -44,9 +46,9 @@ class Alias<out T : Table>(val delegate: T, val alias: String) : Table() {
     override val columns: List<Column<*>> = fields.filterIsInstance<Column<*>>()
 
     override val primaryKey: PrimaryKey? = delegate.primaryKey?.columns
-        ?.firstNotNullOfOrNull { delegateColumn ->
+        ?.mapNotNull { delegateColumn ->
             columns.find { it.name == delegateColumn.name }
-        }?.let { PrimaryKey(it) }
+        }?.takeIf { it.isNotEmpty() }?.let { PrimaryKey(it.toTypedArray()) }
 
     override fun createStatement() = throw UnsupportedOperationException("Unsupported for aliases")
 
@@ -129,8 +131,7 @@ interface IExpressionAlias<T> {
         } else {
             appendForJsonBCast(delegate)
         }
-        @OptIn(InternalApi::class)
-        val quoted = currentTransactionOrNull()?.db?.identifierManager?.quoteIfNecessary(alias) ?: alias
+        val quoted = quoteAliasIdentifier(alias)
         append(" $quoted")
     }
 
@@ -138,15 +139,13 @@ interface IExpressionAlias<T> {
     fun aliasOnlyExpression(): Expression<T> =
         (delegate as? ExpressionWithColumnType<T>)?.columnType?.let { columnType ->
             object : Function<T>(columnType) {
-                @OptIn(InternalApi::class)
                 override fun toQueryBuilder(queryBuilder: QueryBuilder) = queryBuilder {
-                    append(currentTransactionOrNull()?.db?.identifierManager?.quoteIfNecessary(alias) ?: alias)
+                    append(quoteAliasIdentifier(alias))
                 }
             }
         } ?: object : Expression<T>() {
-            @OptIn(InternalApi::class)
             override fun toQueryBuilder(queryBuilder: QueryBuilder) = queryBuilder {
-                append(currentTransactionOrNull()?.db?.identifierManager?.quoteIfNecessary(alias) ?: alias)
+                append(quoteAliasIdentifier(alias))
             }
         }
 }
@@ -157,6 +156,14 @@ class ExpressionAlias<T>(
     override val alias: String
 ) : Expression<T>(), IExpressionAlias<T> {
     override fun toQueryBuilder(queryBuilder: QueryBuilder) = this.queryBuilder(queryBuilder)
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is IExpressionAlias<*>) return false
+        return delegate == other.delegate && alias == other.alias
+    }
+
+    override fun hashCode(): Int = 31 * delegate.hashCode() + alias.hashCode()
 }
 
 /** Represents a temporary SQL identifier, [alias], for a [delegate] expression with column type. */
@@ -168,6 +175,14 @@ class ExpressionWithColumnTypeAlias<T>(
         get() = delegate.columnType
 
     override fun toQueryBuilder(queryBuilder: QueryBuilder) = this.queryBuilder(queryBuilder)
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is IExpressionAlias<*>) return false
+        return delegate == other.delegate && alias == other.alias
+    }
+
+    override fun hashCode(): Int = 31 * delegate.hashCode() + alias.hashCode()
 }
 
 /** Represents a temporary SQL identifier, [alias], for a [query]. */
@@ -175,7 +190,7 @@ class QueryAlias(val query: AbstractQuery<*>, val alias: String) : ColumnSet() {
     override fun describe(s: Transaction, queryBuilder: QueryBuilder) = queryBuilder {
         append("(")
         query.prepareSQL(queryBuilder)
-        append(") ", s.db.identifierManager.quoteIfNecessary(alias))
+        append(") ", quoteAliasIdentifier(alias, s.db.identifierManager))
     }
 
     override val fields: List<Expression<*>> = query.set.fields.map { expression ->
@@ -190,7 +205,7 @@ class QueryAlias(val query: AbstractQuery<*>, val alias: String) : ColumnSet() {
         get() = query.set.fields.map { expression ->
             when (expression) {
                 is Column<*> -> expression.clone()
-                is IExpressionAlias<*> -> expression.delegate.alias("$alias.${expression.alias}").aliasOnlyExpression()
+                is IExpressionAlias<*> -> qualifiedAliasExpression(expression.delegate, alias, expression.alias)
                 else -> expression
             }
         }
@@ -207,7 +222,7 @@ class QueryAlias(val query: AbstractQuery<*>, val alias: String) : ColumnSet() {
         } else {
             val aliases = query.set.fields.filterIsInstance<IExpressionAlias<T>>()
             return aliases.find { it == original }
-                ?.let { it.delegate.alias("$alias.${it.alias}").aliasOnlyExpression() }
+                ?.let { qualifiedAliasExpression(it.delegate, alias, it.alias) }
                 ?: aliases.find { it.delegate == original }?.aliasOnlyExpression()
                 ?: error("Field not found in original table fields")
         } as Expression<T>
@@ -238,6 +253,41 @@ class QueryAlias(val query: AbstractQuery<*>, val alias: String) : ColumnSet() {
     override infix fun crossJoin(otherTable: ColumnSet): Join = Join(this, otherTable, JoinType.CROSS)
 
     private fun <T> Column<T>.clone() = Column<T>(table.alias(alias), name, columnType)
+}
+
+@OptIn(InternalApi::class)
+private fun quoteAliasIdentifier(
+    identifier: String,
+    identifierManager: IdentifierManagerApi? = currentTransactionOrNull()?.db?.identifierManager
+): String {
+    require('\u0000' !in identifier) { "SQL alias must not contain NUL characters" }
+    if (identifierManager != null) {
+        return if (identifierManager.isDotPrefixedAndUnquoted(identifier)) {
+            val q = identifierManager.quoteString
+            if (q.isNotEmpty()) "$q${identifier.replace(q, "$q$q")}$q" else identifier
+        } else {
+            identifierManager.quoteIfNecessary(identifier)
+        }
+    }
+    val q = if (currentDialectIfAvailable is MysqlDialect) "`" else "\""
+    return "$q${identifier.replace(q, "$q$q")}$q"
+}
+
+private fun <T> qualifiedAliasExpression(
+    delegate: Expression<T>,
+    qualifier: String,
+    member: String
+): Expression<T> {
+    fun QueryBuilder.appendQualified() {
+        append(quoteAliasIdentifier(qualifier), ".", quoteAliasIdentifier(member))
+    }
+    return (delegate as? ExpressionWithColumnType<T>)?.columnType?.let { columnType ->
+        object : Function<T>(columnType) {
+            override fun toQueryBuilder(queryBuilder: QueryBuilder) = queryBuilder.appendQualified()
+        }
+    } ?: object : Expression<T>() {
+        override fun toQueryBuilder(queryBuilder: QueryBuilder) = queryBuilder.appendQualified()
+    }
 }
 
 /**

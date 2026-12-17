@@ -35,6 +35,28 @@ private fun byteArrayAsUint8View(bytes: ByteArray): Uint8Array {
     return view
 }
 
+private val noopErrorListener: (dynamic) -> Unit = { _: dynamic -> }
+
+private fun attachErrorAbsorber(socket: dynamic) {
+    if (socket == null || socket == undefined) return
+    runCatching {
+        socket.off("error", noopErrorListener)
+        socket.on("error", noopErrorListener)
+    }
+}
+
+private fun destroySocketSafely(socket: dynamic, error: dynamic = undefined) {
+    if (socket == null || socket == undefined) return
+    attachErrorAbsorber(socket)
+    runCatching {
+        if (error != null && error != undefined) {
+            socket.destroy(error)
+        } else {
+            socket.destroy()
+        }
+    }
+}
+
 private fun isIpAddressLiteral(host: String): Boolean {
     if (':' in host) return true
     val parts = host.split('.')
@@ -100,7 +122,7 @@ private class NodeNetPgTransport(
         if (socketError == null) socketError = ex
         failAllPendingWrites(ex)
         tryCompletePendingRead()
-        runCatching { socket.destroy(ex) }
+        destroySocketSafely(socket, ex)
     }
 
     init {
@@ -210,7 +232,11 @@ private class NodeNetPgTransport(
             queued[0]
         } else {
             var total = 0
-            for (chunk in queued) total += chunk.length
+            for (chunk in queued) {
+                val len = chunk.length
+                check(len <= Int.MAX_VALUE - total) { "PostgreSQL write buffer size overflow" }
+                total += len
+            }
             val merged = Uint8Array(total)
             var offset = 0
             for (chunk in queued) {
@@ -239,6 +265,7 @@ private class NodeNetPgTransport(
     }
 
     override suspend fun readExact(count: Int): ByteArray {
+        require(count >= 0) { "readExact count must be >= 0, got $count" }
         check(!closed) { "PostgreSQL transport is closed" }
         if (count == 0) return ByteArray(0)
         if (bufferedBytes >= count) {
@@ -271,6 +298,7 @@ private class NodeNetPgTransport(
             throw PgProtocolException("Unexpected buffered plaintext data received before PostgreSQL TLS handshake")
         }
         val tls = loadNodeBuiltin("node:tls")
+        attachErrorAbsorber(socket)
         detachListeners()
         if (paused) {
             paused = false
@@ -322,12 +350,12 @@ private class NodeNetPgTransport(
                     closed = true
                     cont.resume(NodeNetPgTransport(tlsSocket, options))
                 } else {
-                    runCatching { tlsSocket.destroy() }
+                    destroySocketSafely(tlsSocket)
                 }
             }
             onTlsErr = { err: dynamic ->
                 cleanup()
-                runCatching { tlsSocket?.destroy() }
+                destroySocketSafely(tlsSocket)
                 if (cont.isActive) {
                     cont.resumeWithException(
                         RuntimeException("PostgreSQL TLS handshake failed: ${err?.message ?: err}")
@@ -336,6 +364,7 @@ private class NodeNetPgTransport(
             }
             onTlsClose = {
                 cleanup()
+                destroySocketSafely(tlsSocket)
                 if (cont.isActive) {
                     cont.resumeWithException(
                         IllegalStateException("PostgreSQL socket closed during TLS handshake")
@@ -344,7 +373,7 @@ private class NodeNetPgTransport(
             }
             val onTlsTimeout: () -> Unit = {
                 cleanup()
-                runCatching { tlsSocket?.destroy() }
+                destroySocketSafely(tlsSocket)
                 if (cont.isActive) {
                     cont.resumeWithException(
                         RuntimeException("PostgreSQL TLS handshake timed out after ${options.connectTimeoutMs}ms")
@@ -352,7 +381,12 @@ private class NodeNetPgTransport(
                 }
             }
 
-            tlsSocket = tls.connect(tlsOpts)
+            tlsSocket = try {
+                tls.connect(tlsOpts)
+            } catch (t: Throwable) {
+                destroySocketSafely(socket)
+                throw t
+            }
             if (handshakeTimeoutMs > 0) {
                 timerId = global.setTimeout(onTlsTimeout, handshakeTimeoutMs)
             }
@@ -361,7 +395,8 @@ private class NodeNetPgTransport(
             tlsSocket.once("close", onTlsClose)
             cont.invokeOnCancellation {
                 cleanup()
-                runCatching { tlsSocket?.destroy() }
+                destroySocketSafely(tlsSocket)
+                destroySocketSafely(socket)
             }
         }
     }
@@ -369,6 +404,9 @@ private class NodeNetPgTransport(
     override suspend fun close() {
         if (closed) return
         closed = true
+        chunks.clear()
+        headOffset = 0
+        bufferedBytes = 0
         writeQueue.clear()
         val closeEx = IllegalStateException("PostgreSQL transport closed")
         failAllPendingWrites(closeEx)
@@ -379,6 +417,7 @@ private class NodeNetPgTransport(
             }
         }
         if (socket.destroyed == true) {
+            attachErrorAbsorber(socket)
             detachListeners()
             return
         }
@@ -400,7 +439,7 @@ private class NodeNetPgTransport(
                     }
                 }
                 val onEndTimeout: () -> Unit = {
-                    runCatching { socket.destroy() }
+                    destroySocketSafely(socket)
                     done()
                 }
                 timerId = global.setTimeout(onEndTimeout, CLOSE_TIMEOUT_MS)
@@ -413,12 +452,13 @@ private class NodeNetPgTransport(
                         timerId = null
                         global.clearTimeout(id)
                     }
-                    runCatching { socket.destroy() }
+                    destroySocketSafely(socket)
                 }
             }
         } finally {
+            attachErrorAbsorber(socket)
             detachListeners()
-            runCatching { socket.destroy() }
+            destroySocketSafely(socket)
         }
     }
 
@@ -440,11 +480,15 @@ actual fun defaultPgTransportFactory(): PgTransportFactory = object : PgTranspor
             lateinit var onConnect: () -> Unit
             lateinit var onError: (dynamic) -> Unit
             lateinit var onTimeout: () -> Unit
+            lateinit var onClose: () -> Unit
 
             fun cleanupConnectListeners() {
-                socket.off("connect", onConnect)
-                socket.off("error", onError)
-                socket.off("timeout", onTimeout)
+                if (socket != null) {
+                    socket.off("connect", onConnect)
+                    socket.off("error", onError)
+                    socket.off("timeout", onTimeout)
+                    socket.off("close", onClose)
+                }
             }
 
             onConnect = {
@@ -454,12 +498,12 @@ actual fun defaultPgTransportFactory(): PgTransportFactory = object : PgTranspor
                 if (cont.isActive) {
                     cont.resume(NodeNetPgTransport(socket, options))
                 } else {
-                    runCatching { socket.destroy() }
+                    destroySocketSafely(socket)
                 }
             }
             onError = { err: dynamic ->
                 cleanupConnectListeners()
-                runCatching { socket.destroy() }
+                destroySocketSafely(socket)
                 if (cont.isActive) {
                     cont.resumeWithException(
                         RuntimeException("Failed to connect to PostgreSQL at $host:$port: ${err?.message ?: err}")
@@ -468,10 +512,19 @@ actual fun defaultPgTransportFactory(): PgTransportFactory = object : PgTranspor
             }
             onTimeout = {
                 cleanupConnectListeners()
-                runCatching { socket.destroy() }
+                destroySocketSafely(socket)
                 if (cont.isActive) {
                     cont.resumeWithException(
                         RuntimeException("Timed out connecting to PostgreSQL at $host:$port after ${options.connectTimeoutMs}ms")
+                    )
+                }
+            }
+            onClose = {
+                cleanupConnectListeners()
+                destroySocketSafely(socket)
+                if (cont.isActive) {
+                    cont.resumeWithException(
+                        IllegalStateException("PostgreSQL socket closed while connecting to $host:$port")
                     )
                 }
             }
@@ -483,10 +536,11 @@ actual fun defaultPgTransportFactory(): PgTransportFactory = object : PgTranspor
             socket.once("connect", onConnect)
             socket.once("error", onError)
             socket.once("timeout", onTimeout)
+            socket.once("close", onClose)
 
             cont.invokeOnCancellation {
                 cleanupConnectListeners()
-                runCatching { socket.destroy() }
+                destroySocketSafely(socket)
             }
         }
     }

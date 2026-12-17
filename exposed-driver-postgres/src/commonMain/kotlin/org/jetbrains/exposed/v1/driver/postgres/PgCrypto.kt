@@ -1,5 +1,8 @@
 package org.jetbrains.exposed.v1.driver.postgres
 
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.yield
 import org.jetbrains.exposed.v1.core.InternalApi
 import org.jetbrains.exposed.v1.core.internal.platform.secureRandomBytes
 import kotlin.io.encoding.Base64
@@ -43,6 +46,7 @@ internal object PgCrypto {
     )
 
     fun md5(input: ByteArray): ByteArray {
+        require(input.size <= Int.MAX_VALUE - 72) { "MD5 input is too large" }
         val bitLen = input.size.toLong() * 8L
         val padLen = ((56 - (input.size + 1) % 64) + 64) % 64
         val msg = ByteArray(input.size + 1 + padLen + 8)
@@ -140,13 +144,17 @@ internal object PgCrypto {
         require(salt.size == 4) { "PostgreSQL MD5 salt must be 4 bytes, got ${salt.size}" }
         val passBytes = password.encodeToByteArray()
         val userBytes = user.encodeToByteArray()
-        val passUser = ByteArray(passBytes.size + userBytes.size)
+        var passUser: ByteArray? = null
         var innerHexBytes: ByteArray? = null
         var combined: ByteArray? = null
         try {
-            passBytes.copyInto(passUser, 0)
-            userBytes.copyInto(passUser, passBytes.size)
-            innerHexBytes = md5Hex(passUser).encodeToByteArray()
+            require(passBytes.size <= Int.MAX_VALUE - userBytes.size - 72) {
+                "PostgreSQL MD5 credentials are too large"
+            }
+            val combinedPassUser = ByteArray(passBytes.size + userBytes.size).also { passUser = it }
+            passBytes.copyInto(combinedPassUser, 0)
+            userBytes.copyInto(combinedPassUser, passBytes.size)
+            innerHexBytes = md5Hex(combinedPassUser).encodeToByteArray()
             combined = ByteArray(innerHexBytes.size + salt.size)
             innerHexBytes.copyInto(combined, 0)
             salt.copyInto(combined, innerHexBytes.size)
@@ -154,7 +162,7 @@ internal object PgCrypto {
         } finally {
             passBytes.fill(0)
             userBytes.fill(0)
-            passUser.fill(0)
+            passUser?.fill(0)
             innerHexBytes?.fill(0)
             combined?.fill(0)
         }
@@ -230,6 +238,7 @@ internal object PgCrypto {
     }
 
     fun sha256(input: ByteArray): ByteArray {
+        require(input.size <= Int.MAX_VALUE - 72) { "SHA-256 input is too large" }
         val bitLen = input.size.toLong() * 8L
         val padLen = ((56 - (input.size + 1) % 64) + 64) % 64
         val msg = ByteArray(input.size + 1 + padLen + 8)
@@ -265,6 +274,7 @@ internal object PgCrypto {
 
     fun hmacSha256(key: ByteArray, data: ByteArray): ByteArray {
         val blockSize = 64
+        require(data.size <= Int.MAX_VALUE - blockSize - 72) { "HMAC-SHA-256 input is too large" }
         var hashedKey: ByteArray? = null
         var oKeyPad: ByteArray? = null
         var iKeyPad: ByteArray? = null
@@ -299,7 +309,24 @@ internal object PgCrypto {
         }
     }
 
-    fun pbkdf2HmacSha256(password: ByteArray, salt: ByteArray, iterations: Int): ByteArray {
+    private const val PBKDF2_YIELD_INTERVAL_MASK = 0x3FF // every 1024 iterations
+
+    fun pbkdf2HmacSha256(password: ByteArray, salt: ByteArray, iterations: Int): ByteArray =
+        pbkdf2HmacSha256Impl(password, salt, iterations) {}
+
+    suspend fun pbkdf2HmacSha256Suspending(password: ByteArray, salt: ByteArray, iterations: Int): ByteArray {
+        currentCoroutineContext().ensureActive()
+        return pbkdf2HmacSha256Impl(password, salt, iterations) {
+            yield()
+        }
+    }
+
+    private inline fun pbkdf2HmacSha256Impl(
+        password: ByteArray,
+        salt: ByteArray,
+        iterations: Int,
+        onCheckpoint: () -> Unit
+    ): ByteArray {
         require(iterations >= 1) { "PBKDF2 iterations must be >= 1, got $iterations" }
         require(salt.size <= Int.MAX_VALUE - 128) { "PBKDF2 salt is too large" }
         val blockSize = 64
@@ -356,6 +383,9 @@ internal object PgCrypto {
 
             // U_2..U_iterations = HMAC(password, U_{i-1}); both inner and outer inputs are 64 + 32 = 96 bytes (768 bits).
             for (iter in 1 until iterations) {
+                if ((iter and PBKDF2_YIELD_INTERVAL_MASK) == 0) {
+                    onCheckpoint()
+                }
                 state.copyInto(w, 0, 0, 8)
                 w[8] = 0x80000000.toInt()
                 w[9] = 0; w[10] = 0; w[11] = 0; w[12] = 0; w[13] = 0; w[14] = 0
@@ -435,11 +465,22 @@ internal object PgCrypto {
 internal class ScramSha256Client(
     private val user: String,
     private val password: String,
-    nonceOverride: String? = null
+    nonceOverride: String? = null,
+    private val maxIterations: Int = DEFAULT_MAX_ITERATIONS
 ) {
+    init {
+        require(maxIterations in MIN_ITERATIONS..MAX_ITERATIONS) {
+            "SCRAM maxIterations must be in $MIN_ITERATIONS..$MAX_ITERATIONS, got $maxIterations"
+        }
+    }
+
     companion object {
-        internal const val MIN_ITERATIONS = 4096
-        internal const val MAX_ITERATIONS = 1_000_000
+        internal const val MIN_ITERATIONS = PgConfig.MIN_SCRAM_ITERATIONS
+        internal const val DEFAULT_MAX_ITERATIONS = PgConfig.DEFAULT_MAX_SCRAM_ITERATIONS
+        internal const val MAX_ITERATIONS = PgConfig.MAX_SCRAM_ITERATIONS
+        internal const val MIN_SALT_BYTES = 1
+        internal const val MAX_SALT_BYTES = 256
+        private const val MAX_SALT_BASE64_LENGTH = ((MAX_SALT_BYTES + 2) / 3) * 4
     }
 
     private val clientNonce: String = nonceOverride ?: secureRandomBytes(18).let { raw ->
@@ -455,7 +496,20 @@ internal class ScramSha256Client(
 
     fun clientFirstMessage(): String = "$gs2Header$clientFirstBare"
 
-    fun processServerFirstAndBuildClientFinal(serverFirstMessage: String): String {
+    fun processServerFirstAndBuildClientFinal(serverFirstMessage: String): String =
+        processServerFirstImpl(serverFirstMessage) { pw, salt, iterations ->
+            PgCrypto.pbkdf2HmacSha256(pw, salt, iterations)
+        }
+
+    suspend fun processServerFirstAndBuildClientFinalSuspending(serverFirstMessage: String): String =
+        processServerFirstImpl(serverFirstMessage) { pw, salt, iterations ->
+            PgCrypto.pbkdf2HmacSha256Suspending(pw, salt, iterations)
+        }
+
+    private inline fun processServerFirstImpl(
+        serverFirstMessage: String,
+        deriveKey: (passwordBytes: ByteArray, salt: ByteArray, iterations: Int) -> ByteArray
+    ): String {
         val attrs = parseAttributes(serverFirstMessage)
         if ("m" in attrs) {
             error("Unsupported SCRAM mandatory extension: ${attrs["m"]}")
@@ -468,9 +522,17 @@ internal class ScramSha256Client(
             "SCRAM server nonce must contain only RFC 5802 printable ASCII characters excluding ','"
         }
         val saltBase64 = attrs["s"] ?: error("SCRAM server-first missing salt (s)")
-        val iterations = attrs["i"]?.toIntOrNull() ?: error("SCRAM server-first missing iteration count (i)")
-        require(iterations in MIN_ITERATIONS..MAX_ITERATIONS) {
-            "SCRAM iteration count $iterations out of safe bounds ($MIN_ITERATIONS..$MAX_ITERATIONS)"
+        require(saltBase64.isNotEmpty() && saltBase64.length <= MAX_SALT_BASE64_LENGTH) {
+            "SCRAM server-first salt length out of safe bounds ($MIN_SALT_BYTES..$MAX_SALT_BYTES bytes)"
+        }
+        val iterRaw = attrs["i"] ?: error("SCRAM server-first missing iteration count (i)")
+        require(iterRaw.isNotEmpty() && iterRaw[0] in '1'..'9' && iterRaw.all { it in '0'..'9' }) {
+            "Malformed SCRAM iteration count: must be a positive decimal integer without sign or leading zeros"
+        }
+        val iterations = iterRaw.toIntOrNull()
+            ?: throw IllegalArgumentException("SCRAM iteration count out of range")
+        require(iterations in MIN_ITERATIONS..maxIterations) {
+            "SCRAM iteration count $iterations out of safe bounds ($MIN_ITERATIONS..$maxIterations)"
         }
 
         val salt = Base64.decode(saltBase64)
@@ -484,9 +546,11 @@ internal class ScramSha256Client(
         var clientProof: ByteArray? = null
 
         try {
-            require(salt.isNotEmpty()) { "SCRAM server-first salt must not be empty" }
+            require(salt.size in MIN_SALT_BYTES..MAX_SALT_BYTES) {
+                "SCRAM server-first salt size ${salt.size} out of safe bounds ($MIN_SALT_BYTES..$MAX_SALT_BYTES bytes)"
+            }
             passwordBytes = password.encodeToByteArray()
-            saltedPassword = PgCrypto.pbkdf2HmacSha256(passwordBytes, salt, iterations)
+            saltedPassword = deriveKey(passwordBytes, salt, iterations)
             clientKey = PgCrypto.hmacSha256(saltedPassword, "Client Key".encodeToByteArray())
             storedKey = PgCrypto.sha256(clientKey)
             serverKey = PgCrypto.hmacSha256(saltedPassword, "Server Key".encodeToByteArray())
@@ -548,7 +612,11 @@ internal class ScramSha256Client(
         for (part in msg.split(',')) {
             val eq = part.indexOf('=')
             require(eq == 1) { "Malformed SCRAM attribute: '$part'" }
-            val key = part.substring(0, 1)
+            val keyChar = part[0]
+            require(keyChar in 'A'..'Z' || keyChar in 'a'..'z') {
+                "Malformed SCRAM attribute key: must be an ASCII letter"
+            }
+            val key = keyChar.toString()
             require(key !in result) { "Duplicate SCRAM attribute '$key'" }
             result[key] = part.substring(2)
         }

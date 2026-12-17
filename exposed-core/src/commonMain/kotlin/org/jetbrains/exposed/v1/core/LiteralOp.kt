@@ -21,25 +21,25 @@ fun booleanLiteral(value: Boolean): LiteralOp<Boolean> = LiteralOp(BooleanColumn
 /** Returns the specified [value] as a byte literal. */
 fun byteLiteral(value: Byte): LiteralOp<Byte> = LiteralOp(ByteColumnType(), value)
 
-/** Returns the specified [value] as a unsigned byte literal. */
+/** Returns the specified [value] as an unsigned byte literal. */
 fun ubyteLiteral(value: UByte): LiteralOp<UByte> = LiteralOp(UByteColumnType(), value)
 
 /** Returns the specified [value] as a short literal. */
 fun shortLiteral(value: Short): LiteralOp<Short> = LiteralOp(ShortColumnType(), value)
 
-/** Returns the specified [value] as a unsigned short literal. */
+/** Returns the specified [value] as an unsigned short literal. */
 fun ushortLiteral(value: UShort): LiteralOp<UShort> = LiteralOp(UShortColumnType(), value)
 
 /** Returns the specified [value] as an int literal. */
 fun intLiteral(value: Int): LiteralOp<Int> = LiteralOp(IntegerColumnType(), value)
 
-/** Returns the specified [value] as a unsigned int literal. */
+/** Returns the specified [value] as an unsigned int literal. */
 fun uintLiteral(value: UInt): LiteralOp<UInt> = LiteralOp(UIntegerColumnType(), value)
 
 /** Returns the specified [value] as a long literal. */
 fun longLiteral(value: Long): LiteralOp<Long> = LiteralOp(LongColumnType(), value)
 
-/** Returns the specified [value] as a unsigned long literal. */
+/** Returns the specified [value] as an unsigned long literal. */
 fun ulongLiteral(value: ULong): LiteralOp<ULong> = LiteralOp(ULongColumnType(), value)
 
 /** Returns the specified [value] as a float literal. */
@@ -82,15 +82,15 @@ inline fun <reified T : Any, R : List<Any>> arrayLiteral(value: R, dimensions: I
     return LiteralOp(ArrayColumnType(delegateType ?: resolveColumnType(T::class), dimensions = dimensions), value)
 }
 
-/** Returns the specified [value] as a string literal. */
+/** Returns the specified [value] as a floating-point vector literal. */
 fun vectorLiteral(value: FloatArray): LiteralOp<FloatArray> = LiteralOp(
-    FloatVectorColumnType(value.size, VectorFormat.FLOAT32),
+    FloatVectorColumnType(value.size.takeIf { it > 0 }, VectorFormat.FLOAT32),
     value
 )
 
-/** Returns the specified [value] as a string literal. */
+/** Returns the specified [value] as an integer vector literal. */
 fun vectorLiteral(value: IntArray): LiteralOp<IntArray> = LiteralOp(
-    IntVectorColumnType(value.size, VectorFormat.INT8),
+    IntVectorColumnType(value.size.takeIf { it > 0 }, VectorFormat.INT8),
     value
 )
 

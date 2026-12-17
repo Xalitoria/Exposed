@@ -51,7 +51,7 @@ class Hashed(
     override fun equals(other: Any?): Boolean = when {
         this === other -> true
         other !is Hashed -> false
-        else -> encodedValue == other.encodedValue
+        else -> KmpCrypto.constantTimeEquals(encodedValue, other.encodedValue)
     }
 
     override fun hashCode(): Int = encodedValue.hashCode()

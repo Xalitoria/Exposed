@@ -240,8 +240,9 @@ class AuditRemediationPass2CoreTest {
             assertFailsWith<IllegalArgumentException> { sqlite.createDatabase("db\u0000name") }
             assertFailsWith<IllegalArgumentException> { sqlite.dropDatabase("../evil") }
 
-            val attach = sqlite.createDatabase("o'brien")
-            assertEquals("ATTACH DATABASE 'o''brien.db' AS \"o'brien\"", attach)
+            assertFailsWith<IllegalArgumentException> { sqlite.createDatabase("o'brien") }
+            val attach = sqlite.createDatabase("my_db-1")
+            assertEquals("ATTACH DATABASE 'my_db-1.db' AS \"my_db-1\"", attach)
 
             val qb = QueryBuilder(false)
             sqlite.functionProvider.time(SampleTable.name, qb)

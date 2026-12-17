@@ -28,6 +28,18 @@ abstract class CompositeColumn<T> : Expression<T>() {
     override fun toQueryBuilder(queryBuilder: QueryBuilder) = queryBuilder {
         getRealColumns().appendTo { +it }
     }
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other == null || this::class != other::class) return false
+        return getRealColumns() == (other as CompositeColumn<*>).getRealColumns()
+    }
+
+    override fun hashCode(): Int {
+        var result = this::class.hashCode()
+        result = 31 * result + getRealColumns().hashCode()
+        return result
+    }
 }
 
 /**

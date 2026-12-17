@@ -10,7 +10,10 @@ infix fun <T : Any> Property<T>.by(value: T) {
 
 fun MavenPom.configureMavenCentralMetadata(project: Project) {
     name by project.name
-    description by "Exposed KMP, a pure Kotlin Multiplatform SQL & ORM framework"
+    description by (
+        project.description?.takeIf { it.isNotBlank() }
+            ?: "Exposed KMP (${project.name}), a pure Kotlin Multiplatform SQL & ORM framework"
+        )
     url by "https://github.com/Xalitoria/Exposed"
 
     licenses {
@@ -39,6 +42,6 @@ fun MavenPom.configureMavenCentralMetadata(project: Project) {
     scm {
         url by "https://github.com/Xalitoria/Exposed"
         connection by "scm:git:https://github.com/Xalitoria/Exposed.git"
-        developerConnection by "scm:git:ssh://git@github.com:Xalitoria/Exposed.git"
+        developerConnection by "scm:git:ssh://git@github.com/Xalitoria/Exposed.git"
     }
 }

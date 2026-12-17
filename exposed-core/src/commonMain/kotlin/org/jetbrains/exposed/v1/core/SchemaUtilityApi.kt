@@ -2,6 +2,7 @@ package org.jetbrains.exposed.v1.core
 
 import org.jetbrains.exposed.v1.core.vendors.*
 import org.jetbrains.exposed.v1.core.decimal.BigDecimal
+import org.jetbrains.exposed.v1.core.decimal.RoundingMode
 import kotlin.time.Clock
 
 private val PG_JSONB_SPACING_REGEX = Regex("([\"}])([:,])([\\[{\"])")
@@ -33,10 +34,12 @@ abstract class SchemaUtilityApi {
         table: Table,
         existingSequence: Sequence?
     ): Pair<List<String>, List<String>> {
+        val seqPrefix = "create sequence "
         val ddlWithoutExistingSequence = table.ddl.filter { statement ->
-            if (existingSequence != null) {
-                !statement.lowercase().startsWith("create sequence") ||
-                    !statement.contains(existingSequence.name)
+            if (existingSequence != null && statement.startsWith(seqPrefix, ignoreCase = true)) {
+                val stmtSeqIdent = extractSequenceIdentifier(statement.substring(seqPrefix.length))
+                !stmtSeqIdent.equals(existingSequence.identifier, ignoreCase = true) &&
+                    !stmtSeqIdent.equals(existingSequence.name, ignoreCase = true)
             } else {
                 true
             }
@@ -52,8 +55,8 @@ abstract class SchemaUtilityApi {
      */
     @InternalApi
     protected fun ForeignKeyConstraint.createDdl(): List<String> = with(this) {
-        val allFromColumnsBelongsToTheSameTable = from.all { it.table == fromTable }
-        require(allFromColumnsBelongsToTheSameTable) {
+        val allFromColumnsBelongToTheSameTable = from.all { it.table == fromTable }
+        require(allFromColumnsBelongToTheSameTable) {
             "Not all referencing columns of $this belong to the same table"
         }
         val allTargetColumnsBelongToTheSameTable = target.all { it.table == targetTable }
@@ -300,8 +303,6 @@ abstract class SchemaUtilityApi {
         withLogs: Boolean,
         vararg tables: Table
     ): Pair<List<CheckConstraint>, List<CheckConstraint>> {
-        if (this.isEmpty()) return Pair(emptyList(), emptyList())
-
         // MariaDB: unmapped check constraints on JSON(B) columns are db-generated for internal validation use
         fun CheckConstraint.isInternalConstraint(): Boolean {
             // generated constraint name always matches the column name;
@@ -470,6 +471,7 @@ abstract class SchemaUtilityApi {
         }
     }
 
+    @OptIn(InternalApi::class)
     @Suppress("NestedBlockDepth", "ComplexMethod", "LongMethod")
     private fun DatabaseDialect.dbDefaultToString(column: Column<*>, exp: Expression<*>): String {
         return when (exp) {
@@ -482,8 +484,8 @@ abstract class SchemaUtilityApi {
                     }
                     is String -> when {
                         this is PostgreSQLDialect -> when (column.columnType) {
-                            is VarCharColumnType -> "'$value'::character varying"
-                            is TextColumnType -> "'$value'::text"
+                            is VarCharColumnType -> "'${escapeSqlStringLiteral(value)}'::character varying"
+                            is TextColumnType -> "'${escapeSqlStringLiteral(value)}'::text"
                             else -> dataTypeProvider.processForDefaultValue(exp)
                         }
                         this is OracleDialect || h2Mode == H2Dialect.H2CompatibilityMode.Oracle -> when (column.columnType) {
@@ -495,13 +497,13 @@ abstract class SchemaUtilityApi {
                     }
                     is Enum<*> -> when (exp.columnType) {
                         is EnumerationNameColumnType<*> -> when (this) {
-                            is PostgreSQLDialect -> "'${value.name}'::character varying"
+                            is PostgreSQLDialect -> "'${escapeSqlStringLiteral(value.name)}'::character varying"
                             else -> value.name
                         }
                         else -> dataTypeProvider.processForDefaultValue(exp)
                     }
                     is BigDecimal -> when (this) {
-                        is MysqlDialect -> value.setScale((exp.columnType as DecimalColumnType).scale).toString()
+                        is MysqlDialect -> value.setScale((exp.columnType as DecimalColumnType).scale, RoundingMode.HALF_EVEN).toString()
                         else -> dataTypeProvider.processForDefaultValue(exp)
                     }
                     is Byte -> when {
@@ -554,19 +556,22 @@ abstract class SchemaUtilityApi {
                                 }
                             }
                             is ArrayColumnType<*, *> if this is PostgreSQLDialect -> {
+                                @Suppress("UNCHECKED_CAST")
                                 (value as List<*>)
                                     .takeIf { it.isNotEmpty() }
-                                    ?.run {
+                                    ?.let { list ->
                                         val delegateColumnType = column.columnType.delegate as IColumnType<Any>
                                         val delegateColumn = (column as Column<Any?>).withColumnType(delegateColumnType)
-                                        val processed = map {
-                                            if (delegateColumn.columnType is StringColumnType) {
-                                                "'$it'::text"
-                                            } else {
-                                                dbDefaultToString(delegateColumn, delegateColumn.asLiteral(it))
-                                            }
+                                        fun formatElement(element: Any?, depth: Int): String = when {
+                                            element == null -> "NULL"
+                                            depth > 1 && element is List<*> ->
+                                                element.joinToString(prefix = "[", postfix = "]") { formatElement(it, depth - 1) }
+                                            delegateColumn.columnType is StringColumnType ->
+                                                "'${escapeSqlStringLiteral(element.toString())}'::text"
+                                            else ->
+                                                dbDefaultToString(delegateColumn, delegateColumn.asLiteral(element))
                                         }
-                                        "ARRAY$processed"
+                                        "ARRAY[${list.joinToString { formatElement(it, column.columnType.dimensions) }}]"
                                     } ?: dataTypeProvider.processForDefaultValue(exp)
                             }
                             is IDateColumnType -> {
@@ -609,7 +614,7 @@ abstract class SchemaUtilityApi {
         val dialect = currentDialect
         return when (columnType) {
             is DecimalColumnType -> {
-                // SQLite-JDBC driver returns COLUMN_SIZE that is sum of precision and scale
+                // SQLite driver metadata returns COLUMN_SIZE that is sum of precision and scale
                 val adjustedColumnSize = if (dialect is SQLiteDialect && columnMeta.scale != null) {
                     columnMeta.size - columnMeta.scale
                 } else {
@@ -652,6 +657,48 @@ abstract class SchemaUtilityApi {
             block()
         }
     }
+}
+
+private fun extractSequenceIdentifier(afterCreateSequence: String): String {
+    val trimmed = afterCreateSequence.trimStart()
+    val rest = if (trimmed.startsWith("if not exists", ignoreCase = true) &&
+        trimmed.length > "if not exists".length &&
+        trimmed["if not exists".length].isWhitespace()
+    ) {
+        trimmed.substring("if not exists".length).trimStart()
+    } else {
+        trimmed
+    }
+    if (rest.isEmpty()) return ""
+    var idx = 0
+    while (idx < rest.length) {
+        val c = rest[idx]
+        if (c == '"' || c == '`') {
+            idx++
+            while (idx < rest.length) {
+                if (rest[idx] == c) {
+                    if (idx + 1 < rest.length && rest[idx + 1] == c) {
+                        idx += 2
+                    } else {
+                        idx++
+                        break
+                    }
+                } else {
+                    idx++
+                }
+            }
+        } else {
+            while (idx < rest.length && !rest[idx].isWhitespace() && rest[idx] != ';' && rest[idx] != '.') {
+                idx++
+            }
+        }
+        if (idx < rest.length && rest[idx] == '.') {
+            idx++
+        } else {
+            break
+        }
+    }
+    return rest.substring(0, idx)
 }
 
 /**

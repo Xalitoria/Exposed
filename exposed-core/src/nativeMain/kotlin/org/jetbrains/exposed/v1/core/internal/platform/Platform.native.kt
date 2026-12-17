@@ -69,6 +69,15 @@ actual class ConcurrentMap<K : Any, V : Any> actual constructor() : MutableMap<K
         }
     }
 
+    private fun removeEntry(key: K, expectedValue: V): Boolean = lock.withLock {
+        if (map.containsKey(key) && map[key] == expectedValue) {
+            map.remove(key)
+            true
+        } else {
+            false
+        }
+    }
+
     private inner class SnapshotEntry(
         override val key: K,
         private var cachedValue: V
@@ -112,20 +121,34 @@ actual class ConcurrentMap<K : Any, V : Any> actual constructor() : MutableMap<K
             override val size: Int get() = this@ConcurrentMap.size
             override fun add(element: V): Boolean = throw UnsupportedOperationException()
             override fun contains(element: V): Boolean = containsValue(element)
+            override fun remove(element: V): Boolean = lock.withLock {
+                val iter = map.entries.iterator()
+                while (iter.hasNext()) {
+                    if (iter.next().value == element) {
+                        iter.remove()
+                        return@withLock true
+                    }
+                }
+                false
+            }
             override fun clear() = this@ConcurrentMap.clear()
             override fun iterator(): MutableIterator<V> {
                 val snapshot = lock.withLock { map.entries.map { it.key to it.value } }.iterator()
                 return object : MutableIterator<V> {
                     private var lastKey: K? = null
+                    private var lastValue: V? = null
                     override fun hasNext(): Boolean = snapshot.hasNext()
                     override fun next(): V = snapshot.next().let { (k, v) ->
                         lastKey = k
+                        lastValue = v
                         v
                     }
                     override fun remove() {
                         val k = lastKey ?: throw IllegalStateException()
-                        this@ConcurrentMap.remove(k)
+                        val v = lastValue ?: throw IllegalStateException()
+                        removeEntry(k, v)
                         lastKey = null
+                        lastValue = null
                     }
                 }
             }
@@ -137,14 +160,8 @@ actual class ConcurrentMap<K : Any, V : Any> actual constructor() : MutableMap<K
             override fun add(element: MutableMap.MutableEntry<K, V>): Boolean = throw UnsupportedOperationException()
             override fun contains(element: MutableMap.MutableEntry<K, V>): Boolean =
                 lock.withLock { map[element.key] == element.value && map.containsKey(element.key) }
-            override fun remove(element: MutableMap.MutableEntry<K, V>): Boolean = lock.withLock {
-                if (map.containsKey(element.key) && map[element.key] == element.value) {
-                    map.remove(element.key)
-                    true
-                } else {
-                    false
-                }
-            }
+            override fun remove(element: MutableMap.MutableEntry<K, V>): Boolean =
+                removeEntry(element.key, element.value)
             override fun clear() = this@ConcurrentMap.clear()
             override fun iterator(): MutableIterator<MutableMap.MutableEntry<K, V>> {
                 val snapshot = lock.withLock {
@@ -156,12 +173,27 @@ actual class ConcurrentMap<K : Any, V : Any> actual constructor() : MutableMap<K
                     override fun next(): MutableMap.MutableEntry<K, V> = snapshot.next().also { last = it }
                     override fun remove() {
                         val e = last ?: throw IllegalStateException()
-                        this@ConcurrentMap.remove(e.key)
+                        removeEntry(e.key, e.value)
                         last = null
                     }
                 }
             }
         }
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is Map<*, *>) return false
+        val snapshot = lock.withLock { HashMap(map) }
+        return if (other is ConcurrentMap<*, *>) {
+            other.lock.withLock { snapshot == other.map }
+        } else {
+            snapshot == other
+        }
+    }
+
+    override fun hashCode(): Int = lock.withLock { map.hashCode() }
+
+    override fun toString(): String = lock.withLock { map.toString() }
 }
 
 @InternalApi
@@ -190,6 +222,7 @@ actual class PlatformThreadLocal<T : Any> actual constructor() {
 
     @Suppress("UNCHECKED_CAST")
     actual fun get(): T? {
+        NativeThreadLocalRegistry.expungeStaleIfNeeded()
         val slot = NativeThreadLocalRegistry.slots[id] ?: return null
         if (slot.owner.get() !== this) {
             NativeThreadLocalRegistry.slots.remove(id)

@@ -32,11 +32,13 @@ abstract class DatabasesManagerImpl<DB : DatabaseApi> : DatabasesManager<DB> {
 
     override fun getDefaultDatabase(): DB? = currentDefaultDatabase.load()
 
-    override fun setDefaultDatabase(db: DB?) {
+    override fun setDefaultDatabase(db: DB?) = lock.withLock {
         currentDefaultDatabase.store(db)
     }
 
-    override fun getPrimaryDatabase(): DB? = getDefaultDatabase() ?: databases.firstOrNull()
+    override fun getPrimaryDatabase(): DB? = lock.withLock {
+        currentDefaultDatabase.load() ?: databases.firstOrNull()
+    }
 
     override fun addDatabase(db: DB) = lock.withLock {
         if (db !in databases) {

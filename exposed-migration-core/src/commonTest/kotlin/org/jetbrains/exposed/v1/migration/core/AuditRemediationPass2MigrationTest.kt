@@ -115,7 +115,7 @@ class AuditRemediationPass2MigrationTest {
 
     @Test
     fun testGlobalDdlOrderingAndPreserveIdentifierCasing() = runTest {
-        // 1. Existing-table ADD COLUMN (and its index) precedes missing-table referencing it (and any FK constraint)
+        // 1. Existing-table ADD COLUMN (and its unique index) precedes missing-table referencing it (and any FK constraint)
         val db = KmpDatabase.connect(SqliteDriver(":memory:"))
         try {
             suspendTransaction(db) {
@@ -141,8 +141,8 @@ class AuditRemediationPass2MigrationTest {
                 assertTrue(createChildIdx >= 0, "Expected CREATE TABLE statement for MissingChild in: $stmts")
                 assertTrue(addColIdx < createChildIdx, "Expected ADD COLUMN before CREATE TABLE MissingChild: $stmts")
                 if (createIndexIdx >= 0) {
-                    assertTrue(addColIdx < createIndexIdx, "Expected ADD COLUMN before CREATE INDEX: $stmts")
-                    assertTrue(createChildIdx < createIndexIdx, "Expected CREATE TABLE before CREATE INDEX: $stmts")
+                    assertTrue(addColIdx < createIndexIdx, "Expected ADD COLUMN before CREATE UNIQUE INDEX: $stmts")
+                    assertTrue(createIndexIdx < createChildIdx, "Expected CREATE UNIQUE INDEX before CREATE TABLE MissingChild: $stmts")
                 }
                 if (fkAlterIdx >= 0) {
                     assertTrue(addColIdx < fkAlterIdx, "Expected ADD COLUMN before deferred FK constraint: $stmts")

@@ -10,7 +10,11 @@ import org.jetbrains.exposed.v1.core.Table
 import org.jetbrains.exposed.v1.core.exposedLogger
 import org.jetbrains.exposed.v1.core.transactions.withThreadLocalTransaction
 import org.jetbrains.exposed.v1.core.vendors.ColumnMetadata
+import org.jetbrains.exposed.v1.core.vendors.DatabaseDialect
+import org.jetbrains.exposed.v1.core.vendors.H2Dialect
+import org.jetbrains.exposed.v1.core.vendors.MysqlDialect
 import org.jetbrains.exposed.v1.core.vendors.SQLiteDialect
+import org.jetbrains.exposed.v1.core.vendors.h2Mode
 import org.jetbrains.exposed.v1.driver.SchemaUtils
 import org.jetbrains.exposed.v1.driver.currentCoroutineKmpTransaction
 
@@ -22,6 +26,23 @@ import org.jetbrains.exposed.v1.driver.currentCoroutineKmpTransaction
  * migration scripts via `kotlinx-io`.
  */
 object MigrationUtils : MigrationUtilityApi() {
+
+    private val PRIMARY_OR_UNIQUE_CONSTRAINT_REGEX = Regex(
+        """\bADD\s+(?:CONSTRAINT\s+(?:"(?:""|[^"])*"|`(?:``|[^`])*`|\[(?:\]\]|[^\]])*\]|\S+)\s+)?(?:PRIMARY\s+KEY|UNIQUE)\s*\("""
+    )
+
+    private fun isPrimaryOrUniqueConstraint(upper: String): Boolean {
+        if (!upper.startsWith("ALTER TABLE") || " FOREIGN KEY" in upper || " REFERENCES " in upper) return false
+        return PRIMARY_OR_UNIQUE_CONSTRAINT_REGEX.containsMatchIn(upper)
+    }
+
+    private fun isInlineCommentDialect(dialect: DatabaseDialect): Boolean =
+        dialect is MysqlDialect || (
+            dialect is H2Dialect && (
+                dialect.h2Mode == H2Dialect.H2CompatibilityMode.MySQL ||
+                    dialect.h2Mode == H2Dialect.H2CompatibilityMode.MariaDB
+                )
+            )
 
     private fun Table.unquotedSchemaName(): String? =
         schemaName?.unquoteSingleOuter()?.takeIf { it.isNotEmpty() }
@@ -48,9 +69,10 @@ object MigrationUtils : MigrationUtilityApi() {
      *
      * ### Ordering and matching
      * Statements are partitioned globally across both missing and existing tables:
-     * 1. `CREATE SEQUENCE`, `CREATE TABLE`, and `ADD COLUMN` statements (in FK dependency order)
-     * 2. `CREATE [UNIQUE] INDEX` statements
-     * 3. Deferred `ALTER TABLE ... ADD CONSTRAINT` / `COMMENT` statements
+     * 1. `CREATE SEQUENCE`, `CREATE TABLE`, `ADD COLUMN`, and `PRIMARY KEY` / `UNIQUE` constraints & indexes
+     *    (emitted alongside their owning table in FK dependency order so dependent inline FKs always find them)
+     * 2. Non-unique `CREATE INDEX` statements
+     * 3. Deferred `ALTER TABLE ... ADD CONSTRAINT` (e.g. foreign keys) / `COMMENT` statements
      * 4. `ALTER TABLE ... DROP COLUMN` statements
      *
      * Table and column matching respects `DatabaseConfig.preserveIdentifierCasing` and explicitly quoted names,
@@ -101,47 +123,60 @@ object MigrationUtils : MigrationUtilityApi() {
                         if (stmt.isBlank()) continue
                         val upper = stmt.trimStart().uppercase()
                         when {
-                            upper.startsWith("COMMENT ") || upper.startsWith("ALTER TABLE") ->
-                                deferredStmts.add(stmt)
-                            upper.startsWith("CREATE INDEX") || upper.startsWith("CREATE UNIQUE INDEX") ->
-                                indexStmts.add(stmt)
+                            upper.startsWith("COMMENT ") -> deferredStmts.add(stmt)
+                            isPrimaryOrUniqueConstraint(upper) || upper.startsWith("CREATE UNIQUE INDEX") ->
+                                tableAndColumnStmts.add(stmt)
+                            upper.startsWith("ALTER TABLE") -> deferredStmts.add(stmt)
+                            upper.startsWith("CREATE INDEX") -> indexStmts.add(stmt)
                             else -> tableAndColumnStmts.add(stmt)
                         }
                     }
                     for (index in table.indices) {
+                        val dest = if (index.unique) tableAndColumnStmts else indexStmts
                         for (stmt in index.createStatement()) {
-                            if (stmt.isNotBlank()) indexStmts.add(stmt)
+                            if (stmt.isNotBlank()) dest.add(stmt)
                         }
                     }
                 } else {
                     val dbCols = tableColumnsByKey[table.unquotedSchemaName() to matchedName].orEmpty()
                     if (tx.db.supportsAlterTableWithAddColumn) {
-                        val existingColNames = HashSet<String>(dbCols.size)
+                        val exactExistingColNames = HashSet<String>(dbCols.size)
+                        val lowerExistingColNames = if (preserveCasing) null else HashSet<String>(dbCols.size)
                         for (meta in dbCols) {
-                            existingColNames.add(if (preserveCasing) meta.name else meta.name.lowercase())
+                            exactExistingColNames.add(meta.name)
+                            lowerExistingColNames?.add(meta.name.lowercase())
                         }
+                        val inlineComments = isInlineCommentDialect(tx.db.dialect)
                         val addedColumns = LinkedHashSet<Column<*>>()
                         for (column in table.columns) {
-                            val expectedCol = column.nameUnquoted().unquoteSingleOuter()
-                            val lookup = if (preserveCasing) expectedCol else expectedCol.lowercase()
-                            if (lookup !in existingColNames) {
+                            val expectedCol = column.name.unquoteSingleOuter()
+                            val caseSensitive = preserveCasing || column.name.isQuotedIdentifier()
+                            val exists = if (caseSensitive) {
+                                expectedCol in exactExistingColNames
+                            } else {
+                                expectedCol.lowercase() in lowerExistingColNames!!
+                            }
+                            if (!exists) {
                                 addedColumns.add(column)
                                 for (stmt in column.createStatement()) {
                                     if (stmt.isBlank()) continue
                                     val upper = stmt.trimStart().uppercase()
                                     when {
                                         upper.startsWith("COMMENT ") -> deferredStmts.add(stmt)
+                                        isPrimaryOrUniqueConstraint(upper) || upper.startsWith("CREATE UNIQUE INDEX") ->
+                                            tableAndColumnStmts.add(stmt)
                                         upper.startsWith("ALTER TABLE") &&
                                             (" ADD CONSTRAINT " in upper || " ADD FOREIGN KEY " in upper) ->
                                             deferredStmts.add(stmt)
-                                        upper.startsWith("CREATE INDEX") || upper.startsWith("CREATE UNIQUE INDEX") ->
-                                            indexStmts.add(stmt)
+                                        upper.startsWith("CREATE INDEX") -> indexStmts.add(stmt)
                                         else -> tableAndColumnStmts.add(stmt)
                                     }
                                 }
-                                column.comment()?.let { commentText ->
-                                    for (stmt in tx.db.dialect.setColumnComment(column, commentText)) {
-                                        if (stmt.isNotBlank()) deferredStmts.add(stmt)
+                                if (!inlineComments) {
+                                    column.comment()?.let { commentText ->
+                                        for (stmt in tx.db.dialect.setColumnComment(column, commentText)) {
+                                            if (stmt.isNotBlank()) deferredStmts.add(stmt)
+                                        }
                                     }
                                 }
                             }
@@ -149,8 +184,9 @@ object MigrationUtils : MigrationUtilityApi() {
                         if (addedColumns.isNotEmpty()) {
                             for (index in table.indices) {
                                 if (index.columns.any { it in addedColumns }) {
+                                    val dest = if (index.unique) tableAndColumnStmts else indexStmts
                                     for (stmt in index.createStatement()) {
-                                        if (stmt.isNotBlank()) indexStmts.add(stmt)
+                                        if (stmt.isNotBlank()) dest.add(stmt)
                                     }
                                 }
                             }
@@ -235,10 +271,11 @@ object MigrationUtils : MigrationUtilityApi() {
      *   leading/trailing dots, control characters, and Windows reserved device names).
      * - Resolves [scriptDirectory] canonically via [SystemFileSystem.resolve] after creating it,
      *   confirms the target's parent resolves to that directory, and if the target already exists,
-     *   verifies it is a regular file whose canonical path remains inside [scriptDirectory]
-     *   (rejecting symlink escapes).
+     *   verifies it is a regular file resolving strictly to the same entry inside [scriptDirectory]
+     *   (rejecting escaping and intra-directory symlinks). When `metadataOrNull` returns `null`, also
+     *   checks directory entries via [SystemFileSystem.list] to reject pre-existing dangling symlinks.
      * - **Limitation:** `kotlinx-io` does not expose `O_NOFOLLOW`, so concurrent filesystem TOCTOU
-     *   swaps or dangling symlinks between validation and opening the sink cannot be completely eliminated.
+     *   swaps between validation and opening the sink cannot be completely eliminated.
      */
     @OptIn(InternalApi::class)
     suspend fun generateMigrationScript(
@@ -271,8 +308,12 @@ object MigrationUtils : MigrationUtilityApi() {
                 "Migration script target already exists and is not a regular file"
             }
             val resolvedTarget = SystemFileSystem.resolve(targetPath)
-            require(resolvedTarget.parent == resolvedDir) {
-                "Migration script target escapes scriptDirectory"
+            require(resolvedTarget.parent == resolvedDir && resolvedTarget.name == safeName) {
+                "Migration script target escapes scriptDirectory or points to a symlink"
+            }
+        } else {
+            require(SystemFileSystem.list(resolvedDir).none { it.name == safeName }) {
+                "Migration script target already exists as a dangling symlink or non-regular entry"
             }
         }
 

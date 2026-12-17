@@ -35,10 +35,10 @@ internal open class MysqlDataTypeProvider : DataTypeProvider() {
 
     override fun textType(): String = "text"
 
-    /** Character type for storing strings of variable and _unlimited_ length. */
+    /** Character type for storing strings of variable and unlimited length. */
     override fun mediumTextType(): String = "MEDIUMTEXT"
 
-    /** Character type for storing strings of variable and _unlimited_ length. */
+    /** Character type for storing strings of variable and unlimited length. */
     override fun largeTextType(): String = "LONGTEXT"
 
     override fun booleanFromStringToBoolean(value: String): Boolean = when (value) {
@@ -53,7 +53,7 @@ internal open class MysqlDataTypeProvider : DataTypeProvider() {
         @Suppress("MagicNumber")
         val coversMySql8Patch13 = ((currentDialect as? MysqlDialect)?.fullVersion ?: ZERO_VERSION).covers(8, 0, 13)
         return when (e) {
-            is LiteralOp<*> if e.columnType is JsonColumnMarker -> when {
+            is LiteralOp<*> if e.columnType.unwrapTransform() is JsonColumnMarker -> when {
                 coversMySql8Patch13 -> "(${super.processForDefaultValue(e)})"
                 else -> throw UnsupportedByDialectException(
                     "MySQL versions prior to 8.0.13 do not accept default values on JSON columns",
@@ -66,7 +66,7 @@ internal open class MysqlDataTypeProvider : DataTypeProvider() {
             // CURRENT_TIMESTAMP function as the default, without enclosing parentheses.
             // https://dev.mysql.com/doc/refman/8.0/en/data-type-defaults.html#data-type-defaults-explicit
             is ExpressionWithColumnType<*> if (
-                e.columnType is IDateColumnType && e.toString().startsWith("CURRENT_TIMESTAMP")
+                e.columnType is IDateColumnType && CURRENT_TIMESTAMP_REGEX.matches(e.toString().trim())
                 ) ->
                 super.processForDefaultValue(e)
             !is LiteralOp<*> if coversMySql8Patch13 ->
@@ -89,31 +89,51 @@ internal open class MysqlDataTypeProvider : DataTypeProvider() {
         }
     }
 
-    override fun hexToDb(hexString: String): String = "0x$hexString"
+    override fun hexToDb(hexString: String): String {
+        requireValidHexString(hexString)
+        return "0x$hexString"
+    }
 
     companion object {
         @OptIn(InternalApi::class)
         private val ZERO_VERSION = Version(0, 0, 0)
+        private val CURRENT_TIMESTAMP_REGEX = Regex("^CURRENT_TIMESTAMP(?:\\([ \\t]*\\d*[ \\t]*\\))?$", RegexOption.IGNORE_CASE)
         internal val INSTANCE = MysqlDataTypeProvider()
     }
+}
+
+/** Supported MySQL full-text search modifiers for `MATCH ... AGAINST`. */
+enum class MysqlMatchMode(val operator: String) : FunctionProvider.MatchMode {
+    /** Matches using boolean full-text search syntax (`IN BOOLEAN MODE`). */
+    STRICT("IN BOOLEAN MODE"),
+
+    /** Matches using natural language full-text search syntax (`IN NATURAL LANGUAGE MODE`). */
+    NATURAL_LANGUAGE("IN NATURAL LANGUAGE MODE"),
+
+    /** Matches using natural language search with query expansion. */
+    NATURAL_LANGUAGE_WITH_QUERY_EXPANSION("IN NATURAL LANGUAGE MODE WITH QUERY EXPANSION"),
+
+    /** Matches using blind query expansion (`WITH QUERY EXPANSION`). */
+    WITH_QUERY_EXPANSION("WITH QUERY EXPANSION");
+
+    override fun mode(): String = operator
 }
 
 internal open class MysqlFunctionProvider : FunctionProvider() {
     override fun random(seed: Int?): String = "RAND(${seed?.toString().orEmpty()})"
 
     private class MATCH(val expr: Expression<*>, val pattern: String, val mode: MatchMode) : Op<Boolean>() {
+        private val validatedMode: String = mode.mode().trim().also { modeSql ->
+            require(MysqlMatchMode.entries.any { it.operator.equals(modeSql, ignoreCase = true) }) {
+                "Invalid MySQL MATCH mode: $modeSql"
+            }
+        }
+
         override fun toQueryBuilder(queryBuilder: QueryBuilder) = queryBuilder {
             append("MATCH(", expr, ") AGAINST (")
             appendStringArgument(pattern)
-            append(" ", mode.mode(), ")")
+            append(" ", validatedMode, ")")
         }
-    }
-
-    private enum class MysqlMatchMode(val operator: String) : MatchMode {
-        STRICT("IN BOOLEAN MODE"),
-        NATURAL_LANGUAGE("IN NATURAL LANGUAGE MODE");
-
-        override fun mode() = operator
     }
 
     override fun <T : String?> Expression<T>.match(pattern: String, mode: MatchMode?): Op<Boolean> =
@@ -135,10 +155,10 @@ internal open class MysqlFunctionProvider : FunctionProvider() {
         caseSensitive: Boolean,
         queryBuilder: QueryBuilder
     ) {
-        return if ((currentDialect as MysqlDialect).isMysql8) {
+        return if ((currentDialect as? MysqlDialect)?.isMysql8 == true) {
             super.regexp(expr1, pattern, caseSensitive, queryBuilder)
         } else {
-            queryBuilder { append(expr1, " REGEXP ", pattern) }
+            queryBuilder { append(expr1, if (caseSensitive) " REGEXP BINARY " else " REGEXP ", pattern) }
         }
     }
 
@@ -220,8 +240,12 @@ internal open class MysqlFunctionProvider : FunctionProvider() {
         override fun sqlType(): String = "CHAR"
     }
 
-    override fun cast(expr: Expression<*>, type: IColumnType<*>, builder: QueryBuilder) = when (type) {
+    override fun cast(expr: Expression<*>, type: IColumnType<*>, builder: QueryBuilder) = when (type.unwrapTransform().rawSqlType()) {
         is StringColumnType -> super.cast(expr, CharColumnType, builder)
+        is ByteColumnType, is ShortColumnType, is IntegerColumnType, is LongColumnType ->
+            builder { append("CAST(", expr, " AS SIGNED)") }
+        is UByteColumnType, is UShortColumnType, is UIntegerColumnType, is ULongColumnType ->
+            builder { append("CAST(", expr, " AS UNSIGNED)") }
         else -> super.cast(expr, type, builder)
     }
 
@@ -314,7 +338,7 @@ internal open class MysqlFunctionProvider : FunctionProvider() {
             }
             targetTables.appendTo { target ->
                 when (target) {
-                    is Alias<*> -> +target.alias
+                    is Alias<*> -> +transaction.db.identifierManager.quoteIfNecessary(target.alias)
                     else -> target.describe(transaction, this)
                 }
             }
@@ -351,6 +375,7 @@ internal open class MysqlFunctionProvider : FunctionProvider() {
     }
 
     override fun queryLimitAndOffset(size: Int?, offset: Long, alreadyOrdered: Boolean): String {
+        validateLimitAndOffset(size, offset)
         @OptIn(InternalApi::class)
         if (size == null && offset > 0) {
             currentTransaction().throwUnsupportedException(
@@ -410,7 +435,7 @@ open class MysqlDialect : VendorDialect(dialectName, MysqlDataTypeProvider.INSTA
     /** Returns `true` if a MySQL database is being used and its version is greater than or equal to 8.0. */
     open fun isTimeZoneOffsetSupported(): Boolean = isMysql8
 
-    protected val notAcceptableDefaults = mutableListOf("CURRENT_DATE()", "CURRENT_DATE")
+    protected val notAcceptableDefaults: List<String> = listOf("CURRENT_DATE()", "CURRENT_DATE")
 
     override fun isAllowedAsColumnDefault(e: Expression<*>): Boolean {
         if (super.isAllowedAsColumnDefault(e)) return true
@@ -422,13 +447,14 @@ open class MysqlDialect : VendorDialect(dialectName, MysqlDataTypeProvider.INSTA
         // This check is quite optimistic, it will not allow to create a varchar columns with "CURRENT_DATE" default value for example
         // Comparing to the previous variant with white list of functions the new variant does not reject valid values,
         // it could be checked on the test UpsertTests::testUpsertWithColumnExpressions()
-        return e.toString().trim() !in notAcceptableDefaults
+        return e.toString().trim().uppercase() !in notAcceptableDefaults
     }
 
     override fun createIndex(index: Index): String {
-        if (index.functions != null && !isMysql8) {
+        val functions = index.functions
+        if (!functions.isNullOrEmpty() && !isMysql8) {
             exposedLogger.warn(
-                "Functional index on ${index.table.tableName} using ${index.functions.joinToString { it.toString() }} can't be created in MySQL prior to 8.0"
+                "Functional index on ${index.table.tableName} using ${functions.joinToString { it.toString() }} can't be created in MySQL prior to 8.0"
             )
             return ""
         }

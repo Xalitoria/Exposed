@@ -1,4 +1,6 @@
-@file:Suppress("internal", "INVISIBLE_REFERENCE", "INVISIBLE_MEMBER")
+// Retained for kotlin.internal.LowPriorityInOverloadResolution on deprecated ISqlExpressionBuilder overloads
+// mirroring OpBuilder so expression- and EntityID-specific overloads remain unambiguous.
+@file:Suppress("INVISIBLE_REFERENCE", "INVISIBLE_MEMBER")
 
 package org.jetbrains.exposed.v1.core
 
@@ -171,7 +173,7 @@ interface ISqlExpressionBuilder {
 
     @Deprecated(
         message = "This interface method will be removed following release 1.0.0 and should be replaced with the equivalent top-level function.",
-        replaceWith = ReplaceWith("thie lessEq t", "org.jetbrains.exposed.v1.core.lessEq"),
+        replaceWith = ReplaceWith("this lessEq t", "org.jetbrains.exposed.v1.core.lessEq"),
         level = DeprecationLevel.ERROR
     )
     @LowPriorityInOverloadResolution
@@ -1192,4 +1194,5 @@ interface ISqlExpressionBuilder {
         "and on demand imports will now be possible via 'import org.jetbrains.exposed.v1.core.*', if required.",
     level = DeprecationLevel.ERROR
 )
+@Suppress("DEPRECATION")
 object SqlExpressionBuilder : ISqlExpressionBuilder

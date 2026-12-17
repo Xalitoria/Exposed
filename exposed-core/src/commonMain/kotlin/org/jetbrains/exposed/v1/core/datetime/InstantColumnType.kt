@@ -19,7 +19,7 @@ private val MYSQL_TIMESTAMP_FRACTION_FORMAT: DateTimeFormat<LocalDateTime> by la
 private val MYSQL_TIMESTAMP_FORMAT: DateTimeFormat<LocalDateTime> by lazy { createLocalDateTimeFormatter() }
 
 @Suppress("MagicNumber")
-private val ORACLE_TIMESTAMP_FORMAT: DateTimeFormat<LocalDateTime> by lazy { createLocalDateTimeFormatter(3) }
+private val ORACLE_TIMESTAMP_FORMAT: DateTimeFormat<LocalDateTime> by lazy { createLocalDateTimeFormatter(6) }
 
 /**
  * Base column type for storing timestamp values representing instants in time (always stored and parsed in UTC).
@@ -48,7 +48,7 @@ abstract class InstantColumnType<T> : ColumnType<T>(), IDateColumnType {
             is SQLiteDialect -> "'${formatLocalDateTimeSql(localDateTime)}'"
             is OracleDialect -> {
                 val formatted = ORACLE_TIMESTAMP_FORMAT.format(localDateTime)
-                "TO_TIMESTAMP('$formatted', 'YYYY-MM-DD HH24:MI:SS.FF3')"
+                "TO_TIMESTAMP('$formatted', 'YYYY-MM-DD HH24:MI:SS.FF6')"
             }
             else -> "'${formatLocalDateTimeIso(localDateTime)}'"
         }
@@ -59,6 +59,8 @@ abstract class InstantColumnType<T> : ColumnType<T>(), IDateColumnType {
         is OffsetDateTime -> value.toInstant()
         is LocalDateTime -> value.toInstant(TimeZone.UTC)
         is Long -> Instant.fromEpochMilliseconds(value)
+        // Keep Double before Int: Kotlin/JS compiles both to `typeof === 'number'`.
+        is Double -> Instant.fromEpochMilliseconds(doubleToExactLong(value, "Instant"))
         is Int -> Instant.fromEpochMilliseconds(value.toLong())
         is String -> parseInstantFromString(value)
         else -> parseInstantFromString(value.toString())

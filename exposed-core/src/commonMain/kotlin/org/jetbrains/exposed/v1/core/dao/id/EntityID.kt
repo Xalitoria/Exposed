@@ -20,13 +20,15 @@ open class EntityID<T : Any> protected constructor(val table: IdTable<T>, id: T?
     /** The identity value of type [T] wrapped by this [EntityID] instance. */
     val value: T
         get() {
-            if (_value == null) {
+            var current = _value
+            if (current == null) {
                 invokeOnNoValue()
-                check(_value != null) { "Entity must be inserted" }
+                current = _value
+                check(current != null) { "Entity must be inserted" }
             }
 
             @Suppress("UNCHECKED_CAST")
-            return _value!! as T
+            return current as T
         }
 
     /** Performs steps when the internal [_value] is accessed without first being initialized. */
@@ -37,8 +39,12 @@ open class EntityID<T : Any> protected constructor(val table: IdTable<T>, id: T?
     override fun hashCode() = value.hashCode()
 
     override fun equals(other: Any?): Boolean {
+        if (this === other) return true
         if (other !is EntityID<*>) return false
+        val current = _value
+        val otherVal = other._value
+        if (current == null || otherVal == null) return false
 
-        return other._value == _value && other.table == table
+        return otherVal == current && other.table == table
     }
 }

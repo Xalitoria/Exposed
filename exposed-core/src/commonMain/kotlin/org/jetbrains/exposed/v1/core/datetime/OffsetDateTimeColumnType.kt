@@ -12,39 +12,41 @@ import org.jetbrains.exposed.v1.core.vendors.SQLiteDialect
 import org.jetbrains.exposed.v1.core.vendors.currentDialect
 import kotlin.time.Instant
 
+private fun normalizeMinuteOffset(dt: OffsetDateTime): OffsetDateTime =
+    if (dt.offset.totalSeconds % 60 != 0) dt.withOffsetSameInstant(UtcOffset.ZERO) else dt
+
 private fun formatOffset(offset: UtcOffset, useZ: Boolean = true): String {
     if (useZ && offset == UtcOffset.ZERO) return "Z"
     val totalSeconds = offset.totalSeconds
+    require(totalSeconds % 60 == 0) { "Sub-minute UTC offset is not supported by this format: $offset" }
     val sign = if (totalSeconds < 0) "-" else "+"
     val absSec = if (totalSeconds < 0) -totalSeconds else totalSeconds
     val hours = absSec / 3600
     val minutes = (absSec % 3600) / 60
-    val seconds = absSec % 60
-    return if (seconds != 0) {
-        "$sign${pad2(hours)}:${pad2(minutes)}:${pad2(seconds)}"
-    } else {
-        "$sign${pad2(hours)}:${pad2(minutes)}"
-    }
+    return "$sign${pad2(hours)}:${pad2(minutes)}"
 }
 
 private fun formatSqliteOffsetDateTime(dt: OffsetDateTime): String {
-    val d = "${pad4(dt.year)}-${pad2(dt.monthNumber)}-${pad2(dt.dayOfMonth)}"
-    val t = formatLocalTimeIso(dt.time)
-    return "$d $t${formatOffset(dt.offset, useZ = true)}"
+    val normalized = normalizeMinuteOffset(dt)
+    val d = "${pad4(normalized.year)}-${pad2(normalized.monthNumber)}-${pad2(normalized.dayOfMonth)}"
+    val t = formatLocalTimeIso(normalized.time)
+    return "$d $t${formatOffset(normalized.offset, useZ = true)}"
 }
 
 private fun formatMysqlOffsetDateTime(dt: OffsetDateTime): String {
-    val d = "${pad4(dt.year)}-${pad2(dt.monthNumber)}-${pad2(dt.dayOfMonth)}"
-    val t = "${pad2(dt.hour)}:${pad2(dt.minute)}:${pad2(dt.second)}"
-    val micros = (dt.nanosecond / 1_000).toString().padStart(6, '0')
-    return "$d $t.$micros${formatOffset(dt.offset, useZ = false)}"
+    val normalized = normalizeMinuteOffset(dt)
+    val d = "${pad4(normalized.year)}-${pad2(normalized.monthNumber)}-${pad2(normalized.dayOfMonth)}"
+    val t = "${pad2(normalized.hour)}:${pad2(normalized.minute)}:${pad2(normalized.second)}"
+    val micros = (normalized.nanosecond / 1_000).toString().padStart(6, '0')
+    return "$d $t.$micros${formatOffset(normalized.offset, useZ = false)}"
 }
 
 private fun formatOracleOffsetDateTime(dt: OffsetDateTime): String {
-    val d = "${pad4(dt.year)}-${pad2(dt.monthNumber)}-${pad2(dt.dayOfMonth)}"
-    val t = "${pad2(dt.hour)}:${pad2(dt.minute)}:${pad2(dt.second)}"
-    val micros = (dt.nanosecond / 1_000).toString().padStart(6, '0')
-    return "$d $t.$micros ${formatOffset(dt.offset, useZ = false)}"
+    val normalized = normalizeMinuteOffset(dt)
+    val d = "${pad4(normalized.year)}-${pad2(normalized.monthNumber)}-${pad2(normalized.dayOfMonth)}"
+    val t = "${pad2(normalized.hour)}:${pad2(normalized.minute)}:${pad2(normalized.second)}"
+    val micros = (normalized.nanosecond / 1_000).toString().padStart(6, '0')
+    return "$d $t.$micros ${formatOffset(normalized.offset, useZ = false)}"
 }
 
 private fun formatPostgresDefaultOffsetDateTime(dt: OffsetDateTime): String {
@@ -89,6 +91,10 @@ abstract class OffsetDateTimeColumnType<T> : ColumnType<T>(), IDateColumnType {
     private fun offsetDatetimeValueFromDB(value: Any): OffsetDateTime = when (value) {
         is OffsetDateTime -> value
         is Instant -> OffsetDateTime.ofInstant(value, UtcOffset.ZERO)
+        is Long -> OffsetDateTime.ofInstant(Instant.fromEpochMilliseconds(value), UtcOffset.ZERO)
+        // Keep Double before Int: Kotlin/JS compiles both to `typeof === 'number'`.
+        is Double -> OffsetDateTime.ofInstant(Instant.fromEpochMilliseconds(doubleToExactLong(value, "OffsetDateTime")), UtcOffset.ZERO)
+        is Int -> OffsetDateTime.ofInstant(Instant.fromEpochMilliseconds(value.toLong()), UtcOffset.ZERO)
         is String -> OffsetDateTime.parse(value)
         else -> error("Unexpected value: $value of ${value::class.simpleName}")
     }

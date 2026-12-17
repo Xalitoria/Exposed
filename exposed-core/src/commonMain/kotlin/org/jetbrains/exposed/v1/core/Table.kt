@@ -1,5 +1,3 @@
-@file:Suppress("INVISIBLE_REFERENCE", "INVISIBLE_MEMBER")
-
 package org.jetbrains.exposed.v1.core
 
 import org.jetbrains.exposed.v1.core.dao.id.CompositeIdTable
@@ -12,7 +10,6 @@ import org.jetbrains.exposed.v1.core.transactions.currentTransaction
 import org.jetbrains.exposed.v1.core.vendors.*
 import org.jetbrains.exposed.v1.exceptions.DuplicateColumnException
 import org.jetbrains.exposed.v1.core.decimal.BigDecimal
-import kotlin.internal.LowPriorityInOverloadResolution
 import kotlin.jvm.JvmName
 import kotlin.reflect.KClass
 import kotlin.uuid.Uuid
@@ -328,7 +325,10 @@ class Join(
         .takeIf { it.isNotEmpty() }
 
     /** Return `true` if the specified [table] is already in this join, `false` otherwise. */
-    fun alreadyInJoin(table: Table): Boolean = joinParts.any { it.joinPart == table }
+    fun alreadyInJoin(table: Table): Boolean =
+        this.table == table ||
+            (this.table as? Join)?.alreadyInJoin(table) == true ||
+            joinParts.any { it.joinPart == table || (it.joinPart as? Join)?.alreadyInJoin(table) == true }
 
     /** Represents a component of an existing join relation. */
     internal class JoinPart(
@@ -346,7 +346,7 @@ class Join(
         init {
             require(
                 joinType == JoinType.CROSS || conditions.isNotEmpty() || additionalConstraint != null
-            ) { "Missing join condition on $${this.joinPart}" }
+            ) { "Missing join condition on ${this.joinPart}" }
 
             require(joinPart !is Table || !lateral) {
                 "The LATERAL join can only be used with a subquery; it cannot be used to join table ${(joinPart as Table).tableName} directly."
@@ -411,11 +411,8 @@ open class Table(name: String = "") : ColumnSet(), DdlAware {
      * be the table name as is, so there would be no schema. If it is not quoted, whatever is after the dot is
      * considered to be the table name, and whatever is before the dot is considered to be the schema.
      */
-    val schemaName: String? = if (name.contains(".") && !name.isAlreadyQuoted()) {
-        name.substringBeforeLast(".")
-    } else {
-        null
-    }
+    val schemaName: String?
+        get() = tableName.takeIf { it.contains('.') && !it.isAlreadyQuoted() }?.substringBeforeLast('.')
 
     /**
      * Returns the table name without schema.
@@ -515,7 +512,7 @@ open class Table(name: String = "") : ColumnSet(), DdlAware {
             if (isNotOracle) removeAll { (name, _) -> name.startsWith("${generatedSignedCheckPrefix}long") }
         }
         return filteredChecks.mapIndexed { index, (name, op) ->
-            val resolvedName = name.ifBlank { "check_${tableNameWithSchemaSanitized}_$index" }
+            val resolvedName = name.trim().ifBlank { "check_${tableNameWithSchemaSanitized}_$index" }
             CheckConstraint.from(this@Table, resolvedName, op)
         }
     }
@@ -633,6 +630,7 @@ open class Table(name: String = "") : ColumnSet(), DdlAware {
             this(arrayOf(firstColumn) + columns.asList(), name)
 
         init {
+            require(columns.isNotEmpty()) { "Primary key must contain at least one column" }
             columns.sortWith(compareBy { !it.columnType.isAutoInc })
         }
     }
@@ -902,7 +900,7 @@ open class Table(name: String = "") : ColumnSet(), DdlAware {
 
     /**
      * Creates a character column, with the specified [name], for storing strings of arbitrary length using the specified [collate] type.
-     * If no collated type is specified, then the database default is used.
+     * If no collate type is specified, then the database default is used.
      *
      * Some database drivers do not load text content immediately (for performance and memory reasons),
      * which means that you can obtain column value only within the open transaction.
@@ -913,7 +911,7 @@ open class Table(name: String = "") : ColumnSet(), DdlAware {
 
     /**
      * Creates a character column, with the specified [name], for storing strings of _medium_ length using the specified [collate] type.
-     * If no collated type is specified, then the database default is used.
+     * If no collate type is specified, then the database default is used.
      *
      * Some database drivers do not load text content immediately (for performance and memory reasons),
      * which means that you can obtain column value only within the open transaction.
@@ -924,7 +922,7 @@ open class Table(name: String = "") : ColumnSet(), DdlAware {
 
     /**
      * Creates a character column, with the specified [name], for storing strings of _large_ length using the specified [collate] type.
-     * If no collated type is specified, then the database default is used.
+     * If no collate type is specified, then the database default is used.
      *
      * Some database drivers do not load text content immediately (for performance and memory reasons),
      * which means that you can obtain column value only within the open transaction.
@@ -1468,7 +1466,6 @@ open class Table(name: String = "") : ColumnSet(), DdlAware {
 
     /** Marks this [CompositeColumn] as nullable. */
     @Suppress("UNCHECKED_CAST")
-    @LowPriorityInOverloadResolution
     fun <T : Any, C : CompositeColumn<T>> C.nullable(): CompositeColumn<T?> = apply {
         nullable = true
         getRealColumns().filter { !it.columnType.nullable }.forEach {
@@ -1869,11 +1866,12 @@ open class Table(name: String = "") : ColumnSet(), DdlAware {
      * @param op The expression against which the newly inserted values will be compared.
      */
     fun <T> Column<T>.check(name: String = "", op: (Column<T>) -> Op<Boolean>): Column<T> = apply {
-        if (name.isEmpty() || table.checkConstraints.none { it.first.equals(name, true) }) {
-            table.checkConstraints.add(name to op(this))
+        val trimmedName = name.trim()
+        if (trimmedName.isEmpty() || table.checkConstraints.none { it.first.equals(trimmedName, true) }) {
+            table.checkConstraints.add(trimmedName to op(this))
         } else {
             exposedLogger
-                .warn("A CHECK constraint with name '$name' was ignored because there is already one with that name")
+                .warn("A CHECK constraint with name '$trimmedName' was ignored because there is already one with that name")
         }
     }
 
@@ -1885,11 +1883,12 @@ open class Table(name: String = "") : ColumnSet(), DdlAware {
      * @param op The expression against which the newly inserted values will be compared.
      */
     fun check(name: String = "", op: () -> Op<Boolean>) {
-        if (name.isEmpty() || checkConstraints.none { it.first.equals(name, true) }) {
-            checkConstraints.add(name to op())
+        val trimmedName = name.trim()
+        if (trimmedName.isEmpty() || checkConstraints.none { it.first.equals(trimmedName, true) }) {
+            checkConstraints.add(trimmedName to op())
         } else {
             exposedLogger
-                .warn("A CHECK constraint with name '$name' was ignored because there is already one with that name")
+                .warn("A CHECK constraint with name '$trimmedName' was ignored because there is already one with that name")
         }
     }
 
@@ -2034,7 +2033,7 @@ open class Table(name: String = "") : ColumnSet(), DdlAware {
 
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
-        if (other !is Table) return false
+        if (other !is Table || other is Alias<*>) return false
 
         if (tableName != other.tableName) return false
 
@@ -2257,6 +2256,9 @@ open class Table(name: String = "") : ColumnSet(), DdlAware {
      *
      * Use this for vendor-specific options that don't have a dedicated parameter class.
      *
+     * **Security note:** [sql] is emitted verbatim into DDL without validation or parameter binding.
+     * Never pass untrusted user input.
+     *
      * Example:
      * ```kotlin
      * object Users : Table("users") {
@@ -2288,10 +2290,22 @@ fun ColumnSet.targetTables(): List<Table> = when (this) {
 
 private val CHARSET_IDENTIFIER_REGEX = Regex("^[A-Za-z0-9_]+$")
 
-private fun String.isAlreadyQuoted(): Boolean =
-    listOf("\"", "'", "`").any { quoteString ->
-        startsWith(quoteString) && endsWith(quoteString)
+private fun String.isAlreadyQuoted(): Boolean {
+    if (length < 2) return false
+    val q = first()
+    if ((q != '"' && q != '\'' && q != '`') || last() != q) return false
+    val end = length - 1
+    var i = 1
+    while (i < end) {
+        if (this[i] == q) {
+            if (i + 1 >= end || this[i + 1] != q) return false
+            i += 2
+        } else {
+            i++
+        }
     }
+    return true
+}
 
 internal fun fallbackSequenceName(tableName: String, columnName: String): String {
     val q = if (tableName.contains('.')) "\"" else ""

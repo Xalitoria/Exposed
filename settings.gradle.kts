@@ -19,8 +19,5 @@ pluginManagement {
     }
 }
 
-dependencyResolutionManagement {
-    repositories {
-        mavenCentral()
-    }
-}
+// Repositories are declared per project in build.gradle.kts because Kotlin Multiplatform
+// registers project-level Node.js/Yarn distribution repositories under Gradle's default PREFER_PROJECT mode.

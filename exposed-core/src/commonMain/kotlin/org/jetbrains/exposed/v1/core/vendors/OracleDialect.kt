@@ -45,7 +45,10 @@ internal object OracleDataTypeProvider : DataTypeProvider() {
     override fun longAutoincType(): String = longType()
     override fun ulongType(): String = "NUMBER(20)"
     override fun ulongAutoincType(): String = "NUMBER(20)"
-    override fun varcharType(colLength: Int): String = "VARCHAR2($colLength CHAR)"
+    override fun varcharType(colLength: Int): String {
+        require(colLength > 0) { "VARCHAR2 column length must be positive, but was $colLength" }
+        return "VARCHAR2($colLength CHAR)"
+    }
     override fun textType(): String = "CLOB"
     override fun mediumTextType(): String = textType()
     override fun largeTextType(): String = textType()
@@ -56,8 +59,9 @@ internal object OracleDataTypeProvider : DataTypeProvider() {
     }
 
     override fun binaryType(length: Int): String {
+        require(length > 0) { "RAW column length must be positive, but was $length" }
         @Suppress("MagicNumber")
-        return if (length < 2000) "RAW($length)" else binaryType()
+        return if (length <= 2000) "RAW($length)" else binaryType()
     }
 
     override fun uuidType(): String {
@@ -91,7 +95,10 @@ internal object OracleDataTypeProvider : DataTypeProvider() {
 
     override fun jsonType(): String = "VARCHAR2(4000)"
 
-    override fun hexToDb(hexString: String): String = "HEXTORAW('$hexString')"
+    override fun hexToDb(hexString: String): String {
+        requireValidHexString(hexString)
+        return "HEXTORAW('$hexString')"
+    }
 }
 
 @Suppress("TooManyFunctions")
@@ -152,11 +159,14 @@ internal object OracleFunctionProvider : FunctionProvider() {
             appendStringArgument(it)
         }
         +")"
-        expr.orderBy.singleOrNull()?.let { (col, order) ->
-            append(" WITHIN GROUP (ORDER BY ")
-            currentDialect.dataTypeProvider.precessOrderByClause(this, col, order)
-            append(")")
+        append(" WITHIN GROUP (ORDER BY ")
+        val orderBy = expr.orderBy.singleOrNull()
+        if (orderBy != null) {
+            currentDialect.dataTypeProvider.precessOrderByClause(this, orderBy.first, orderBy.second)
+        } else {
+            append("NULL")
         }
+        append(")")
     }
 
     override fun <T : String?> locate(
@@ -208,9 +218,7 @@ internal object OracleFunctionProvider : FunctionProvider() {
     }
 
     override fun <T> second(expr: Expression<T>, queryBuilder: QueryBuilder): Unit = queryBuilder {
-        append("Extract(SECOND FROM ")
-        append(expr)
-        append(")")
+        append("CAST(FLOOR(EXTRACT(SECOND FROM ", expr, ")) AS INTEGER)")
     }
 
     override fun <T> vectorDistance(
@@ -281,19 +289,26 @@ internal object OracleFunctionProvider : FunctionProvider() {
         valuesSize: Int,
         transaction: Transaction
     ): String {
-        val standardInsert = insert(ignore, table, columns, expr, transaction)
-        if (valuesSize <= 1 || columns.isEmpty()) return standardInsert
-
         val autoIncColumn = table.autoIncColumn
         val nextValExpression = autoIncColumn?.autoIncColumnType?.nextValExpression?.takeIf { autoIncColumn !in columns }
-        if (nextValExpression == null) return standardInsert
+        if (valuesSize <= 1 || nextValExpression == null) {
+            return super.insertMultiRowValues(ignore, table, columns, expr, valuesSize, transaction)
+        }
+        if (ignore) {
+            transaction.throwUnsupportedException("There's no generic SQL for INSERT IGNORE. There must be vendor specific implementation.")
+        }
+        if (columns.isEmpty()) {
+            return "INSERT INTO ${transaction.identity(table)} (${transaction.identity(autoIncColumn)}) " +
+                "SELECT $nextValExpression FROM DUAL CONNECT BY LEVEL <= $valuesSize"
+        }
 
         // Oracle requires special handling of sequence.NEXTVAL since Exposed does not map these to IDENTITY columns;
         // otherwise Oracle 12c+ could use INSERT ALL INTO ... INTO ... INTO ...
+        val columnsExpr = (columns + autoIncColumn).joinToString(prefix = "(", postfix = ")") { transaction.identity(it) }
         val exprColumns = columns.joinToString { transaction.identity(it) }
         val newExpr = "SELECT DATA.*, $nextValExpression FROM ($expr) DATA($exprColumns)"
 
-        return "${standardInsert.substringBefore(" VALUES ")} $newExpr"
+        return "INSERT INTO ${transaction.identity(table)} $columnsExpr $newExpr"
     }
 
     override fun update(
@@ -303,7 +318,16 @@ internal object OracleFunctionProvider : FunctionProvider() {
         where: Op<Boolean>?,
         transaction: Transaction
     ): String {
-        val def = super.update(target, columnsAndValues, null, where, transaction)
+        val wrappedWhere = if (where != null && limit != null) {
+            object : Op<Boolean>() {
+                override fun toQueryBuilder(queryBuilder: QueryBuilder) {
+                    queryBuilder.append('(', where, ')')
+                }
+            }
+        } else {
+            where
+        }
+        val def = super.update(target, columnsAndValues, null, wrappedWhere, transaction)
         return def.appendLimitClause(limit, endsWithWhere = where != null)
     }
 
@@ -327,8 +351,7 @@ internal object OracleFunctionProvider : FunctionProvider() {
         +"SELECT "
         columnsToSelect.values.appendTo { +it }
         +" FROM "
-        @OptIn(InternalApi::class)
-        targets.describe(currentTransaction(), this)
+        targets.describe(transaction, this)
         where?.let {
             +" WHERE "
             +it
@@ -351,30 +374,16 @@ internal object OracleFunctionProvider : FunctionProvider() {
         toString()
     }
 
-    override fun upsert(
-        table: Table,
+    override fun QueryBuilder.appendUpsertSource(
         data: List<Pair<Column<*>, Any?>>,
-        expression: String,
-        onUpdate: List<Pair<Column<*>, Any?>>,
-        keyColumns: List<Column<*>>,
-        where: Op<Boolean>?,
+        dataColumns: List<Column<*>>,
         transaction: Transaction
-    ): String {
-        val statement = super.upsert(table, data, expression, onUpdate, keyColumns, where, transaction)
-
-        val dualTable = data.appendTo(QueryBuilder(true), prefix = "(SELECT ", postfix = " FROM DUAL) S") { (column, value) ->
+    ) {
+        data.appendTo(prefix = "(SELECT ", postfix = " FROM DUAL) S") { (column, value) ->
             registerArgument(column, value)
             +" AS "
             append(transaction.identity(column))
-        }.toString()
-
-        val (leftReserved, rightReserved) = " USING " to " ON "
-        val leftIndex = statement.indexOf(leftReserved)
-        check(leftIndex >= 0) { "Expected '$leftReserved' clause in UPSERT statement" }
-        val leftBoundary = leftIndex + leftReserved.length
-        val rightBoundary = statement.indexOf(rightReserved, startIndex = leftBoundary)
-        check(rightBoundary >= 0) { "Expected '$rightReserved' clause in UPSERT statement" }
-        return statement.replaceRange(leftBoundary, rightBoundary, dualTable)
+        }
     }
 
     override fun delete(
@@ -384,7 +393,8 @@ internal object OracleFunctionProvider : FunctionProvider() {
         limit: Int?,
         transaction: Transaction
     ): String {
-        val def = super.delete(ignore, table, where, null, transaction)
+        val wrappedWhere = if (where != null && limit != null) "($where)" else where
+        val def = super.delete(ignore, table, wrappedWhere, null, transaction)
         return def.appendLimitClause(limit, endsWithWhere = where != null)
     }
 
@@ -413,12 +423,11 @@ internal object OracleFunctionProvider : FunctionProvider() {
             )
         targets.checkJoinTypes(StatementType.DELETE)
 
-        @OptIn(InternalApi::class)
         return with(QueryBuilder(true)) {
             +"DELETE (SELECT "
             tableToDelete.columns.appendTo { +it }
             +" FROM "
-            targets.describe(currentTransaction(), this)
+            targets.describe(transaction, this)
             where?.let {
                 +" WHERE "
                 +it
@@ -432,6 +441,7 @@ internal object OracleFunctionProvider : FunctionProvider() {
     }
 
     override fun queryLimitAndOffset(size: Int?, offset: Long, alreadyOrdered: Boolean): String = buildString {
+        validateLimitAndOffset(size, offset)
         if (offset > 0) {
             append("OFFSET $offset ROWS")
         }
@@ -516,48 +526,40 @@ open class OracleDialect : VendorDialect(dialectName, OracleDataTypeProvider, Or
     }
 
     override fun modifyColumn(column: Column<*>, columnDiff: ColumnDiff): List<String> {
-        return super.modifyColumn(column, columnDiff)
-            .map {
-                it.replace("MODIFY COLUMN", "MODIFY")
-            }
-            .let { statements ->
-                if (!columnDiff.nullability) {
-                    statements.map { stmt ->
-                        if (column.columnType.nullable) {
-                            val stripped = stmt.replace(" NULL ", " ")
-                            if (stripped.endsWith(" NULL") && !stripped.endsWith(" NOT NULL")) {
-                                stripped.removeSuffix(" NULL")
-                            } else {
-                                stripped
-                            }
-                        } else {
-                            stmt.replace(" NOT NULL", "")
-                        }
-                    }
-                } else {
-                    statements
-                }
-            }
-            .let { statements ->
-                statements + if (columnDiff.comment) setColumnComment(column, column.columnComment) else emptyList()
-            }
+        @OptIn(InternalApi::class)
+        val tableName = currentTransaction().identity(column.table)
+        val modifyStmt = "ALTER TABLE $tableName MODIFY ${column.descriptionDdl(modify = true, includeNullability = columnDiff.nullability)}"
+        return if (columnDiff.comment) {
+            listOf(modifyStmt) + setColumnComment(column, column.columnComment)
+        } else {
+            listOf(modifyStmt)
+        }
     }
 
     override fun createDatabase(name: String): String {
         @OptIn(InternalApi::class)
-        return "CREATE DATABASE ${identifierManager.quoteIfNecessary(name.inProperCase())}"
+        return "CREATE DATABASE ${identifierManager.quoteSingleIdentifier(name.inProperCase())}"
     }
 
     override fun listDatabases(): String = error("This operation is not supported by Oracle dialect")
 
-    override fun dropDatabase(name: String): String = "DROP DATABASE"
+    /**
+     * Returns `DROP DATABASE`. Oracle does not accept a database name argument in `DROP DATABASE`
+     * (it drops the currently mounted exclusive database), so [name] is ignored.
+     */
+    override fun dropDatabase(name: String): String {
+        if (name.isNotEmpty()) {
+            exposedLogger.warn("Oracle DROP DATABASE does not accept a database name; ignoring '$name'")
+        }
+        return "DROP DATABASE"
+    }
 
     override fun setSchema(schema: Schema): String = "ALTER SESSION SET CURRENT_SCHEMA = ${schema.identifier}"
 
     override fun createSchema(schema: Schema): String = buildString {
         if ((schema.quota == null) xor (schema.on == null)) {
             @Suppress("UseRequire")
-            throw IllegalArgumentException("You must either provide both <quota> and <on> options or non of them")
+            throw IllegalArgumentException("You must either provide both <quota> and <on> options or none of them")
         }
         val password = requireNotNull(schema.password) {
             "Oracle schema creation requires a non-null password"
@@ -571,10 +573,10 @@ open class OracleDialect : VendorDialect(dialectName, OracleDataTypeProvider, Or
 
         append("CREATE USER ", schema.identifier)
         append(" IDENTIFIED BY \"", password, "\"")
-        appendIfNotNull(" DEFAULT TABLESPACE", schema.defaultTablespace?.let { identifierManager.quoteIfNecessary(it) })
-        appendIfNotNull(" TEMPORARY TABLESPACE", schema.temporaryTablespace?.let { identifierManager.quoteIfNecessary(it) })
+        appendIfNotNull(" DEFAULT TABLESPACE", schema.defaultTablespace?.let { identifierManager.quoteSingleIdentifier(it) })
+        appendIfNotNull(" TEMPORARY TABLESPACE", schema.temporaryTablespace?.let { identifierManager.quoteSingleIdentifier(it) })
         appendIfNotNull(" QUOTA", schema.quota)
-        appendIfNotNull(" ON", schema.on?.let { identifierManager.quoteIfNecessary(it) })
+        appendIfNotNull(" ON", schema.on?.let { identifierManager.quoteSingleIdentifier(it) })
     }
 
     override fun dropSchema(schema: Schema, cascade: Boolean): String = buildString {
@@ -601,6 +603,6 @@ open class OracleDialect : VendorDialect(dialectName, OracleDataTypeProvider, Or
 }
 
 private val ORACLE_JSON_EXISTS_OPTIONAL_REGEX = Regex(
-    "^\\s*(?:(?:ERROR|TRUE|FALSE|DEFAULT\\s+[A-Za-z0-9_]+)\\s+ON\\s+(?:ERROR|EMPTY))(?:\\s+(?:ERROR|TRUE|FALSE|DEFAULT\\s+[A-Za-z0-9_]+)\\s+ON\\s+(?:ERROR|EMPTY))*\\s*$",
+    "^[ \\t]*(?:(?:ERROR|TRUE|FALSE)[ \\t]+ON[ \\t]+ERROR(?:[ \\t]+(?:ERROR|TRUE|FALSE)[ \\t]+ON[ \\t]+EMPTY)?|(?:ERROR|TRUE|FALSE)[ \\t]+ON[ \\t]+EMPTY)[ \\t]*$",
     RegexOption.IGNORE_CASE
 )

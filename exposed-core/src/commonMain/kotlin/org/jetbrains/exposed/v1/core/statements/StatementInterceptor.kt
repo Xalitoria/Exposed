@@ -30,35 +30,32 @@ interface StatementInterceptor {
     /**
      * Performs steps before a [transaction] is committed.
      *
-     * Additionally, this is called right after `keepUserDataInTransactionStoreOnCommit()`, which has defined the required
-     * information that must not be lost.
+     * Transaction implementations that maintain a `userData` store may invoke
+     * [keepUserDataInTransactionStoreOnCommit] immediately prior to this callback.
      */
     fun beforeCommit(transaction: Transaction) {}
 
-    /**
-     * Performs steps after a [transaction] is committed.
-     *
-     * At the point when this is called, the [transaction] has had restored any required information held from before
-     * the transaction was committed.
-     */
+    /** Performs steps after a [transaction] is committed. */
     fun afterCommit(transaction: Transaction) {}
 
     /** Performs steps before a rollback operation is issued on a [transaction]. */
     fun beforeRollback(transaction: Transaction) {}
 
-    /**
-     * Performs steps after a rollback operation is issued on a [transaction].
-     *
-     * Any information stored in the [transaction]'s `userData` will be cleared directly after this method is called.
-     */
+    /** Performs steps after a rollback operation is issued on a [transaction]. */
     fun afterRollback(transaction: Transaction) {}
 
     /**
-     * Returns a mapping of [userData] that ensures required information is not lost from the transaction scope
-     * once the transaction is committed. This function will be called directly ahead of the call to `beforeCommit()`.
+     * Returns entries from [userData] that should be retained across a commit for transaction implementations
+     * that maintain a `userData` store. Not invoked by transaction implementations without a `userData` store
+     * (such as `KmpTransaction`).
      */
     fun keepUserDataInTransactionStoreOnCommit(userData: Map<Key<*>, Any?>): Map<Key<*>, Any?> = emptyMap()
 }
 
-/** Represents a [StatementInterceptor] that is loaded whenever a [Transaction] instance is initialized. */
+/**
+ * Marker subtype of [StatementInterceptor] retained for API compatibility.
+ *
+ * Automatic discovery (such as JVM `ServiceLoader`) is not performed in this multiplatform fork;
+ * register interceptors explicitly on each transaction (for example via `KmpTransaction.registerInterceptor`).
+ */
 interface GlobalStatementInterceptor : StatementInterceptor

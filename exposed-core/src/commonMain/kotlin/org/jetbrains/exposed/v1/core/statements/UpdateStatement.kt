@@ -20,6 +20,10 @@ import org.jetbrains.exposed.v1.exceptions.throwUnsupportedException
 open class UpdateStatement(val targetsSet: ColumnSet, val limit: Int?, val where: Op<Boolean>? = null) :
     UpdateBuilder<Int>(StatementType.UPDATE, targetsSet.targetTables()) {
 
+    init {
+        require(limit == null || limit >= 0) { "limit must be non-negative: $limit" }
+    }
+
     /** The initial list of columns to update with their updated values. */
     open val firstDataSet: List<Pair<Column<*>, Any?>>
         get() {
@@ -45,22 +49,24 @@ open class UpdateStatement(val targetsSet: ColumnSet, val limit: Int?, val where
     }
 
     override fun arguments(): Iterable<Iterable<Pair<IColumnType<*>, Any?>>> = QueryBuilder(true).run {
-        val dialect = currentDialect
         when (targetsSet) {
-            is Join if dialect is OracleDialect -> {
-                registerAdditionalArgs(targetsSet)
-                registerWhereArg()
-                registerUpdateArgs()
-            }
-            is Join if (dialect is SQLServerDialect || dialect is PostgreSQLDialect) -> {
-                registerUpdateArgs()
-                registerAdditionalArgs(targetsSet)
-                registerWhereArg()
-            }
-            is Join -> {
-                registerAdditionalArgs(targetsSet)
-                registerUpdateArgs()
-                registerWhereArg()
+            is Join -> when (currentDialect) {
+                is OracleDialect -> {
+                    registerOracleExpressionUpdateArgs()
+                    registerColumnSetArgs(targetsSet)
+                    registerWhereArg()
+                    registerOracleNonExpressionUpdateArgs()
+                }
+                is SQLServerDialect, is PostgreSQLDialect -> {
+                    registerUpdateArgs()
+                    registerSplitJoinArgs(targetsSet)
+                    registerWhereArg()
+                }
+                else -> {
+                    registerColumnSetArgs(targetsSet)
+                    registerUpdateArgs()
+                    registerWhereArg()
+                }
             }
             else -> {
                 registerUpdateArgs()
@@ -79,10 +85,42 @@ open class UpdateStatement(val targetsSet: ColumnSet, val limit: Int?, val where
         values.forEach { registerArgument(it.key, it.value) }
     }
 
-    private fun QueryBuilder.registerAdditionalArgs(join: Join) {
-        join.joinParts.forEach {
-            (it.joinPart as? QueryAlias)?.query?.prepareSQL(this)
-            it.additionalConstraint?.invoke()?.toQueryBuilder(this)
+    private fun QueryBuilder.registerOracleExpressionUpdateArgs() {
+        @OptIn(InternalApi::class)
+        values.values.filterIsInstance<Expression<*>>().distinct().forEach { append(it) }
+    }
+
+    private fun QueryBuilder.registerOracleNonExpressionUpdateArgs() {
+        @OptIn(InternalApi::class)
+        values.forEach { (col, value) ->
+            if (value !is Expression<*>) {
+                registerArgument(col, value)
+            }
         }
+    }
+}
+
+internal fun QueryBuilder.registerColumnSetArgs(columnSet: ColumnSet) {
+    when (columnSet) {
+        is QueryAlias -> columnSet.query.prepareSQL(this)
+        is Join -> {
+            registerColumnSetArgs(columnSet.table)
+            columnSet.joinParts.forEach { part ->
+                registerColumnSetArgs(part.joinPart)
+                if (part.joinType != JoinType.CROSS) {
+                    part.appendConditions(this)
+                }
+            }
+        }
+    }
+}
+
+internal fun QueryBuilder.registerSplitJoinArgs(join: Join) {
+    registerColumnSetArgs(join.table)
+    join.joinParts.forEach { part ->
+        registerColumnSetArgs(part.joinPart)
+    }
+    join.joinParts.forEach { part ->
+        part.appendConditions(this)
     }
 }

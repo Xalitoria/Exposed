@@ -2,7 +2,7 @@ package org.jetbrains.exposed.v1.core.vendors
 
 /** Returns a map of vendor specific keywords. */
 val VENDORS_KEYWORDS: Map<String, List<String>> = mapOf(
-    OracleDialect.dialectName to listOf("COMMENT", "NUMBER", "UID")
+    OracleDialect.dialectName to listOf("COMMENT", "UID")
 )
 
 /** Returns a set with all the keywords that are part of the SQL:2003 standard. */
@@ -163,6 +163,7 @@ val ANSI_SQL_2003_KEYWORDS: Set<String> = setOf(
     "ELSE",
     "END",
     "EQUALS",
+    "ESCAPE",
     "EVERY",
     "EXCEPT",
     "EXCEPTION",

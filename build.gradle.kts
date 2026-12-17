@@ -1,9 +1,6 @@
 import com.vanniktech.maven.publish.MavenPublishBaseExtension
+import org.gradle.api.publish.maven.tasks.PublishToMavenRepository
 import org.jetbrains.exposed.gradle.configureMavenCentralMetadata
-
-plugins {
-    alias(libs.plugins.maven.publish) apply false
-}
 
 allprojects {
     group = rootProject.group
@@ -29,14 +26,40 @@ subprojects {
 }
 
 fun signPublicationIfKeyPresent(project: Project, publication: MavenPublishBaseExtension) {
-    val keyId = project.providers.environmentVariable("SIGNING_KEY_ID").orNull
-    val signingKey = project.providers.environmentVariable("SIGNING_KEY").orNull
-    val signingKeyPassphrase = project.providers.environmentVariable("SIGNING_PASSWORD").orNull
-    if (!signingKey.isNullOrBlank()) {
+    val keyId = project.providers.environmentVariable("SIGNING_KEY_ID").orNull?.takeIf { it.isNotBlank() }
+    val signingKey = project.providers.environmentVariable("SIGNING_KEY").orNull?.takeIf { it.isNotBlank() }
+    val signingKeyPassphrase = project.providers.environmentVariable("SIGNING_PASSWORD").orNull.orEmpty()
+    if (signingKey != null) {
         project.pluginManager.apply("signing")
         project.extensions.configure<SigningExtension>("signing") {
-            useInMemoryPgpKeys(keyId, preprocessPrivateGpgKey(signingKey), signingKeyPassphrase)
+            val processedKey = preprocessPrivateGpgKey(signingKey)
+            if (keyId != null) {
+                useInMemoryPgpKeys(keyId, processedKey, signingKeyPassphrase)
+            } else {
+                useInMemoryPgpKeys(processedKey, signingKeyPassphrase)
+            }
             publication.signAllPublications()
+        }
+    } else {
+        val versionString = project.version.toString()
+        if (!versionString.endsWith("-SNAPSHOT")) {
+            val projectPath = project.path
+            val remoteLifecycleTasks = setOf(
+                "$projectPath:publish",
+                "$projectPath:publishToMavenCentral",
+                "$projectPath:publishAndReleaseToMavenCentral",
+            )
+            project.gradle.taskGraph.whenReady {
+                val hasRemotePublish = allTasks.any { task ->
+                    (task is PublishToMavenRepository && task.path.startsWith("$projectPath:")) ||
+                        task.path in remoteLifecycleTasks
+                }
+                if (hasRemotePublish) {
+                    throw GradleException(
+                        "SIGNING_KEY must be set when publishing non-SNAPSHOT release $versionString for $projectPath."
+                    )
+                }
+            }
         }
     }
 }
@@ -57,7 +80,7 @@ private fun preprocessPrivateGpgKey(key: String): String {
             "Single-line SIGNING_KEY contains ASCII-armor headers (':'). " +
                 "Provide a standard multi-line (or \\n-escaped) ASCII-armored PGP private key."
         }
-        val body = inner.split(' ').filter { it.isNotEmpty() }.joinToString("\n")
+        val body = inner.split(Regex("\\s+")).filter { it.isNotEmpty() }.joinToString("\n")
         return "$prefix\n\n$body\n$suffix"
     }
     return normalized

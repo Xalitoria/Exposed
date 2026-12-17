@@ -2,7 +2,6 @@
 **/.idea/*
 !.idea/vcs.xml
 !.idea/icon.svg
-!.idea/detekt.xml
 !.idea/externalDependencies.xml
 .gradle/
 out/
@@ -13,4 +12,3 @@ classes/
 .kotlin
 /.run/
 /issues/github/
-/issues/youtrack/

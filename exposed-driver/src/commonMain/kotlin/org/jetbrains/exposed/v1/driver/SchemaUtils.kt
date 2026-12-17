@@ -8,8 +8,11 @@ import org.jetbrains.exposed.v1.core.Schema
 import org.jetbrains.exposed.v1.core.SchemaUtilityApi
 import org.jetbrains.exposed.v1.core.Table
 import org.jetbrains.exposed.v1.core.transactions.withThreadLocalTransaction
+import org.jetbrains.exposed.v1.core.vendors.DatabaseDialect
+import org.jetbrains.exposed.v1.core.vendors.H2Dialect
 import org.jetbrains.exposed.v1.core.vendors.MysqlDialect
 import org.jetbrains.exposed.v1.core.vendors.SQLiteDialect
+import org.jetbrains.exposed.v1.exceptions.ExposedSQLException
 import org.jetbrains.exposed.v1.exceptions.SqlException
 
 /**
@@ -46,27 +49,60 @@ object SchemaUtils : SchemaUtilityApi() {
         return result
     }
 
-    @OptIn(InternalApi::class)
-    private fun Table.isQuotedName(): Boolean {
-        val raw = tableNameWithoutScheme.trim()
-        if (raw.length < 2) return false
-        return (raw.startsWith('"') && raw.endsWith('"')) ||
-            (raw.startsWith('`') && raw.endsWith('`')) ||
-            (raw.startsWith('[') && raw.endsWith(']'))
+    private fun isWrappedInQuotes(trimmed: String, open: Char, close: Char): Boolean {
+        if (trimmed.length < 2 || trimmed.first() != open || trimmed.last() != close) return false
+        val end = trimmed.length - 1
+        var i = 1
+        while (i < end) {
+            if (trimmed[i] == close) {
+                if (i + 1 >= end || trimmed[i + 1] != close) return false
+                i += 2
+            } else {
+                i++
+            }
+        }
+        return true
     }
+
+    private fun isQuotedIdentifier(raw: String): Boolean {
+        val trimmed = raw.trim()
+        return isWrappedInQuotes(trimmed, '"', '"') ||
+            isWrappedInQuotes(trimmed, '`', '`') ||
+            isWrappedInQuotes(trimmed, '[', ']')
+    }
+
+    @OptIn(InternalApi::class)
+    private fun Table.isQuotedName(): Boolean = isQuotedIdentifier(tableNameWithoutScheme)
 
     private fun String.unquoteSingleOuter(): String {
         val trimmed = trim()
-        if (trimmed.length < 2) return trimmed
         return when {
-            trimmed.startsWith('"') && trimmed.endsWith('"') ->
+            isWrappedInQuotes(trimmed, '"', '"') ->
                 trimmed.substring(1, trimmed.length - 1).replace("\"\"", "\"")
-            trimmed.startsWith('`') && trimmed.endsWith('`') ->
+            isWrappedInQuotes(trimmed, '`', '`') ->
                 trimmed.substring(1, trimmed.length - 1).replace("``", "`")
-            trimmed.startsWith('[') && trimmed.endsWith(']') ->
+            isWrappedInQuotes(trimmed, '[', ']') ->
                 trimmed.substring(1, trimmed.length - 1).replace("]]", "]")
             else -> trimmed
         }
+    }
+
+    private fun DatabaseDialect.isInlineCommentDialect(): Boolean {
+        val isH2MysqlMode = this is H2Dialect && (
+            h2Mode == H2Dialect.H2CompatibilityMode.MySQL ||
+                h2Mode == H2Dialect.H2CompatibilityMode.MariaDB
+            )
+        return this is MysqlDialect || isH2MysqlMode
+    }
+
+    private inline fun <R> wrapSql(tx: KmpTransaction, block: () -> R): R = try {
+        block()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: ExposedSQLException) {
+        throw e
+    } catch (e: SqlException) {
+        throw ExposedSQLException(e, emptyList(), tx)
     }
 
     private fun Table.unquotedSchemaName(): String? =
@@ -85,11 +121,17 @@ object SchemaUtils : SchemaUtilityApi() {
     }
 
     @OptIn(InternalApi::class)
+    private fun findMatchingTableName(
+        table: Table,
+        existingNames: List<String>,
+        preserveCasing: Boolean
+    ): String? = existingNames.firstOrNull { matchesTableName(table, it, preserveCasing) }
+
     private fun matchesTableName(
         table: Table,
         existingNames: List<String>,
         preserveCasing: Boolean
-    ): Boolean = existingNames.any { matchesTableName(table, it, preserveCasing) }
+    ): Boolean = findMatchingTableName(table, existingNames, preserveCasing) != null
 
     private suspend fun fetchExistingTablesBySchema(
         tx: KmpTransaction,
@@ -97,13 +139,100 @@ object SchemaUtils : SchemaUtilityApi() {
     ): Map<String?, List<String>> {
         val conn = tx.connection()
         val schemas = tables.map { it.unquotedSchemaName() }.distinct()
-        return schemas.associateWith { schema -> conn.listTables(schema) }
+        return schemas.associateWith { schema -> wrapSql(tx) { conn.listTables(schema) } }
+    }
+
+    private fun skipDdlWhitespace(sql: String, start: Int): Int {
+        var i = start
+        while (i < sql.length && sql[i].isWhitespace()) i++
+        return i
+    }
+
+    private fun readDdlToken(sql: String, start: Int): Triple<String, Boolean, Int>? {
+        val i = skipDdlWhitespace(sql, start)
+        if (i >= sql.length) return null
+        val c = sql[i]
+        val closeChar = when (c) {
+            '"' -> '"'
+            '`' -> '`'
+            '[' -> ']'
+            else -> null
+        }
+        if (closeChar != null) {
+            var j = i + 1
+            while (j < sql.length) {
+                if (sql[j] == closeChar) {
+                    if (j + 1 < sql.length && sql[j + 1] == closeChar) {
+                        j += 2
+                    } else {
+                        return Triple(sql.substring(i, j + 1), true, j + 1)
+                    }
+                } else {
+                    j++
+                }
+            }
+            return Triple(sql.substring(i), true, sql.length)
+        }
+        if (c.isLetterOrDigit() || c == '_' || c == '$') {
+            var j = i + 1
+            while (j < sql.length && (sql[j].isLetterOrDigit() || sql[j] == '_' || sql[j] == '$')) j++
+            return Triple(sql.substring(i, j), false, j)
+        }
+        return Triple(c.toString(), false, i + 1)
+    }
+
+    private fun isDeferredDdlStatement(trimmed: String): Boolean {
+        val t1 = readDdlToken(trimmed, 0) ?: return false
+        if (!t1.second && t1.first.equals("COMMENT", ignoreCase = true)) {
+            val t2 = readDdlToken(trimmed, t1.third) ?: return false
+            return !t2.second && t2.first.equals("ON", ignoreCase = true)
+        }
+        if (t1.second || !t1.first.equals("ALTER", ignoreCase = true)) return false
+        val t2 = readDdlToken(trimmed, t1.third) ?: return false
+        if (t2.second || !t2.first.equals("TABLE", ignoreCase = true)) return false
+
+        var pos = t2.third
+        // Skip optional ONLY / IF EXISTS modifiers before the table name
+        var next = readDdlToken(trimmed, pos) ?: return false
+        if (!next.second && next.first.equals("ONLY", ignoreCase = true)) {
+            pos = next.third
+            next = readDdlToken(trimmed, pos) ?: return false
+        }
+        if (!next.second && next.first.equals("IF", ignoreCase = true)) {
+            val existsTok = readDdlToken(trimmed, next.third)
+            if (existsTok != null && !existsTok.second && existsTok.first.equals("EXISTS", ignoreCase = true)) {
+                pos = existsTok.third
+                next = readDdlToken(trimmed, pos) ?: return false
+            }
+        }
+        // Skip possibly schema-qualified table identifier (e.g. schema.table or "s"."t")
+        pos = next.third
+        while (true) {
+            val dotPos = skipDdlWhitespace(trimmed, pos)
+            if (dotPos < trimmed.length && trimmed[dotPos] == '.') {
+                val part = readDdlToken(trimmed, dotPos + 1) ?: return false
+                pos = part.third
+            } else {
+                break
+            }
+        }
+        val action = readDdlToken(trimmed, pos) ?: return false
+        if (action.second || !action.first.equals("ADD", ignoreCase = true)) return false
+        val target = readDdlToken(trimmed, action.third) ?: return false
+        if (target.second) return false
+        if (target.first.equals("CONSTRAINT", ignoreCase = true)) return true
+        if (target.first.equals("FOREIGN", ignoreCase = true)) {
+            val keyTok = readDdlToken(trimmed, target.third) ?: return false
+            return !keyTok.second && keyTok.first.equals("KEY", ignoreCase = true)
+        }
+        return false
     }
 
     /**
-     * Partitions DDL statements so sequences, tables, and indexes are created across all tables
-     * BEFORE deferred `ALTER TABLE ... ADD CONSTRAINT` (FK) and `COMMENT` statements, ensuring
-     * mutual foreign-key cycles (`A <-> B`) succeed cleanly.
+     * Partitions DDL statements so sequences, tables, `ALTER TABLE ... ADD` column additions, and
+     * indexes are executed across all tables BEFORE deferred `ALTER TABLE ... ADD CONSTRAINT` /
+     * `ADD FOREIGN KEY` and `COMMENT ON` statements, ensuring mutual foreign-key cycles (`A <-> B`)
+     * succeed cleanly and newly added columns exist before indexes referencing them are created.
      */
     private fun partitionCreateDdl(statements: List<String>): List<String> {
         val phase1 = mutableListOf<String>()
@@ -111,8 +240,7 @@ object SchemaUtils : SchemaUtilityApi() {
         for (sql in statements) {
             val trimmed = sql.trim()
             if (trimmed.isEmpty()) continue
-            val upper = trimmed.uppercase()
-            if (upper.startsWith("ALTER TABLE") || upper.startsWith("COMMENT ON")) {
+            if (isDeferredDdlStatement(trimmed)) {
                 phase2.add(sql)
             } else {
                 phase1.add(sql)
@@ -154,8 +282,12 @@ object SchemaUtils : SchemaUtilityApi() {
      * Drops all specified [tables] in reverse foreign-key dependency order, handling mutual FK cycles.
      *
      * On SQLite, `PRAGMA foreign_keys` cannot be toggled inside an active transaction, so cyclic drops
-     * enable `PRAGMA defer_foreign_keys = ON` (if not already enabled) and clear rows from the target
-     * tables before issuing `DROP TABLE` without altering the configured `PRAGMA foreign_keys` setting.
+     * enable `PRAGMA defer_foreign_keys = ON` (if not already enabled), first set nullable cyclic
+     * foreign-key columns to `NULL` (so `ON DELETE RESTRICT` on nullable FKs does not block removal),
+     * and then delete rows from existing target tables before issuing `DROP TABLE` without altering
+     * the configured `PRAGMA foreign_keys` setting. Non-nullable cyclic foreign keys declared with
+     * `ON DELETE RESTRICT` cannot be deleted inside a SQLite transaction when `PRAGMA foreign_keys = ON`
+     * because SQLite enforces `RESTRICT` immediately even with `defer_foreign_keys = ON`.
      */
     @OptIn(InternalApi::class)
     suspend fun drop(vararg tables: Table) {
@@ -164,6 +296,13 @@ object SchemaUtils : SchemaUtilityApi() {
         val tableSet = tables.toSet()
         val sorted = sortTablesByReferences(tables.toList()).reversed()
         val needsSqliteFkDefer = tx.db.dialect is SQLiteDialect && hasForeignKeyCycle(sorted)
+        val existingSqliteTables = if (needsSqliteFkDefer) {
+            val existingBySchema = fetchExistingTablesBySchema(tx, sorted)
+            val preserveCasing = tx.db.config.preserveIdentifierCasing
+            sorted.filter { matchesTableName(it, existingBySchema[it.unquotedSchemaName()].orEmpty(), preserveCasing) }
+        } else {
+            emptyList()
+        }
         val (preDropFkStatements, sqliteClearStatements, dropStatements) = withThreadLocalTransaction(tx) {
             val fkDrops = mutableListOf<String>()
             // On dialects without DROP TABLE ... CASCADE (like MySQL), drop cyclic FKs first.
@@ -177,7 +316,21 @@ object SchemaUtils : SchemaUtilityApi() {
                 }
             }
             val clearStmts = if (needsSqliteFkDefer) {
-                sorted.map { "DELETE FROM ${tx.identity(it)}" }
+                buildList {
+                    for (table in existingSqliteTables) {
+                        val nullableCyclicCols = table.foreignKeys
+                            .filter { fk -> fk.targetTable in tableSet && fk.targetTable != table }
+                            .flatMap { fk -> fk.from.filter { it.columnType.nullable } }
+                            .distinct()
+                        if (nullableCyclicCols.isNotEmpty()) {
+                            val assignments = nullableCyclicCols.joinToString(", ") { "${tx.identity(it)} = NULL" }
+                            add("UPDATE ${tx.identity(table)} SET $assignments")
+                        }
+                    }
+                    for (table in existingSqliteTables) {
+                        add("DELETE FROM ${tx.identity(table)}")
+                    }
+                }
             } else {
                 emptyList()
             }
@@ -210,13 +363,7 @@ object SchemaUtils : SchemaUtilityApi() {
                 }
             }
             for (sql in sqliteClearStatements) {
-                try {
-                    tx.exec(sql)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: SqlException) {
-                    // Table may not exist yet (e.g. DROP TABLE IF EXISTS); continue dropping tables.
-                }
+                tx.exec(sql)
             }
             for (sql in dropStatements) {
                 tx.exec(sql)
@@ -285,8 +432,11 @@ object SchemaUtils : SchemaUtilityApi() {
     /**
      * Lists all table names currently present in the database (optionally scoped to [schema]).
      */
-    suspend fun listTables(schema: String? = null): List<String> =
-        currentCoroutineKmpTransaction().connection().listTables(schema)
+    suspend fun listTables(schema: String? = null): List<String> {
+        val tx = currentCoroutineKmpTransaction()
+        val conn = tx.connection()
+        return wrapSql(tx) { conn.listTables(schema) }
+    }
 
     /**
      * Returns `true` if [table] currently exists in the database.
@@ -294,7 +444,8 @@ object SchemaUtils : SchemaUtilityApi() {
     @OptIn(InternalApi::class)
     suspend fun exists(table: Table): Boolean {
         val tx = currentCoroutineKmpTransaction()
-        val existing = tx.connection().listTables(table.unquotedSchemaName())
+        val conn = tx.connection()
+        val existing = wrapSql(tx) { conn.listTables(table.unquotedSchemaName()) }
         return matchesTableName(table, existing, tx.db.config.preserveIdentifierCasing)
     }
 
@@ -324,7 +475,8 @@ object SchemaUtils : SchemaUtilityApi() {
         for (table in sorted) {
             val unquotedSchema = table.unquotedSchemaName()
             val existingTables = existingBySchema[unquotedSchema].orEmpty()
-            if (!matchesTableName(table, existingTables, preserveCasing)) {
+            val matchedTableName = findMatchingTableName(table, existingTables, preserveCasing)
+            if (matchedTableName == null) {
                 withThreadLocalTransaction(tx) {
                     rawStatements.addAll(table.ddl)
                     for (index in table.indices) {
@@ -332,20 +484,23 @@ object SchemaUtils : SchemaUtilityApi() {
                     }
                 }
             } else if (tx.db.supportsAlterTableWithAddColumn) {
-                val cleanTableName = table.tableNameWithoutScheme.unquoteSingleOuter()
-                val existingCols = conn.tableColumns(cleanTableName, unquotedSchema)
+                val existingCols = wrapSql(tx) { conn.tableColumns(matchedTableName, unquotedSchema) }
                 val addedColumns = mutableSetOf<org.jetbrains.exposed.v1.core.Column<*>>()
                 withThreadLocalTransaction(tx) {
+                    val isInlineComment = tx.db.dialect.isInlineCommentDialect()
                     for (column in table.columns) {
-                        val expectedCol = column.nameUnquoted().unquoteSingleOuter()
+                        val expectedCol = column.name.unquoteSingleOuter()
+                        val colCaseSensitive = preserveCasing || isQuotedIdentifier(column.name)
                         val exists = existingCols.any { meta ->
-                            if (preserveCasing) meta.name == expectedCol else meta.name.equals(expectedCol, ignoreCase = true)
+                            if (colCaseSensitive) meta.name == expectedCol else meta.name.equals(expectedCol, ignoreCase = true)
                         }
                         if (!exists) {
                             rawStatements.addAll(column.createStatement())
                             addedColumns.add(column)
-                            column.comment()?.let { commentText ->
-                                rawStatements.addAll(tx.db.dialect.setColumnComment(column, commentText))
+                            if (!isInlineComment) {
+                                column.comment()?.let { commentText ->
+                                    rawStatements.addAll(tx.db.dialect.setColumnComment(column, commentText))
+                                }
                             }
                         }
                     }

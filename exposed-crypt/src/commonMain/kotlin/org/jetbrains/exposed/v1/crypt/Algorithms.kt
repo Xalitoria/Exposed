@@ -776,6 +776,19 @@ internal object KmpCrypto {
         return diff == 0
     }
 
+    fun constantTimeEquals(a: String, b: String): Boolean {
+        val lenA = a.length
+        val lenB = b.length
+        val maxLen = maxOf(lenA, lenB)
+        var diff = lenA xor lenB
+        for (i in 0 until maxLen) {
+            val ca = if (i < lenA) a[i].code else 0
+            val cb = if (i < lenB) b[i].code else 0
+            diff = diff or (ca xor cb)
+        }
+        return diff == 0
+    }
+
     internal fun utf8ByteLength(cs: CharSequence): Int {
         var count = 0L
         var i = 0
@@ -903,8 +916,13 @@ object Algorithms {
     /** Minimum allowed PBKDF2-HMAC-SHA256 iteration count for password-based encryption key derivation. */
     const val MIN_PBE_ITERATIONS = 10_000
 
-    /** Default PBKDF2-HMAC-SHA256 iteration count for password-based encryption key derivation. */
-    const val DEFAULT_PBE_ITERATIONS = 100_000
+    /**
+     * Default PBKDF2-HMAC-SHA256 iteration count for password-based encryption key derivation (OWASP 2023+ guidance).
+     *
+     * Callers decrypting legacy ciphertexts derived with the prior `100_000` default must pass `iterations = 100_000`
+     * explicitly.
+     */
+    const val DEFAULT_PBE_ITERATIONS = 600_000
 
     private fun checkedLength(inputByteSize: Int, overhead: Int, multiplier: Int): Int {
         require(inputByteSize >= 0) { "inputByteSize must be >= 0, got $inputByteSize" }
@@ -1118,16 +1136,24 @@ object Algorithms {
  *
  * On single-threaded JS/Wasm targets, 600,000 pure-Kotlin iterations can take noticeably longer; run hashing in
  * a worker or tune [iterations] (within [MIN_ITERATIONS]..[MAX_ITERATIONS]) according to your latency budget.
+ *
+ * [maxVerifyIterations] caps the iteration count accepted by [matches] (defaulting to [iterations]) so stored or
+ * untrusted hashes cannot trigger unexpectedly expensive verification loops; raise it explicitly (up to
+ * [MAX_ITERATIONS]) when migrating downward from a higher iteration count.
  */
 @OptIn(ExperimentalEncodingApi::class, InternalApi::class)
 class Pbkdf2Hasher(
     private val iterations: Int = DEFAULT_ITERATIONS,
     private val saltBytes: Int = 16,
-    private val hashBytes: Int = 32
+    private val hashBytes: Int = 32,
+    private val maxVerifyIterations: Int = iterations
 ) : Hasher {
     init {
         require(iterations in MIN_ITERATIONS..MAX_ITERATIONS) {
             "PBKDF2 iterations must be in $MIN_ITERATIONS..$MAX_ITERATIONS, got $iterations"
+        }
+        require(maxVerifyIterations in iterations..MAX_ITERATIONS) {
+            "PBKDF2 maxVerifyIterations must be in $iterations..$MAX_ITERATIONS, got $maxVerifyIterations"
         }
         require(saltBytes in MIN_SALT_BYTES..MAX_SALT_BYTES) {
             "PBKDF2 saltBytes must be in $MIN_SALT_BYTES..$MAX_SALT_BYTES, got $saltBytes"
@@ -1153,26 +1179,39 @@ class Pbkdf2Hasher(
         return Hashed(this, encoded)
     }
 
+    private fun decodeBase64OrNull(value: String): ByteArray? = try {
+        Base64.decode(value)
+    } catch (_: IllegalArgumentException) {
+        null
+    }
+
     override fun matches(plainText: String, encodedValue: String): Boolean {
-        val parts = encodedValue.split('$')
-        if (parts.size != 4 || parts[0] != "pbkdf2_sha256") return false
-        val iter = parts[1].toIntOrNull() ?: return false
-        if (iter !in MIN_ITERATIONS..MAX_ITERATIONS) return false
+        if (encodedValue.length > MAX_ENCODED_LEN) return false
+        val parts = encodedValue.split('$', limit = 5)
+        if (parts.size != 4 || parts[0] != ALGORITHM_PREFIX) return false
+        val iterPart = parts[1]
+        if (iterPart.isEmpty() || iterPart[0] !in '1'..'9' || !iterPart.all { it in '0'..'9' }) return false
+        val iter = iterPart.toIntOrNull() ?: return false
+        if (iter !in MIN_ITERATIONS..maxVerifyIterations) return false
         if (parts[2].length > MAX_SALT_BASE64_LEN || parts[3].length > MAX_HASH_BASE64_LEN) return false
-        val salt = runCatching { Base64.decode(parts[2]) }.getOrNull() ?: return false
+        val salt = decodeBase64OrNull(parts[2]) ?: return false
         if (salt.size !in MIN_SALT_BYTES..MAX_SALT_BYTES) return false
-        val expected = runCatching { Base64.decode(parts[3]) }.getOrNull() ?: return false
-        if (expected.size !in MIN_HASH_BYTES..MAX_HASH_BYTES) return false
-        val pwBytes = KmpCrypto.charSequenceToUtf8(plainText)
-        val actual = try {
-            KmpCrypto.pbkdf2HmacSha256(pwBytes, salt, iter, expected.size)
-        } finally {
-            pwBytes.fill(0)
-        }
+        val expected = decodeBase64OrNull(parts[3]) ?: return false
         return try {
-            KmpCrypto.constantTimeEquals(actual, expected)
+            if (expected.size !in MIN_HASH_BYTES..MAX_HASH_BYTES) return false
+            val pwBytes = KmpCrypto.charSequenceToUtf8(plainText)
+            val actual = try {
+                KmpCrypto.pbkdf2HmacSha256(pwBytes, salt, iter, expected.size)
+            } finally {
+                pwBytes.fill(0)
+            }
+            try {
+                KmpCrypto.constantTimeEquals(actual, expected)
+            } finally {
+                actual.fill(0)
+            }
         } finally {
-            actual.fill(0)
+            expected.fill(0)
         }
     }
 
@@ -1185,7 +1224,10 @@ class Pbkdf2Hasher(
         const val MIN_HASH_BYTES = 16
         const val MAX_HASH_BYTES = 64
 
+        private const val ALGORITHM_PREFIX = "pbkdf2_sha256"
         private const val MAX_SALT_BASE64_LEN = ((MAX_SALT_BYTES + 2) / 3) * 4
         private const val MAX_HASH_BASE64_LEN = ((MAX_HASH_BYTES + 2) / 3) * 4
+        private val MAX_ENCODED_LEN =
+            ALGORITHM_PREFIX.length + 3 + MAX_ITERATIONS.toString().length + MAX_SALT_BASE64_LEN + MAX_HASH_BASE64_LEN
     }
 }

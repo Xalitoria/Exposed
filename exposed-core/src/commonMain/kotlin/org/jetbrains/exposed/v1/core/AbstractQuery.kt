@@ -191,7 +191,9 @@ abstract class AbstractQuery<T : AbstractQuery<T>>(
      * `/*FORCE_MASTER*/` for some cloud databases to force the statement to run in the master database
      * or using optimizer hints.
      *
-     * A leading `+` is kept directly after the opening delimiter so that optimizer hints keep working.
+     * **Security note:** A leading `+` is kept directly after the opening delimiter so that optimizer hints
+     * (such as MySQL `/*+ SET_VAR(...) */`) keep working. Never pass untrusted user input as [content], as a
+     * leading `+` can inject database optimizer or session-variable hints even though `/*` and `*/` are rejected.
      *
      * @throws IllegalStateException If a comment has already been appended at the specified [position]. An existing
      * comment can be removed or altered by [adjustComments].

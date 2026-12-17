@@ -2,6 +2,7 @@ package org.jetbrains.exposed.v1.core.vendors
 
 import org.jetbrains.exposed.v1.core.*
 import org.jetbrains.exposed.v1.core.Function
+import org.jetbrains.exposed.v1.core.statements.api.IdentifierManagerApi
 import org.jetbrains.exposed.v1.core.transactions.currentTransaction
 
 /**
@@ -39,12 +40,12 @@ abstract class VendorDialect(
         } ?: ""
     }
 
-    private fun indexFunctionToString(function: Function<*>): String {
+    private fun indexFunctionToString(function: Function<*>, tableIdentifier: String): String {
         val baseString = function.toString()
         return when (currentDialect) {
             // SQLite & Oracle do not support "." operator (with table prefix) in index expressions
-            is SQLiteDialect, is OracleDialect -> baseString.replace(INDEX_FUNC_TABLE_PREFIX_REGEX, "")
-            is MysqlDialect -> if (baseString.first() != '(') "($baseString)" else baseString
+            is SQLiteDialect, is OracleDialect -> replaceQualifiedPrefixOutsideLiterals(baseString, tableIdentifier)
+            is MysqlDialect -> if (baseString.isNotEmpty() && baseString.firstOrNull() != '(') "($baseString)" else baseString
             else -> baseString
         }
     }
@@ -65,9 +66,8 @@ abstract class VendorDialect(
         val fieldsList = keyFields.joinToString(prefix = "(", postfix = ")") {
             when (it) {
                 is Column<*> -> t.identity(it)
-                is Function<*> -> indexFunctionToString(it)
-                // returned by existingIndices() mapping String metadata to stringLiteral()
-                is LiteralOp<*> -> it.value.toString().trim('"')
+                is Function<*> -> indexFunctionToString(it, quotedTableName)
+                is LiteralOp<*> -> it.toString()
                 else -> {
                     exposedLogger.warn("Unexpected defining key field will be passed as String: $it")
                     it.toString()
@@ -117,28 +117,73 @@ abstract class VendorDialect(
         @OptIn(InternalApi::class)
         val transaction = currentTransaction()
         val columns = pkColumns.joinToString(prefix = "(", postfix = ")") { transaction.identity(it) }
-        val constraint = pkName?.let { " CONSTRAINT ${identifierManager.quoteIfNecessary(it)} " } ?: " "
+        val constraint = pkName?.let { " CONSTRAINT ${identifierManager.cutIfNecessaryAndQuote(it)} " } ?: " "
         return "ALTER TABLE ${transaction.identity(table)} ADD${constraint}PRIMARY KEY $columns"
     }
 }
 
-private val INDEX_FUNC_TABLE_PREFIX_REGEX = Regex("""[^( ]*\.""")
-private val INDEX_TYPE_REGEX = Regex("^[A-Za-z][A-Za-z0-9_\\s]*$")
+private val INDEX_TYPE_REGEX = Regex("^[A-Za-z][A-Za-z0-9_]*(?:[ \t]+[A-Za-z0-9_]+)*$")
+private val INDEX_TYPE_WHITESPACE_REGEX = Regex("[ \t]+")
+private val FORBIDDEN_INDEX_TYPE_KEYWORDS = setOf(
+    "UNIQUE", "WHERE", "ON", "WITH", "INCLUDE", "USING", "TABLESPACE",
+    "CONCURRENTLY", "INDEX", "IF", "OR", "REPLACE", "ASC", "DESC",
+    "NULLS", "FIRST", "LAST", "FILTER", "PARTITION", "DROP", "ALTER", "CREATE"
+)
 
 internal fun validateIndexType(type: String) {
-    require(INDEX_TYPE_REGEX.matches(type)) { "Invalid SQL index type: $type" }
+    require(type.isNotBlank() && INDEX_TYPE_REGEX.matches(type)) { "Invalid SQL index type: $type" }
+    require(type.split(INDEX_TYPE_WHITESPACE_REGEX).none { it.uppercase() in FORBIDDEN_INDEX_TYPE_KEYWORDS }) {
+        "Invalid SQL index type: $type"
+    }
 }
 
 /**
- * Returns this string with its single quotes doubled, so that it can be placed inside a SQL string literal
- * without ending it.
- *
- * On MySQL and MariaDB a backslash also escapes a character in a string literal, so there it must be doubled too.
+ * Recursively unwraps any [ColumnWithTransform] wrappers around this column type.
  */
-internal fun String.escapeSingleQuotes(): String = when (currentDialect) {
-    is MysqlDialect -> replace("'", "''").replace("\\", "\\\\")
-    else -> replace("'", "''")
+internal fun IColumnType<*>.unwrapTransform(): IColumnType<*> =
+    (this as? ColumnWithTransform<*, *>)?.originalColumnType ?: this
+
+/**
+ * Quotes [identity] as a single SQL identifier token without splitting on `.` characters.
+ */
+internal fun IdentifierManagerApi.quoteSingleIdentifier(identity: String): String {
+    require('\u0000' !in identity) { "SQL identifier must not contain NUL characters" }
+    return if (isDotPrefixedAndUnquoted(identity) && quoteString.isNotEmpty()) {
+        val q = quoteString
+        quoteIfNecessary("$q${identity.replace(q, "$q$q")}$q")
+    } else {
+        quoteIfNecessary(identity)
+    }
 }
+
+/**
+ * Removes a single matched outer pair of [IdentifierManagerApi.quoteString] delimiters from [identity]
+ * and unescapes doubled internal quote strings. Returns [identity] unchanged if it is not a single quoted token.
+ */
+internal fun IdentifierManagerApi.unquoteSingleIdentifier(identity: String): String {
+    val q = quoteString
+    if (q.isEmpty() || identity.length < 2 * q.length || !identity.startsWith(q) || !identity.endsWith(q)) {
+        return identity
+    }
+    val end = identity.length - q.length
+    var i = q.length
+    while (i < end) {
+        if (identity.startsWith(q, i)) {
+            if (i + q.length >= end || !identity.startsWith(q, i + q.length)) return identity
+            i += 2 * q.length
+        } else {
+            i++
+        }
+    }
+    return identity.substring(q.length, end).replace("$q$q", q)
+}
+
+/**
+ * Escapes this string so that it can be placed inside a SQL string literal without breaking out of it,
+ * rejecting NUL bytes and additionally escaping backslash, CR, LF, and SUB on MySQL and MariaDB.
+ */
+@OptIn(InternalApi::class)
+internal fun String.escapeSingleQuotes(): String = escapeSqlStringLiteral(this)
 
 /**
  * Appends [value] as the string argument of a SQL function, bound as a query parameter, so that the database can
@@ -163,10 +208,10 @@ internal fun QueryBuilder.appendStringLiteral(value: String) {
  */
 @InternalApi
 internal fun isInlineCommentDialect(): Boolean {
-    val currentDialect = currentTransaction().db.dialect
-    val isH2MysqlMode = currentDialect is H2Dialect && (
-        currentDialect.h2Mode == H2Dialect.H2CompatibilityMode.MySQL ||
-            currentDialect.h2Mode == H2Dialect.H2CompatibilityMode.MariaDB
+    val dialect = currentDialect
+    val isH2MysqlMode = dialect is H2Dialect && (
+        dialect.h2Mode == H2Dialect.H2CompatibilityMode.MySQL ||
+            dialect.h2Mode == H2Dialect.H2CompatibilityMode.MariaDB
         )
-    return currentDialect is MysqlDialect || isH2MysqlMode
+    return dialect is MysqlDialect || isH2MysqlMode
 }

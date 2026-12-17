@@ -36,6 +36,7 @@ actual class SqliteDriver actual constructor(
     private val mutex = Mutex()
     private var sharedHandle: CPointer<sqlite3>? = null
     private val closed = AtomicBoolean(false)
+    private val sharedTainted = AtomicBoolean(false)
 
     actual override val url: String = "sqlite:${config.path}"
     actual override val vendor: String = "sqlite"
@@ -57,9 +58,11 @@ actual class SqliteDriver actual constructor(
             val rc = sqlite3_open_v2(config.path, dbPtr.ptr, flags, null)
             val db = dbPtr.value
             if (rc != SQLITE_OK || db == null) {
-                val msg = db?.let { sqlite3_errmsg(it)?.toKString() } ?: "sqlite3_open_v2 failed with code $rc"
+                val err = if (db != null) sqliteError(db, "sqlite3_open_v2 failed with code", rc) else {
+                    SqlException("sqlite3_open_v2 failed with code $rc", errorCode = rc)
+                }
                 if (db != null) sqlite3_close_v2(db)
-                throw SqlException(msg, errorCode = rc)
+                throw err
             }
             try {
                 if (config.busyTimeoutMs > 0) {
@@ -97,23 +100,61 @@ actual class SqliteDriver actual constructor(
         }
     }
 
+    private suspend fun closeSharedLocked() {
+        val h = sharedHandle
+        sharedHandle = null
+        if (h != null) {
+            withContext(NonCancellable + ioDispatcher) {
+                sqlite3_close_v2(h)
+            }
+        }
+    }
+
+    private suspend fun releaseSharedHandle(tainted: Boolean) {
+        if (tainted) sharedTainted.store(true)
+        try {
+            if (closed.load() || sharedTainted.load()) {
+                closeSharedLocked()
+            }
+        } finally {
+            mutex.unlock()
+        }
+        // Re-check against a concurrent close() whose tryLock() raced right before unlock().
+        if ((closed.load() || sharedTainted.load()) && mutex.tryLock()) {
+            try {
+                if (closed.load() || sharedTainted.load()) {
+                    closeSharedLocked()
+                }
+            } finally {
+                mutex.unlock()
+            }
+        }
+    }
+
     actual override suspend fun openConnection(): SqlConnection {
         check(!closed.load()) { "SqliteDriver is closed" }
         return if (isMemory) {
+            check(!sharedTainted.load()) { "Shared SQLite in-memory connection is tainted and cannot be reused" }
             mutex.lock()
+            var handedOff = false
             try {
                 check(!closed.load()) { "SqliteDriver is closed" }
+                check(!sharedTainted.load()) { "Shared SQLite in-memory connection is tainted and cannot be reused" }
                 val handle = sharedHandle ?: openHandleCancellably().also { sharedHandle = it }
-                NativeSqliteConnection(
+                check(!closed.load()) { "SqliteDriver is closed" }
+                val wrapped = NativeSqliteConnection(
                     db = handle,
                     isMemory = true,
                     ownedByDriver = true,
                     ioDispatcher = ioDispatcher,
-                    unlockOnRelease = { mutex.unlock() }
+                    onReleaseShared = { tainted -> releaseSharedHandle(tainted) }
                 )
-            } catch (t: Throwable) {
-                mutex.unlock()
-                throw t
+                handedOff = true
+                wrapped
+            } finally {
+                if (!handedOff) {
+                    releaseSharedHandle(tainted = false)
+                }
             }
         } else {
             val handle = openHandleCancellably()
@@ -126,7 +167,7 @@ actual class SqliteDriver actual constructor(
                 isMemory = false,
                 ownedByDriver = false,
                 ioDispatcher = ioDispatcher,
-                unlockOnRelease = null
+                onReleaseShared = null
             )
         }
     }
@@ -144,23 +185,23 @@ actual class SqliteDriver actual constructor(
     }
 
     actual override suspend fun close() {
+        if (!closed.compareAndSet(false, true)) return
         withContext(NonCancellable) {
-            mutex.withLock {
-                if (!closed.compareAndSet(false, true)) return@withLock
-                val h = sharedHandle
-                sharedHandle = null
-                if (h != null) {
-                    withContext(ioDispatcher) {
-                        sqlite3_close_v2(h)
-                    }
+            if (mutex.tryLock()) {
+                try {
+                    closeSharedLocked()
+                } finally {
+                    mutex.unlock()
                 }
             }
         }
     }
 }
 
-private fun rejectNulSql(sql: String) {
-    require('\u0000' !in sql) { "SQL string must not contain NUL characters" }
+private fun sqliteError(db: CPointer<sqlite3>, fallbackPrefix: String, rc: Int): SqlException {
+    val extRc = sqlite3_extended_errcode(db).takeIf { it != SQLITE_OK } ?: rc
+    val msg = sqlite3_errmsg(db)?.toKString() ?: "$fallbackPrefix $extRc"
+    return SqlException(msg, errorCode = extRc)
 }
 
 /**
@@ -183,8 +224,7 @@ private fun execScript(db: CPointer<sqlite3>, sql: String): Int {
             tailPtr.value = null
             val rcPrep = sqlite3_prepare_v2(db, cursor, remaining + 1, stmtPtr.ptr, tailPtr.ptr)
             if (rcPrep != SQLITE_OK) {
-                val msg = sqlite3_errmsg(db)?.toKString() ?: "SQLite prepare error $rcPrep"
-                throw SqlException(msg, errorCode = rcPrep)
+                throw sqliteError(db, "SQLite prepare error", rcPrep)
             }
             val stmt = stmtPtr.value
             if (stmt != null) {
@@ -194,8 +234,7 @@ private fun execScript(db: CPointer<sqlite3>, sql: String): Int {
                         rc = sqlite3_step(stmt)
                     }
                     if (rc != SQLITE_DONE) {
-                        val msg = sqlite3_errmsg(db)?.toKString() ?: "SQLite step error $rc"
-                        throw SqlException(msg, errorCode = rc)
+                        throw sqliteError(db, "SQLite step error", rc)
                     }
                 } finally {
                     sqlite3_finalize(stmt)
@@ -217,8 +256,7 @@ private fun execSingleRaw(db: CPointer<sqlite3>, sql: String) {
         val stmtPtr = alloc<CPointerVar<sqlite3_stmt>>()
         val rcPrep = sqlite3_prepare_v2(db, sql, -1, stmtPtr.ptr, null)
         if (rcPrep != SQLITE_OK) {
-            val msg = sqlite3_errmsg(db)?.toKString() ?: "SQLite prepare error $rcPrep"
-            throw SqlException(msg, errorCode = rcPrep)
+            throw sqliteError(db, "SQLite prepare error", rcPrep)
         }
         val stmt = stmtPtr.value ?: return
         try {
@@ -227,8 +265,7 @@ private fun execSingleRaw(db: CPointer<sqlite3>, sql: String) {
                 rc = sqlite3_step(stmt)
             }
             if (rc != SQLITE_DONE) {
-                val msg = sqlite3_errmsg(db)?.toKString() ?: "SQLite step error $rc"
-                throw SqlException(msg, errorCode = rc)
+                throw sqliteError(db, "SQLite step error", rc)
             }
         } finally {
             sqlite3_finalize(stmt)
@@ -241,7 +278,7 @@ private class NativeSqliteConnection(
     private val isMemory: Boolean,
     val ownedByDriver: Boolean,
     private val ioDispatcher: CoroutineDispatcher,
-    private val unlockOnRelease: (() -> Unit)?
+    private val onReleaseShared: (suspend (Boolean) -> Unit)?
 ) : SqlConnection {
 
     private val connMutex = Mutex()
@@ -256,11 +293,37 @@ private class NativeSqliteConnection(
     override val isInTransaction: Boolean
         get() = !closedFlag.load() && inTxFlag.load()
 
-    override suspend fun isValid(): Boolean = !closedFlag.load() && !inTxFlag.load() && !taintedFlag.load()
+    private fun isQueryOnly(handle: CPointer<sqlite3>): Boolean = memScoped {
+        val stmtPtr = alloc<CPointerVar<sqlite3_stmt>>()
+        val rcPrep = sqlite3_prepare_v2(handle, "PRAGMA query_only", -1, stmtPtr.ptr, null)
+        if (rcPrep != SQLITE_OK) return true
+        val stmt = stmtPtr.value ?: return false
+        try {
+            sqlite3_step(stmt) == SQLITE_ROW && sqlite3_column_int(stmt, 0) != 0
+        } finally {
+            sqlite3_finalize(stmt)
+        }
+    }
 
-    private fun resetReadOnly(handle: CPointer<sqlite3>) {
-        if (readOnlyFlag.exchange(false)) {
-            if (runCatching { execSingleRaw(handle, "PRAGMA query_only = OFF") }.isFailure) {
+    override suspend fun isValid(): Boolean {
+        if (closedFlag.load() || inTxFlag.load() || taintedFlag.load()) return false
+        return connMutex.withLock {
+            if (closedFlag.load() || inTxFlag.load() || taintedFlag.load()) return@withLock false
+            withContext(ioDispatcher) {
+                if (closedFlag.load()) return@withContext false
+                val inTx = sqlite3_get_autocommit(db) == 0
+                inTxFlag.store(inTx)
+                if (inTx || taintedFlag.load()) return@withContext false
+                !isQueryOnly(db)
+            }
+        }
+    }
+
+    private fun resetReadOnly(handle: CPointer<sqlite3>, forceCheck: Boolean = false) {
+        if (readOnlyFlag.exchange(false) || (forceCheck && isQueryOnly(handle))) {
+            val ok = runCatching { execSingleRaw(handle, "PRAGMA query_only = OFF") }.isSuccess &&
+                !isQueryOnly(handle)
+            if (!ok) {
                 taintedFlag.store(true)
             }
         }
@@ -399,18 +462,27 @@ private class NativeSqliteConnection(
     suspend fun releaseShared() {
         withContext(NonCancellable) {
             if (!releasedFlag.compareAndSet(false, true)) return@withContext
-            connMutex.withLock {
-                closedFlag.store(true)
-                // Roll back any uncommitted transaction before returning shared :memory: handle to next waiter
-                withContext(ioDispatcher) {
-                    if (sqlite3_get_autocommit(db) == 0) {
-                        runCatching { execSingleRaw(db, "ROLLBACK") }
+            try {
+                connMutex.withLock {
+                    closedFlag.store(true)
+                    // Roll back any uncommitted transaction before returning shared :memory: handle to next waiter
+                    withContext(ioDispatcher) {
+                        if (sqlite3_get_autocommit(db) == 0) {
+                            val rb = runCatching { execSingleRaw(db, "ROLLBACK") }
+                            if (rb.isFailure || sqlite3_get_autocommit(db) == 0) {
+                                taintedFlag.store(true)
+                            }
+                        }
+                        resetReadOnly(db, forceCheck = true)
+                        inTxFlag.store(false)
                     }
-                    resetReadOnly(db)
-                    inTxFlag.store(false)
                 }
+            } catch (t: Throwable) {
+                taintedFlag.store(true)
+                throw t
+            } finally {
+                onReleaseShared?.invoke(taintedFlag.load())
             }
-            unlockOnRelease?.invoke()
         }
     }
 
@@ -492,8 +564,7 @@ private class NativeSqlitePreparedStatement(
                         }
                         SQLITE_DONE -> break
                         else -> {
-                            val msg = sqlite3_errmsg(db)?.toKString() ?: "SQLite query error $rc"
-                            throw SqlException(msg, errorCode = rc)
+                            throw sqliteError(db, "SQLite query error", rc)
                         }
                     }
                 }
@@ -509,15 +580,19 @@ private class NativeSqlitePreparedStatement(
         val captureKey = returnKeys && isSqliteInsertStatement(sql)
         return conn.withDb { db ->
             withPreparedStmt(db, paramsSnapshot) { stmt ->
+                val beforeTotal = sqlite3_total_changes(db)
                 var rc = sqlite3_step(stmt)
                 while (rc == SQLITE_ROW) {
                     rc = sqlite3_step(stmt)
                 }
                 if (rc != SQLITE_DONE) {
-                    val msg = sqlite3_errmsg(db)?.toKString() ?: "SQLite update error $rc"
-                    throw SqlException(msg, errorCode = rc)
+                    throw sqliteError(db, "SQLite update error", rc)
                 }
-                val changes = sqlite3_changes(db).coerceAtLeast(0)
+                val changes = if (sqlite3_total_changes(db) == beforeTotal) {
+                    0
+                } else {
+                    sqlite3_changes(db).coerceAtLeast(0)
+                }
                 if (captureKey && changes > 0) {
                     lastInsertedIds.add(sqlite3_last_insert_rowid(db))
                 }
@@ -545,8 +620,7 @@ private class NativeSqlitePreparedStatement(
                 val stmtPtr = alloc<CPointerVar<sqlite3_stmt>>()
                 val rcPrep = sqlite3_prepare_v2(db, sql, -1, stmtPtr.ptr, null)
                 if (rcPrep != SQLITE_OK) {
-                    val msg = sqlite3_errmsg(db)?.toKString() ?: "SQLite prepare error $rcPrep"
-                    throw SqlException(msg, errorCode = rcPrep)
+                    throw sqliteError(db, "SQLite prepare error", rcPrep)
                 }
                 val stmt = stmtPtr.value ?: throw SqlException("SQLite prepared statement is empty")
                 try {
@@ -557,15 +631,19 @@ private class NativeSqlitePreparedStatement(
                         for ((idx, value) in items[i]) {
                             bindParam(db, stmt, idx, value)
                         }
+                        val beforeTotal = sqlite3_total_changes(db)
                         var rc = sqlite3_step(stmt)
                         while (rc == SQLITE_ROW) {
                             rc = sqlite3_step(stmt)
                         }
                         if (rc != SQLITE_DONE) {
-                            val msg = sqlite3_errmsg(db)?.toKString() ?: "SQLite batch error $rc"
-                            throw SqlException(msg, errorCode = rc)
+                            throw sqliteError(db, "SQLite batch error", rc)
                         }
-                        val changes = sqlite3_changes(db).coerceAtLeast(0)
+                        val changes = if (sqlite3_total_changes(db) == beforeTotal) {
+                            0
+                        } else {
+                            sqlite3_changes(db).coerceAtLeast(0)
+                        }
                         counts[i] = changes
                         if (captureKey && changes > 0) {
                             lastInsertedIds.add(sqlite3_last_insert_rowid(db))
@@ -603,8 +681,7 @@ private class NativeSqlitePreparedStatement(
             val stmtPtr = alloc<CPointerVar<sqlite3_stmt>>()
             val rcPrep = sqlite3_prepare_v2(db, sql, -1, stmtPtr.ptr, null)
             if (rcPrep != SQLITE_OK) {
-                val msg = sqlite3_errmsg(db)?.toKString() ?: "SQLite prepare error $rcPrep"
-                throw SqlException(msg, errorCode = rcPrep)
+                throw sqliteError(db, "SQLite prepare error", rcPrep)
             }
             val stmt = stmtPtr.value ?: throw SqlException("SQLite prepared statement is empty")
             try {
@@ -649,8 +726,9 @@ private class NativeSqlitePreparedStatement(
             }
         }
         if (rc != SQLITE_OK) {
-            val msg = sqlite3_errmsg(db)?.toKString() ?: "SQLite bind error $rc"
-            throw SqlException("SQLite bind failed at index $index: $msg", errorCode = rc)
+            val extRc = sqlite3_extended_errcode(db).takeIf { it != SQLITE_OK } ?: rc
+            val msg = sqlite3_errmsg(db)?.toKString() ?: "SQLite bind error $extRc"
+            throw SqlException("SQLite bind failed at index $index: $msg", errorCode = extRc)
         }
     }
 
@@ -663,7 +741,7 @@ private class NativeSqlitePreparedStatement(
                 val ptr = sqlite3_column_text(stmt, colIndex)
                 val len = sqlite3_column_bytes(stmt, colIndex)
                 if (ptr == null) {
-                    val err = sqlite3_errcode(db)
+                    val err = sqlite3_extended_errcode(db)
                     if (err != SQLITE_OK && err != SQLITE_ROW && err != SQLITE_DONE) {
                         throw SqlException(sqlite3_errmsg(db)?.toKString() ?: "SQLite text read error $err", errorCode = err)
                     }
@@ -678,7 +756,7 @@ private class NativeSqlitePreparedStatement(
                 val ptr = sqlite3_column_blob(stmt, colIndex)
                 val len = sqlite3_column_bytes(stmt, colIndex)
                 if (ptr == null) {
-                    val err = sqlite3_errcode(db)
+                    val err = sqlite3_extended_errcode(db)
                     if (err != SQLITE_OK && err != SQLITE_ROW && err != SQLITE_DONE) {
                         throw SqlException(sqlite3_errmsg(db)?.toKString() ?: "SQLite blob read error $err", errorCode = err)
                     }

@@ -453,7 +453,7 @@ class AuditRemediationPass2PostgresTest {
     @Test
     fun testPipelinedBatchAffectedRowsDataRowMismatchAndIsValid() = runTest {
         var batchExecIdx = 0
-        var writeCountDuringBatch = 0
+        var flushCountDuringBatch = 0
         var countingWrites = false
         val batchTypes = mutableListOf<Char>()
         val factory = object : PgTransportFactory {
@@ -463,11 +463,11 @@ class AuditRemediationPass2PostgresTest {
                 private var startupDone = false
 
                 override suspend fun write(bytes: ByteArray) {
-                    if (countingWrites) writeCountDuringBatch++
                     incoming.write(bytes)
                 }
 
                 override suspend fun flush() {
+                    if (countingWrites) flushCountDuringBatch++
                     while (incoming.size > 0) {
                         if (!startupDone) {
                             val len = incoming.readInt()
@@ -531,7 +531,7 @@ class AuditRemediationPass2PostgresTest {
         val conn = PostgresDriver(PgConfig(), factory).openConnection()
         assertTrue(conn.isValid())
 
-        // Pipelined batch: 1 Parse + 3 x (Bind + Execute) + 1 Sync in a single coalesced write
+        // Pipelined batch: 1 Parse + 3 x (Bind + Execute) + 1 Sync in a single flushed round-trip
         val stmt = conn.prepareStatement("INSERT INTO sample VALUES (?)", returnKeys = false)
         repeat(3) { i ->
             stmt.set(1, i, SampleTable.x.columnType)
@@ -541,7 +541,7 @@ class AuditRemediationPass2PostgresTest {
         val counts = stmt.executeBatch()
         countingWrites = false
         assertContentEquals(intArrayOf(1, 2, 3), counts)
-        assertEquals(1, writeCountDuringBatch)
+        assertEquals(1, flushCountDuringBatch)
         assertEquals(listOf('P', 'B', 'E', 'B', 'E', 'B', 'E', 'S'), batchTypes)
         stmt.close()
 

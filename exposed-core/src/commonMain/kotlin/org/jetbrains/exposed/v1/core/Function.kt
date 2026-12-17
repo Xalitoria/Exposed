@@ -400,14 +400,16 @@ abstract class BaseCaseWhen<T> : ExpressionWithColumnType<T>(), ComplexExpressio
     /** Returns all result expressions from the WHEN and ELSE clauses */
     abstract fun expressions(): List<Expression<out T>>
 
+    @Suppress("UNCHECKED_CAST")
+    internal fun columnTypeOrNull(): IColumnType<T & Any>? =
+        expressions().filterIsInstance<ExpressionWithColumnType<T>>().firstOrNull()?.columnType
+            ?: expressions().filterIsInstance<Op.OpBoolean>().firstOrNull()?.let { BooleanColumnType.INSTANCE as IColumnType<T & Any> }
+
     /**
      * Determines the column type by examining the result expressions.
      */
-    @Suppress("UNCHECKED_CAST")
     override val columnType: IColumnType<T & Any>
-        get() = expressions().filterIsInstance<ExpressionWithColumnType<T>>().firstOrNull()?.columnType
-            ?: expressions().filterIsInstance<Op.OpBoolean>().firstOrNull()?.let { BooleanColumnType.INSTANCE as IColumnType<T & Any> }
-            ?: error("No column type has been found")
+        get() = columnTypeOrNull() ?: error("No column type has been found")
 
     override fun toQueryBuilder(queryBuilder: QueryBuilder) {
         queryBuilder {
@@ -548,6 +550,7 @@ class ValueCaseWhen<T, R>(
     fun When(cond: Expression<T>, result: R, resultType: IColumnType<R & Any>? = null): ValueCaseWhen<T, R> {
         @OptIn(InternalApi::class)
         val resultColumnType = resultType
+            ?: columnTypeOrNull()
             ?: result?.let { resolveColumnType(it::class) as IColumnType<R & Any> }
             ?: columnType
 
@@ -628,6 +631,18 @@ class Case {
      * @return A CaseWhen instance for method chaining
      */
     fun <T> When(cond: Expression<*>, result: Expression<T>): CaseWhen<T> = CaseWhen<T>().When(cond, result)
+
+    /**
+     * Adds a conditional expression with a literal result if the condition evaluates to true.
+     *
+     * @param T The return type of the result value
+     * @param cond The boolean condition to evaluate
+     * @param result The literal value to return if the condition is true
+     * @param resultType Optional column type for the result value
+     * @return A CaseWhen instance for method chaining
+     */
+    fun <T> When(cond: Expression<*>, result: T, resultType: IColumnType<T & Any>? = null): CaseWhen<T> =
+        CaseWhen<T>().When(cond, result, resultType)
 }
 
 /**
@@ -661,8 +676,14 @@ class CaseWhen<T> : BaseCaseWhen<T?>() {
      * @param resultType Optional column type for the result value
      * @return This CaseWhen instance for method chaining
      */
-    fun When(cond: Expression<T>, result: T, resultType: IColumnType<T & Any>? = null): CaseWhen<T> {
-        return When(cond, QueryParameter(result, resultType ?: columnType))
+    @Suppress("UNCHECKED_CAST")
+    fun When(cond: Expression<*>, result: T, resultType: IColumnType<T & Any>? = null): CaseWhen<T> {
+        @OptIn(InternalApi::class)
+        val resultColumnType = resultType
+            ?: columnTypeOrNull()
+            ?: result?.let { resolveColumnType(it::class) as IColumnType<T & Any> }
+            ?: columnType
+        return When(cond, QueryParameter(result, resultColumnType))
     }
 
     /** Returns all result expressions from the WHEN clauses */

@@ -10,6 +10,8 @@
   ],
   "excludeFolders": [
     "**/build",
+    "**/.claude",
+    "**/.github",
     "**/.gradle",
     "**/.idea",
     "**/gradle/wrapper",

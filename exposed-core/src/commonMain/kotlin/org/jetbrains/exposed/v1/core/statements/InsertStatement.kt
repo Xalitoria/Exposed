@@ -103,6 +103,16 @@ open class InsertStatement<Key : Any>(
         }
     }
 
+    override operator fun <S> set(column: Column<S>, value: S) {
+        super.set(column, value)
+        arguments = null
+    }
+
+    override fun <T, S : T?> update(column: Column<T>, value: Expression<S>) {
+        super.update(column, value)
+        arguments = null
+    }
+
     /**
      * Cached argument rows to build SQL and bind the statement parameters.
      *

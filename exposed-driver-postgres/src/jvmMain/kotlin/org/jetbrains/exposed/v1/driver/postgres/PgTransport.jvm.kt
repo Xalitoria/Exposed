@@ -1,12 +1,18 @@
 package org.jetbrains.exposed.v1.driver.postgres
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.InternalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import org.jetbrains.exposed.v1.exceptions.SqlException
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.EOFException
 import java.io.InputStream
+import java.net.IDN
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.security.SecureRandom
@@ -18,6 +24,32 @@ import javax.net.ssl.SSLSocketFactory
 import javax.net.ssl.TrustManager
 import javax.net.ssl.X509TrustManager
 import kotlin.concurrent.atomics.AtomicBoolean
+import kotlin.coroutines.CoroutineContext
+
+@OptIn(InternalCoroutinesApi::class)
+private inline fun <T> withSocketCancellation(
+    context: CoroutineContext,
+    socket: Socket,
+    crossinline onCancel: () -> Unit = {},
+    block: () -> T
+): T {
+    context.ensureActive()
+    val handle = context[Job]?.invokeOnCompletion(onCancelling = true, invokeImmediately = true) { cause ->
+        if (cause is CancellationException) {
+            onCancel()
+            runCatching { socket.close() }
+        }
+    }
+    return try {
+        block()
+    } catch (t: Throwable) {
+        if (t is CancellationException) throw t
+        context.ensureActive()
+        throw t
+    } finally {
+        handle?.dispose()
+    }
+}
 
 private class JvmSocketPgTransport(
     private val socket: Socket,
@@ -37,64 +69,75 @@ private class JvmSocketPgTransport(
 
     override suspend fun write(bytes: ByteArray) = withContext(Dispatchers.IO) {
         check(!closed.load()) { "PostgreSQL transport is closed" }
-        output.write(bytes)
+        withSocketCancellation(coroutineContext, socket, onCancel = { closed.store(true) }) {
+            output.write(bytes)
+        }
     }
 
     override suspend fun flush() = withContext(Dispatchers.IO) {
         check(!closed.load()) { "PostgreSQL transport is closed" }
-        output.flush()
+        withSocketCancellation(coroutineContext, socket, onCancel = { closed.store(true) }) {
+            output.flush()
+        }
     }
 
-    override suspend fun readExact(count: Int): ByteArray = withContext(Dispatchers.IO) {
-        check(!closed.load()) { "PostgreSQL transport is closed" }
-        if (count == 0) return@withContext ByteArray(0)
-        val stream = input
-        val buf = ByteArray(count)
-        var offset = 0
-        while (offset < count) {
-            val read = stream.read(buf, offset, count - offset)
-            if (read < 0) {
-                throw EOFException("Unexpected EOF from PostgreSQL server (expected $count bytes, got $offset)")
+    override suspend fun readExact(count: Int): ByteArray {
+        require(count >= 0) { "readExact count must be >= 0, got $count" }
+        return withContext(Dispatchers.IO) {
+            check(!closed.load()) { "PostgreSQL transport is closed" }
+            if (count == 0) return@withContext ByteArray(0)
+            val stream = input
+            val buf = ByteArray(count)
+            withSocketCancellation(coroutineContext, socket, onCancel = { closed.store(true) }) {
+                var offset = 0
+                while (offset < count) {
+                    val read = stream.read(buf, offset, count - offset)
+                    if (read < 0) {
+                        throw EOFException("Unexpected EOF from PostgreSQL server (expected $count bytes, got $offset)")
+                    }
+                    offset += read
+                }
+                buf
             }
-            offset += read
         }
-        buf
     }
 
     override suspend fun upgradeToTls(host: String, sslMode: PgSslMode): PgTransport = withContext(Dispatchers.IO) {
         check(!closed.load()) { "PostgreSQL transport is closed" }
-        output.flush()
+        withSocketCancellation(coroutineContext, socket, onCancel = { closed.store(true) }) {
+            output.flush()
+        }
         // Guard against STARTTLS plaintext injection (CVE-2021-23222)
         if (input.available() > 0 || rawInput.available() > 0) {
             throw PgProtocolException("Unexpected buffered plaintext data received before PostgreSQL TLS handshake")
         }
+        val asciiHost = if (!isIpAddressLiteral(host)) {
+            runCatching { IDN.toASCII(host) }.getOrNull()
+        } else {
+            null
+        }
         val sslFactory = getSslSocketFactory(sslMode)
-        val sslSocket = sslFactory.createSocket(socket, host, socket.port, true) as SSLSocket
+        val sslSocket = sslFactory.createSocket(socket, asciiHost ?: host, socket.port, true) as SSLSocket
         try {
             val allowedProtocols = sslSocket.supportedProtocols
                 .filter { it == "TLSv1.3" || it == "TLSv1.2" }
                 .toTypedArray()
-            if (allowedProtocols.isNotEmpty()) {
-                sslSocket.enabledProtocols = allowedProtocols
+            if (allowedProtocols.isEmpty()) {
+                throw SqlException("JVM TLS provider does not support TLSv1.2 or TLSv1.3")
             }
+            sslSocket.enabledProtocols = allowedProtocols
             val sslParams = sslSocket.sslParameters
-            if (!isIpAddressLiteral(host) && isValidSniHostname(host)) {
-                sslParams.serverNames = listOf(SNIHostName(host))
+            if (asciiHost != null && isValidSniHostname(asciiHost)) {
+                sslParams.serverNames = listOf(SNIHostName(asciiHost))
             }
             sslParams.endpointIdentificationAlgorithm = if (sslMode == PgSslMode.VERIFY_FULL) "HTTPS" else null
             sslSocket.sslParameters = sslParams
-            val handshakeTimeout = if (options.connectTimeoutMs > 0L) {
-                options.connectTimeoutMs.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-            } else {
-                0
-            }
-            val readTimeout = if (options.socketTimeoutMs > 0L) {
-                options.socketTimeoutMs.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-            } else {
-                0
-            }
+            val handshakeTimeout = options.connectTimeoutMs.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+            val readTimeout = options.socketTimeoutMs.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
             sslSocket.soTimeout = handshakeTimeout
-            sslSocket.startHandshake()
+            withSocketCancellation(coroutineContext, sslSocket, onCancel = { closed.store(true) }) {
+                sslSocket.startHandshake()
+            }
             sslSocket.soTimeout = readTimeout
             // Ownership of underlying socket transferred to sslSocket
             closed.store(true)
@@ -163,8 +206,14 @@ actual fun defaultPgTransportFactory(): PgTransportFactory = object : PgTranspor
                 if (options.socketTimeoutMs > 0L) {
                     socket.soTimeout = options.socketTimeoutMs.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
                 }
-                val connectTimeout = options.connectTimeoutMs.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-                socket.connect(InetSocketAddress(host, port), connectTimeout)
+                val connectTimeout = options.connectTimeoutMs.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+                coroutineContext.ensureActive()
+                // Note: InetSocketAddress(host, port) performs blocking OS DNS resolution before
+                // connectTimeout takes effect; closing the socket unblocks an in-flight TCP connect.
+                val endpoint = InetSocketAddress(host, port)
+                withSocketCancellation(coroutineContext, socket) {
+                    socket.connect(endpoint, connectTimeout)
+                }
                 JvmSocketPgTransport(socket, options)
             } catch (t: Throwable) {
                 runCatching { socket.close() }

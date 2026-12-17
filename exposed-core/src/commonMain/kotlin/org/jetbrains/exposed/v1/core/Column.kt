@@ -69,7 +69,7 @@ class Column<T>(
     fun nameUnquoted(): String = if (currentDialect is MysqlDialect) name else name.trim('\"')
 
     private val isLastColumnInPK: Boolean
-        get() = this == table.primaryKey?.columns?.last()
+        get() = this == table.primaryKey?.columns?.lastOrNull()
 
     internal val isPrimaryConstraintWillBeDefined: Boolean
         get() = when {
@@ -121,7 +121,7 @@ class Column<T>(
 
     /** Returns the SQL representation of this column. */
     @Suppress("ComplexMethod")
-    fun descriptionDdl(modify: Boolean = false): String = buildString {
+    fun descriptionDdl(modify: Boolean = false, includeNullability: Boolean = true): String = buildString {
         @OptIn(InternalApi::class)
         val tr = currentTransaction()
         val column = this@Column
@@ -158,7 +158,7 @@ class Column<T>(
                     @OptIn(InternalApi::class)
                     val tableName = column.table.tableNameWithoutScheme
                     val columnName = column.name
-                    val constraintName = tr.db.identifierManager.quoteIfNecessary("DF_${tableName}_$columnName")
+                    val constraintName = tr.db.identifierManager.quoteSingleIdentifier("DF_${tableName}_$columnName")
                     append(" CONSTRAINT $constraintName DEFAULT $expressionSQL")
                 } else {
                     append(" DEFAULT $expressionSQL")
@@ -170,16 +170,18 @@ class Column<T>(
             append(extraDefinitions.joinToString(separator = " ", prefix = " ") { "$it" })
         }
 
-        if (columnType.nullable || (defaultValue != null && defaultValueFun == null && !currentDialect.isAllowedAsColumnDefault(defaultValue))) {
-            append(" NULL")
-        } else if (!isPKColumn || (currentDialect is SQLiteDialect && !isSQLiteAutoIncColumn)) {
-            append(" NOT NULL")
+        if (includeNullability) {
+            if (columnType.nullable || (defaultValue != null && defaultValueFun == null && !currentDialect.isAllowedAsColumnDefault(defaultValue))) {
+                append(" NULL")
+            } else if (!isPKColumn || (currentDialect is SQLiteDialect && !isSQLiteAutoIncColumn)) {
+                append(" NOT NULL")
+            }
         }
 
         // Add MySQL and H2 MySQL/MariaDB mode inline column comment (must come after NULL/NOT NULL)
         @OptIn(InternalApi::class)
         if (isInlineCommentDialect() && columnComment != null) {
-            val comment = columnComment?.escapeSingleQuotes() ?: ""
+            val comment = columnComment?.let(::escapeSqlStringLiteral) ?: ""
             append(" COMMENT '$comment'")
         }
 

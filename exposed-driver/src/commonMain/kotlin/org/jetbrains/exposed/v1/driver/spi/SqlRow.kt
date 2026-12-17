@@ -100,6 +100,14 @@ class ListSqlRow(
                 "Value of type ${value::class.simpleName} is out of range for ${targetType.simpleName}"
             )
 
+        private inline fun <R> parseOrFail(value: Any, targetType: KClass<*>, block: () -> R): R = try {
+            block()
+        } catch (_: IllegalArgumentException) {
+            conversionError(value, targetType)
+        } catch (_: ArithmeticException) {
+            rangeError(value, targetType)
+        }
+
         private fun toUnsignedLongInRange(value: Any, max: Long, targetType: KClass<*>): Long = when (value) {
             is BigInteger -> {
                 if (value.signum() < 0 || value > BigInteger.valueOf(max)) rangeError(value, targetType)
@@ -148,6 +156,14 @@ class ListSqlRow(
                     is Boolean -> value
                     is BigDecimal -> value.signum() != 0
                     is BigInteger -> value.signum() != 0
+                    is Double -> {
+                        if (!value.isFinite()) conversionError(value, type)
+                        value != 0.0
+                    }
+                    is Float -> {
+                        if (!value.isFinite()) conversionError(value, type)
+                        value != 0.0f
+                    }
                     is Number -> value.toDouble() != 0.0
                     is String -> when (value.trim().lowercase()) {
                         "true", "1", "t", "yes", "y" -> true
@@ -161,7 +177,7 @@ class ListSqlRow(
                     is BigDecimal -> value.toByte()
                     is BigInteger -> value.toByte()
                     is Boolean -> if (value) 1.toByte() else 0.toByte()
-                    else -> value.toString().trim().toByte()
+                    else -> parseOrFail(value, type) { value.toString().trim().toByte() }
                 }
                 UByte::class -> when (value) {
                     is UByte -> value
@@ -172,7 +188,7 @@ class ListSqlRow(
                     is BigDecimal -> value.toShort()
                     is BigInteger -> value.toShort()
                     is Boolean -> if (value) 1.toShort() else 0.toShort()
-                    else -> value.toString().trim().toShort()
+                    else -> parseOrFail(value, type) { value.toString().trim().toShort() }
                 }
                 UShort::class -> when (value) {
                     is UShort -> value
@@ -183,7 +199,7 @@ class ListSqlRow(
                     is BigDecimal -> value.toInt()
                     is BigInteger -> value.toInt()
                     is Boolean -> if (value) 1 else 0
-                    else -> value.toString().trim().toInt()
+                    else -> parseOrFail(value, type) { value.toString().trim().toInt() }
                 }
                 UInt::class -> when (value) {
                     is UInt -> value
@@ -194,7 +210,7 @@ class ListSqlRow(
                     is BigDecimal -> value.toLong()
                     is BigInteger -> value.toLong()
                     is Boolean -> if (value) 1L else 0L
-                    else -> value.toString().trim().toLong()
+                    else -> parseOrFail(value, type) { value.toString().trim().toLong() }
                 }
                 ULong::class -> when (value) {
                     is ULong -> value
@@ -234,34 +250,34 @@ class ListSqlRow(
                     is Number -> value.toFloat()
                     is BigDecimal -> value.toFloat()
                     is BigInteger -> value.toFloat()
-                    else -> value.toString().trim().toFloat()
+                    else -> parseOrFail(value, type) { value.toString().trim().toFloat() }
                 }
                 Double::class -> when (value) {
                     is Number -> value.toDouble()
                     is BigDecimal -> value.toDouble()
                     is BigInteger -> value.toDouble()
-                    else -> value.toString().trim().toDouble()
+                    else -> parseOrFail(value, type) { value.toString().trim().toDouble() }
                 }
                 Char::class -> when (value) {
                     is Char -> value
                     is Number -> value.toInt().toChar()
-                    is String -> value.single()
+                    is String -> if (value.length == 1) value[0] else conversionError(value, type)
                     else -> conversionError(value, type)
                 }
                 BigInteger::class -> when (value) {
                     is BigInteger -> value
                     is Long -> BigInteger.valueOf(value)
                     is Int -> BigInteger.valueOf(value)
-                    else -> BigInteger.parse(value.toString().trim())
+                    else -> parseOrFail(value, type) { BigInteger.parse(value.toString().trim()) }
                 }
                 BigDecimal::class -> when (value) {
                     is BigDecimal -> value
                     is BigInteger -> BigDecimal(value, 0)
                     is Long -> value.toBigDecimal()
                     is Int -> value.toBigDecimal()
-                    is Double -> value.toBigDecimal()
-                    is Float -> value.toBigDecimal()
-                    else -> BigDecimal(value.toString().trim())
+                    is Double -> parseOrFail(value, type) { value.toBigDecimal() }
+                    is Float -> parseOrFail(value, type) { value.toBigDecimal() }
+                    else -> parseOrFail(value, type) { BigDecimal(value.toString().trim()) }
                 }
                 ByteArray::class -> when (value) {
                     is ByteArray -> value
@@ -277,9 +293,9 @@ class ListSqlRow(
                 }
                 Uuid::class -> when (value) {
                     is Uuid -> value
-                    is ByteArray -> Uuid.fromByteArray(value)
-                    is ExposedBlob -> Uuid.fromByteArray(value.bytes)
-                    is String -> Uuid.parse(value.trim())
+                    is ByteArray -> parseOrFail(value, type) { Uuid.fromByteArray(value) }
+                    is ExposedBlob -> parseOrFail(value, type) { Uuid.fromByteArray(value.bytes) }
+                    is String -> parseOrFail(value, type) { Uuid.parse(value.trim()) }
                     else -> conversionError(value, type)
                 }
                 LocalDate::class -> when (value) {
@@ -287,49 +303,75 @@ class ListSqlRow(
                     is LocalDateTime -> value.date
                     is OffsetDateTime -> value.date
                     is Instant -> value.toLocalDateTime(TimeZone.UTC).date
-                    is Number -> Instant.fromEpochMilliseconds(value.toLong()).toLocalDateTime(TimeZone.UTC).date
-                    else -> LocalDate.parse(value.toString().trim().substringBefore(' ').substringBefore('T').substringBefore('t'))
+                    is Number -> parseOrFail(value, type) {
+                        Instant.fromEpochMilliseconds(value.toLong()).toLocalDateTime(TimeZone.UTC).date
+                    }
+                    else -> parseOrFail(value, type) {
+                        LocalDate.parse(value.toString().trim().substringBefore(' ').substringBefore('T').substringBefore('t'))
+                    }
                 }
                 LocalTime::class -> when (value) {
                     is LocalTime -> value
                     is LocalDateTime -> value.time
                     is OffsetDateTime -> value.time
                     is Instant -> value.toLocalDateTime(TimeZone.UTC).time
-                    is Number -> Instant.fromEpochMilliseconds(value.toLong()).toLocalDateTime(TimeZone.UTC).time
-                    else -> parseLocalTime(value.toString())
+                    is Number -> parseOrFail(value, type) {
+                        Instant.fromEpochMilliseconds(value.toLong()).toLocalDateTime(TimeZone.UTC).time
+                    }
+                    else -> parseOrFail(value, type) { parseLocalTime(value.toString()) }
                 }
                 LocalDateTime::class -> when (value) {
                     is LocalDateTime -> value
                     is OffsetDateTime -> value.localDateTime
                     is Instant -> value.toLocalDateTime(TimeZone.UTC)
-                    is Number -> Instant.fromEpochMilliseconds(value.toLong()).toLocalDateTime(TimeZone.UTC)
-                    else -> parseLocalDateTime(value.toString())
+                    is Number -> parseOrFail(value, type) {
+                        Instant.fromEpochMilliseconds(value.toLong()).toLocalDateTime(TimeZone.UTC)
+                    }
+                    else -> parseOrFail(value, type) { parseLocalDateTime(value.toString()) }
                 }
                 Instant::class -> when (value) {
                     is Instant -> value
                     is OffsetDateTime -> value.toInstant()
                     is LocalDateTime -> value.toInstant(TimeZone.UTC)
-                    is Number -> Instant.fromEpochMilliseconds(value.toLong())
-                    else -> parseInstant(value.toString())
+                    is Number -> parseOrFail(value, type) { Instant.fromEpochMilliseconds(value.toLong()) }
+                    else -> parseOrFail(value, type) { parseInstant(value.toString()) }
                 }
                 OffsetDateTime::class -> when (value) {
                     is OffsetDateTime -> value
                     is Instant -> OffsetDateTime.ofInstant(value, UtcOffset.ZERO)
                     is LocalDateTime -> OffsetDateTime(value, UtcOffset.ZERO)
-                    else -> OffsetDateTime.parse(value.toString())
+                    else -> parseOrFail(value, type) { OffsetDateTime.parse(value.toString()) }
                 }
                 FloatArray::class -> when (value) {
                     is FloatArray -> value
-                    is Array<*> -> FloatArray(value.size) { (value[it] as Number).toFloat() }
-                    is String -> value.trim().trim('[', ']').takeIf { it.isNotBlank() }
-                        ?.split(",")?.map { it.trim().toFloat() }?.toFloatArray() ?: FloatArray(0)
+                    is Array<*> -> FloatArray(value.size) { i ->
+                        when (val elem = value[i]) {
+                            is Number -> elem.toFloat()
+                            is BigDecimal -> elem.toFloat()
+                            is BigInteger -> elem.toFloat()
+                            else -> conversionError(value, type)
+                        }
+                    }
+                    is String -> parseOrFail(value, type) {
+                        value.trim().trim('[', ']').takeIf { it.isNotBlank() }
+                            ?.split(",")?.map { it.trim().toFloat() }?.toFloatArray() ?: FloatArray(0)
+                    }
                     else -> conversionError(value, type)
                 }
                 IntArray::class -> when (value) {
                     is IntArray -> value
-                    is Array<*> -> IntArray(value.size) { (value[it] as Number).toInt() }
-                    is String -> value.trim().trim('[', ']').takeIf { it.isNotBlank() }
-                        ?.split(",")?.map { it.trim().toInt() }?.toIntArray() ?: IntArray(0)
+                    is Array<*> -> IntArray(value.size) { i ->
+                        when (val elem = value[i]) {
+                            is Number -> elem.toInt()
+                            is BigDecimal -> elem.toInt()
+                            is BigInteger -> elem.toInt()
+                            else -> conversionError(value, type)
+                        }
+                    }
+                    is String -> parseOrFail(value, type) {
+                        value.trim().trim('[', ']').takeIf { it.isNotBlank() }
+                            ?.split(",")?.map { it.trim().toInt() }?.toIntArray() ?: IntArray(0)
+                    }
                     else -> conversionError(value, type)
                 }
                 else -> conversionError(value, type)
@@ -340,7 +382,17 @@ class ListSqlRow(
         private fun parseLocalTime(raw: String): LocalTime {
             val trimmed = raw.trim()
             val sepIdx = trimmed.indexOfAny(charArrayOf('T', 't', ' '))
-            val timePart = if (sepIdx >= 0) trimmed.substring(sepIdx + 1).trimStart() else trimmed
+            val timePart = if (sepIdx >= 0) {
+                val before = trimmed.substring(0, sepIdx)
+                val after = trimmed.substring(sepIdx + 1).trimStart()
+                if (':' !in before && after.isNotEmpty() && after[0].isDigit()) {
+                    after
+                } else {
+                    trimmed
+                }
+            } else {
+                trimmed
+            }
             val offsetIdx = when {
                 timePart.endsWith('Z', ignoreCase = true) -> timePart.length - 1
                 else -> timePart.indexOfAny(charArrayOf('+', '-'))

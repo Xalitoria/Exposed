@@ -17,6 +17,8 @@ private val ORACLE_TIME_FORMAT: DateTimeFormat<LocalDateTime> by lazy {
         minute()
         char(':')
         second()
+        char('.')
+        secondFraction(6)
     }
 }
 
@@ -69,8 +71,10 @@ abstract class LocalTimeColumnType<T> : ColumnType<T>(), IDateColumnType {
         is LocalDateTime -> value.time
         is OffsetDateTime -> value.time
         is Instant -> value.toLocalDateTime(TimeZone.UTC).time
-        is Int -> longToLocalTime(value.toLong())
         is Long -> longToLocalTime(value)
+        // Keep Double before Int: Kotlin/JS compiles both to `typeof === 'number'`.
+        is Double -> longToLocalTime(doubleToExactLong(value, "LocalTime"))
+        is Int -> longToLocalTime(value.toLong())
         is String -> parseLocalTimeFlexible(value)
         else -> parseLocalTimeFlexible(value.toString())
     }

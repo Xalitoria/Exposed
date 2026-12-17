@@ -8,4 +8,6 @@ internal class BinaryLiteralColumnType : BasicBinaryColumnType() {
         val literal = value.toDialectHexLiteral()
         return if (currentDialect is PostgreSQLDialect) "$literal::bytea" else literal
     }
+
+    override fun clone(): IColumnType<ByteArray> = BinaryLiteralColumnType().also { it.nullable = nullable }
 }

@@ -56,6 +56,7 @@ abstract class MergeStatement(val table: Table) : Statement<Int>(
      */
     fun whenMatchedUpdate(and: Op<Boolean>? = null, deleteWhere: Op<Boolean>? = null, body: (UpdateStatement) -> Unit) {
         val arguments = UpdateStatement(table, limit = 1).apply(body).firstDataSet
+        require(arguments.isNotEmpty()) { "Can't prepare MERGE WHEN MATCHED UPDATE clause without fields to update" }
         clauses.add(Clause(ClauseCondition.MATCHED, ClauseAction.UPDATE, arguments, and, deleteWhere))
     }
 

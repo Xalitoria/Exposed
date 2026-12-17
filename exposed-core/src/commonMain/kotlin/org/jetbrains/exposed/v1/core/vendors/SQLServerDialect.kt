@@ -47,6 +47,11 @@ internal object SQLServerDataTypeProvider : DataTypeProvider() {
 
     override fun booleanType(): String = "BIT"
     override fun booleanToStatementString(bool: Boolean): String = if (bool) "1" else "0"
+    override fun booleanFromStringToBoolean(value: String): Boolean = when (value) {
+        "0" -> false
+        "1" -> true
+        else -> value.toBoolean()
+    }
 
     /**
      * varchar is used instead of "text" because it will be removed in future
@@ -78,7 +83,10 @@ internal object SQLServerDataTypeProvider : DataTypeProvider() {
         }
     }
 
-    override fun hexToDb(hexString: String): String = "0x$hexString"
+    override fun hexToDb(hexString: String): String {
+        requireValidHexString(hexString)
+        return "0x$hexString"
+    }
 }
 
 @Suppress("TooManyFunctions")
@@ -253,12 +261,8 @@ internal object SQLServerFunctionProvider : FunctionProvider() {
             registerArgument(col, value)
         }
 
-        appendJoinPartForUpdateClause(tableToUpdate, targets, transaction)
-
-        where?.let {
-            +" AND "
-            +it
-        }
+        +" FROM "
+        appendJoinPartWithWhere(tableToUpdate, targets, transaction, filterTargetTable = true, where = where)
         toString()
     }
 
@@ -304,21 +308,18 @@ internal object SQLServerFunctionProvider : FunctionProvider() {
             }
             +"FROM "
             if (tableToDelete is Alias<*>) {
-                +tableToDelete.alias
+                +transaction.db.identifierManager.quoteIfNecessary(tableToDelete.alias)
             } else {
                 tableToDelete.describe(transaction, this)
             }
             +" FROM "
-            appendJoinPart(tableToDelete, targets, transaction, filterTargetTable = false)
-            where?.let {
-                +" AND "
-                +it
-            }
+            appendJoinPartWithWhere(tableToDelete, targets, transaction, filterTargetTable = false, where = where)
             toString()
         }
     }
 
     override fun queryLimitAndOffset(size: Int?, offset: Long, alreadyOrdered: Boolean): String = buildString {
+        validateLimitAndOffset(size, offset)
         if (!alreadyOrdered) {
             append("ORDER BY(SELECT NULL) ")
         }
@@ -398,7 +399,7 @@ open class SQLServerDialect : VendorDialect(dialectName, SQLServerDataTypeProvid
         val replaceWithNewColumn = columnDiff.autoInc && autoIncColumnType != null && autoIncColumnType.sequence == null
         val tableIdentity = transaction.identity(column.table)
         val columnIdentity = transaction.identity(column)
-        val newColumnIdentity = identifierManager.quoteIfNecessary("NEW_${column.nameUnquoted()}")
+        val newColumnIdentity = identifierManager.quoteSingleIdentifier("NEW_${column.nameUnquoted()}")
 
         statements.add(
             buildString {
@@ -408,13 +409,14 @@ open class SQLServerDialect : VendorDialect(dialectName, SQLServerDataTypeProvid
                     append(alterTablePart + "ALTER COLUMN $columnIdentity ${column.columnType.sqlType()}")
                 }
 
-                if (columnDiff.nullability) {
-                    val defaultValue = column.dbDefaultValue
+                val defaultValue = column.dbDefaultValue
+                val isNullable = column.columnType.nullable ||
+                    (defaultValue != null && column.defaultValueFun == null && !currentDialect.isAllowedAsColumnDefault(defaultValue))
+                if (!replaceWithNewColumn) {
+                    append(if (isNullable) " NULL" else " NOT NULL")
+                } else if (columnDiff.nullability) {
                     val isPKColumn = column.table.primaryKey?.columns?.contains(column) == true
-
-                    if (column.columnType.nullable ||
-                        (defaultValue != null && column.defaultValueFun == null && !currentDialect.isAllowedAsColumnDefault(defaultValue))
-                    ) {
+                    if (isNullable) {
                         append(" NULL")
                     } else if (!isPKColumn) {
                         append(" NOT NULL")
@@ -424,22 +426,26 @@ open class SQLServerDialect : VendorDialect(dialectName, SQLServerDataTypeProvid
         )
 
         if (columnDiff.defaults) {
-            val tableName = column.table.tableName
+            @OptIn(InternalApi::class)
+            val tableName = column.table.tableNameWithoutScheme
             val columnName = column.name
-            val constraintName = identifierManager.quoteIfNecessary("DF_${tableName}_$columnName")
+            val constraintName = identifierManager.quoteSingleIdentifier("DF_${tableName}_$columnName")
 
             val dropConstraint = "DROP CONSTRAINT IF EXISTS $constraintName"
 
             statements.add(
                 buildString {
-                    column.dbDefaultValue?.let {
+                    val defaultValue = column.dbDefaultValue
+                    if (defaultValue != null && !replaceWithNewColumn) {
                         append(alterTablePart + dropConstraint)
                         append("; ")
                         append(
                             alterTablePart +
-                                "ADD CONSTRAINT $constraintName DEFAULT ${SQLServerDataTypeProvider.processForDefaultValue(it)} for $columnIdentity"
+                                "ADD CONSTRAINT $constraintName DEFAULT ${SQLServerDataTypeProvider.processForDefaultValue(defaultValue)} for $columnIdentity"
                         )
-                    } ?: append(alterTablePart + dropConstraint)
+                    } else {
+                        append(alterTablePart + dropConstraint)
+                    }
                 }
             )
         }
@@ -448,8 +454,8 @@ open class SQLServerDialect : VendorDialect(dialectName, SQLServerDataTypeProvid
             with(statements) {
                 add(alterTablePart + "DROP COLUMN $columnIdentity")
                 val source = "$tableIdentity.$newColumnIdentity".escapeSingleQuotes()
-                val target = columnIdentity.escapeSingleQuotes()
-                add("EXEC sp_rename '$source', '$target', 'COLUMN'")
+                val target = identifierManager.unquoteSingleIdentifier(columnIdentity).escapeSingleQuotes()
+                add("EXEC sp_rename N'$source', N'$target', 'COLUMN'")
             }
         }
 
@@ -458,34 +464,35 @@ open class SQLServerDialect : VendorDialect(dialectName, SQLServerDataTypeProvid
 
     override fun createDatabase(name: String): String {
         @OptIn(InternalApi::class)
-        return "CREATE DATABASE ${identifierManager.quoteIfNecessary(name.inProperCase())}"
+        return "CREATE DATABASE ${identifierManager.quoteSingleIdentifier(name.inProperCase())}"
     }
 
     override fun listDatabases(): String = "SELECT name FROM sys.databases"
 
     override fun dropDatabase(name: String): String {
         @OptIn(InternalApi::class)
-        return "DROP DATABASE ${identifierManager.quoteIfNecessary(name.inProperCase())}"
+        return "DROP DATABASE ${identifierManager.quoteSingleIdentifier(name.inProperCase())}"
     }
 
     override fun setSchema(schema: Schema): String {
         val authorization = requireNotNull(schema.authorization) {
             "SQL Server setSchema requires a non-null schema authorization"
         }
-        return "ALTER USER ${identifierManager.quoteIfNecessary(authorization)} WITH DEFAULT_SCHEMA = ${schema.identifier}"
+        return "ALTER USER ${identifierManager.quoteSingleIdentifier(authorization)} WITH DEFAULT_SCHEMA = ${schema.identifier}"
     }
 
     override fun createSchema(schema: Schema): String = buildString {
         append("CREATE SCHEMA ", schema.identifier)
-        appendIfNotNull(" AUTHORIZATION", schema.authorization?.let { identifierManager.quoteIfNecessary(it) })
+        appendIfNotNull(" AUTHORIZATION", schema.authorization?.let { identifierManager.quoteSingleIdentifier(it) })
     }
 
     override fun dropSchema(schema: Schema, cascade: Boolean): String = "DROP SCHEMA ${schema.identifier}"
 
     override fun createIndex(index: Index): String {
-        if (index.functions != null) {
+        val functions = index.functions
+        if (!functions.isNullOrEmpty()) {
             exposedLogger.warn(
-                "Functional index on ${index.table.tableName} using ${index.functions.joinToString { it.toString() }} can't be created in SQLServer"
+                "Functional index on ${index.table.tableName} using ${functions.joinToString { it.toString() }} can't be created in SQLServer"
             )
             return ""
         }
@@ -505,7 +512,7 @@ open class SQLServerDialect : VendorDialect(dialectName, SQLServerDataTypeProvid
 
     override fun dropIndex(tableName: String, indexName: String, isUnique: Boolean, isPartialOrFunctional: Boolean): String {
         return if (isUnique && !isPartialOrFunctional) {
-            "ALTER TABLE ${identifierManager.quoteIfNecessary(tableName)} DROP CONSTRAINT IF EXISTS ${identifierManager.quoteIfNecessary(indexName)}"
+            "ALTER TABLE ${identifierManager.quoteIfNecessary(tableName)} DROP CONSTRAINT IF EXISTS ${identifierManager.cutIfNecessaryAndQuote(indexName)}"
         } else {
             "DROP INDEX IF EXISTS ${identifierManager.cutIfNecessaryAndQuote(indexName)} ON ${identifierManager.quoteIfNecessary(tableName)}"
         }

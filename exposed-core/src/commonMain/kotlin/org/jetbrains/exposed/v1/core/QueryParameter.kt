@@ -40,25 +40,25 @@ fun booleanParam(value: Boolean): Expression<Boolean> = QueryParameter(value, Bo
 /** Returns the specified [value] as a byte query parameter. */
 fun byteParam(value: Byte): Expression<Byte> = QueryParameter(value, ByteColumnType())
 
-/** Returns the specified [value] as a unsigned byte query parameter. */
+/** Returns the specified [value] as an unsigned byte query parameter. */
 fun ubyteParam(value: UByte): Expression<UByte> = QueryParameter(value, UByteColumnType())
 
 /** Returns the specified [value] as a short query parameter. */
 fun shortParam(value: Short): Expression<Short> = QueryParameter(value, ShortColumnType())
 
-/** Returns the specified [value] as a unsigned short query parameter. */
+/** Returns the specified [value] as an unsigned short query parameter. */
 fun ushortParam(value: UShort): Expression<UShort> = QueryParameter(value, UShortColumnType())
 
 /** Returns the specified [value] as an int query parameter. */
 fun intParam(value: Int): Expression<Int> = QueryParameter(value, IntegerColumnType())
 
-/** Returns the specified [value] as a unsigned int query parameter. */
+/** Returns the specified [value] as an unsigned int query parameter. */
 fun uintParam(value: UInt): Expression<UInt> = QueryParameter(value, UIntegerColumnType())
 
 /** Returns the specified [value] as a long query parameter. */
 fun longParam(value: Long): Expression<Long> = QueryParameter(value, LongColumnType())
 
-/** Returns the specified [value] as a unsigned long query parameter. */
+/** Returns the specified [value] as an unsigned long query parameter. */
 fun ulongParam(value: ULong): Expression<ULong> = QueryParameter(value, ULongColumnType())
 
 /** Returns the specified [value] as a float query parameter. */
@@ -112,11 +112,11 @@ inline fun <reified T : Any, R : List<Any>> arrayParam(value: R, dimensions: Int
 
 /** Returns the specified [value] as a floating-point vector query parameter. */
 fun vectorParam(value: FloatArray): Expression<FloatArray> =
-    QueryParameter(value, FloatVectorColumnType(value.size, VectorFormat.FLOAT32))
+    QueryParameter(value, FloatVectorColumnType(value.size.takeIf { it > 0 }, VectorFormat.FLOAT32))
 
 /** Returns the specified [value] as an integer vector query parameter. */
 fun vectorParam(value: IntArray): Expression<IntArray> =
-    QueryParameter(value, IntVectorColumnType(value.size, VectorFormat.INT8))
+    QueryParameter(value, IntVectorColumnType(value.size.takeIf { it > 0 }, VectorFormat.INT8))
 
 /** Returns the specified [value] as a query parameter of type [T]. */
 @Suppress("UNCHECKED_CAST")

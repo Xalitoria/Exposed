@@ -4,7 +4,7 @@ import org.jetbrains.exposed.v1.core.*
 import org.jetbrains.exposed.v1.core.vendors.H2Dialect
 import org.jetbrains.exposed.v1.core.vendors.OracleDialect
 import org.jetbrains.exposed.v1.core.vendors.SQLiteDialect
-import org.jetbrains.exposed.v1.core.vendors.currentDialectIfAvailable
+import org.jetbrains.exposed.v1.core.vendors.currentDialect
 import org.jetbrains.exposed.v1.core.vendors.h2Mode
 import org.jetbrains.exposed.v1.core.decimal.BigDecimal
 import org.jetbrains.exposed.v1.core.decimal.MathContext
@@ -22,17 +22,25 @@ class AbsFunction<T : Number?>(expression: ExpressionWithColumnType<T>) : Custom
  * Returns the smallest integer value that is >= a number
  */
 class CeilingFunction<T : Number?>(expression: ExpressionWithColumnType<T>) : CustomFunction<Long?>(
-    functionName = if (
-        currentDialectIfAvailable is SQLiteDialect || currentDialectIfAvailable is OracleDialect ||
-        currentDialectIfAvailable?.h2Mode == H2Dialect.H2CompatibilityMode.Oracle
-    ) {
-        "CEIL"
-    } else {
-        "CEILING"
-    },
+    functionName = "CEILING",
     columnType = LongColumnType(),
     expr = arrayOf(expression)
-)
+) {
+    override fun toQueryBuilder(queryBuilder: QueryBuilder): Unit = queryBuilder {
+        val dialect = currentDialect
+        val name = if (
+            dialect is SQLiteDialect || dialect is OracleDialect ||
+            dialect.h2Mode == H2Dialect.H2CompatibilityMode.Oracle
+        ) {
+            "CEIL"
+        } else {
+            "CEILING"
+        }
+        append(name, '(')
+        expr.appendTo { +it }
+        append(')')
+    }
+}
 
 /**
  * 	Returns e raised to the power of a specified number

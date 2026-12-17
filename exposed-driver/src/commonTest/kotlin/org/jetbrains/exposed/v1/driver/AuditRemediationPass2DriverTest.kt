@@ -129,6 +129,8 @@ class AuditRemediationPass2DriverTest {
             stmt.executeQuery()
 
             pool.releaseConnection(conn)
+            // Releasing the connection closes all still-open pooled statements for that lease (P3-M44)
+            assertEquals(1, delegate.rawStmtCloseCount)
 
             val colType = VarCharColumnType(32)
             assertFailsWith<IllegalStateException> { stmt.set(1, "x", colType) }
@@ -141,19 +143,20 @@ class AuditRemediationPass2DriverTest {
             assertFailsWith<IllegalStateException> { stmt.queryTimeoutSeconds = 5 }
             assertFailsWith<IllegalStateException> { stmt.fetchSize = 10 }
 
-            // Closing after release must be idempotent and must not touch the underlying raw statement
+            // Closing after release must be idempotent and must not touch the underlying raw statement again
             stmt.close()
             stmt.close()
-            assertEquals(0, delegate.rawStmtCloseCount)
+            assertEquals(1, delegate.rawStmtCloseCount)
 
             // Closing while active closes the raw statement once and blocks further use
             val conn2 = pool.openConnection()
             val stmt2 = conn2.prepareStatement("SELECT 2")
             stmt2.close()
             stmt2.close()
-            assertEquals(1, delegate.rawStmtCloseCount)
+            assertEquals(2, delegate.rawStmtCloseCount)
             assertFailsWith<IllegalStateException> { stmt2.executeQuery() }
             pool.releaseConnection(conn2)
+            assertEquals(2, delegate.rawStmtCloseCount)
         } finally {
             pool.close()
         }

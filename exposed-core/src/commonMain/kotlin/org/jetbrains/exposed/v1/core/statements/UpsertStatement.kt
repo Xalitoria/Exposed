@@ -110,13 +110,20 @@ internal fun UpsertBuilder.getAdditionalArgs(
     updateValues: Map<Column<*>, Any?>,
     where: Op<Boolean>?
 ): List<Pair<IColumnType<*>, Any?>> {
-    val noAliasExpressionRequired = when (val dialect = currentDialect) {
+    val dialect = currentDialect
+    val noAliasExpressionRequired = when (dialect) {
         is SQLServerDialect, is OracleDialect -> false
         is H2Dialect -> dialect.h2Mode in listOf(H2Dialect.H2CompatibilityMode.MySQL, H2Dialect.H2CompatibilityMode.MariaDB)
         else -> true
     }
+    val skippedAutoIncColumn = if (dialect is RedshiftDialect) {
+        (this as InsertStatement<*>).table.autoIncColumn
+    } else {
+        null
+    }
     return QueryBuilder(true).apply {
         updateValues.forEach { (column, value) ->
+            if (column == skippedAutoIncColumn) return@forEach
             if (noAliasExpressionRequired || value is QueryParameter<*> || value !is Expression<*>) {
                 registerArgument(column, value)
             }

@@ -5,5 +5,9 @@
     "helpers:pinGitHubActionDigests"
   ],
   "baseBranchPatterns": ["kmp"],
-  "enabledManagers": ["github-actions"]
+  "enabledManagers": [
+    "github-actions",
+    "gradle-wrapper"
+  ],
+  "semanticCommits": "enabled"
 }

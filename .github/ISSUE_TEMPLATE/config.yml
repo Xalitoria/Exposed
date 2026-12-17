@@ -1,5 +1,5 @@
 blank_issues_enabled: true
 contact_links:
-  - name: GitHub Issues
-    url: https://github.com/Xalitoria/Exposed/issues/new
-    about: Report a bug or request a feature for Exposed KMP
+  - name: Documentation & README
+    url: https://github.com/Xalitoria/Exposed/blob/kmp/README.md
+    about: Read installation instructions, supported targets, and platform/security defaults

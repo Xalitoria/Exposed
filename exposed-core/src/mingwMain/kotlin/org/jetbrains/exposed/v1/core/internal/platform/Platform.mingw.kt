@@ -27,9 +27,15 @@ actual class PlatformLock actual constructor() {
     }
 
     @Suppress("unused")
-    private val cleaner = createCleaner(cs) { section ->
-        DeleteCriticalSection(section.ptr)
-        nativeHeap.free(section)
+    private val cleaner = try {
+        createCleaner(cs) { section ->
+            DeleteCriticalSection(section.ptr)
+            nativeHeap.free(section)
+        }
+    } catch (t: Throwable) {
+        DeleteCriticalSection(cs.ptr)
+        nativeHeap.free(cs)
+        throw t
     }
 
     actual fun lock() {

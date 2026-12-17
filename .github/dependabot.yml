@@ -5,3 +5,5 @@ updates:
     target-branch: "kmp"
     schedule:
       interval: "weekly"
+    commit-message:
+      prefix: "build(deps)"

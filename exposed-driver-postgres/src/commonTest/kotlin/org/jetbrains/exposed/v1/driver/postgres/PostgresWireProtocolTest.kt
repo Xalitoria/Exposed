@@ -102,7 +102,14 @@ class PostgresWireProtocolTest {
         }
 
         val driver = PostgresDriver(
-            config = PgConfig(host = "127.0.0.1", port = 5432, database = "testdb", user = "alice", password = "pw"),
+            config = PgConfig(
+                host = "127.0.0.1",
+                port = 5432,
+                database = "testdb",
+                user = "alice",
+                password = "pw",
+                allowMd5Auth = true
+            ),
             transportFactory = mockServerFactory
         )
         val db = KmpDatabase.connect(driver)

@@ -20,7 +20,7 @@ class InTableOp(
     val table: Table,
     /** Returns `false` if the check is inverted, `true` otherwise. */
     val isInTable: Boolean = true
-) : Op<Boolean>(), ComplexExpression {
+) : Op<Boolean>(), ComplexExpression, Op.OpBoolean {
     @OptIn(InternalApi::class)
     override fun toQueryBuilder(queryBuilder: QueryBuilder) = queryBuilder {
         +expr

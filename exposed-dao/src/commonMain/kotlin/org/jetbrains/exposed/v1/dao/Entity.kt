@@ -1,11 +1,16 @@
 package org.jetbrains.exposed.v1.dao
 
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.withContext
+import org.jetbrains.exposed.v1.core.AbstractQuery
 import org.jetbrains.exposed.v1.core.Column
 import org.jetbrains.exposed.v1.core.CompositeColumn
 import org.jetbrains.exposed.v1.core.Expression
 import org.jetbrains.exposed.v1.core.IColumnType
 import org.jetbrains.exposed.v1.core.InternalApi
+import org.jetbrains.exposed.v1.core.NullableColumnWithTransform
 import org.jetbrains.exposed.v1.core.Op
+import org.jetbrains.exposed.v1.core.QueryParameter
 import org.jetbrains.exposed.v1.core.ResultRow
 import org.jetbrains.exposed.v1.core.dao.id.CompositeID
 import org.jetbrains.exposed.v1.core.dao.id.CompositeIdTable
@@ -13,9 +18,12 @@ import org.jetbrains.exposed.v1.core.dao.id.EntityID
 import org.jetbrains.exposed.v1.core.dao.id.IdTable
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.statements.UpdateStatement
+import org.jetbrains.exposed.v1.core.statements.api.PreparedStatementApi
+import org.jetbrains.exposed.v1.core.transactions.suspend.TransactionCoroutineContext
 import org.jetbrains.exposed.v1.core.transactions.withThreadLocalTransaction
 import org.jetbrains.exposed.v1.driver.KmpTransaction
 import org.jetbrains.exposed.v1.driver.currentCoroutineKmpTransaction
+import org.jetbrains.exposed.v1.driver.currentCoroutineKmpTransactionOrNull
 import org.jetbrains.exposed.v1.driver.currentKmpTransaction
 import org.jetbrains.exposed.v1.driver.deleteWhere
 import org.jetbrains.exposed.v1.driver.insert
@@ -34,6 +42,10 @@ private object PendingIdSequence {
  * Deferred [EntityID] whose backing value is populated once [EntityClass.new] completes the database `INSERT`.
  *
  * Two unsaved [PendingEntityID] instances with `_value == null` are never considered equal unless identical.
+ * While unsaved, [hashCode] returns a unique per-instance sequence number; once `_value` is populated on insert,
+ * [hashCode] delegates to `_value.hashCode()` so it remains consistent with `EntityID(persistedValue, table)` in
+ * hash-based collections. Consequently, do not insert an unsaved entity or its [PendingEntityID] into a [HashSet] or
+ * [HashMap] inside [EntityClass.new] if the collection must still locate it after the insert finishes.
  */
 private class PendingEntityID<T : Any>(table: IdTable<T>, id: T?) : EntityID<T>(table, id) {
     private val pendingHash: Int = PendingIdSequence.nextCode()
@@ -43,13 +55,52 @@ private class PendingEntityID<T : Any>(table: IdTable<T>, id: T?) : EntityID<T>(
     override fun equals(other: Any?): Boolean = when {
         this === other -> true
         other !is EntityID<*> -> false
-        _value == null || other._value == null -> false
-        else -> super.equals(other)
+        else -> {
+            val thisVal = _value
+            val otherVal = other._value
+            thisVal != null && otherVal != null && thisVal == otherVal && table == other.table
+        }
     }
 
     override fun hashCode(): Int = _value?.hashCode() ?: pendingHash
 
     override fun toString(): String = _value?.toString() ?: "PendingEntityID(${table.tableName}@$pendingHash)"
+}
+
+/**
+ * Single-use wrapper around an [IColumnType] used during [Entity.flush] so [valueToDB] is evaluated at most once
+ * (avoiding double encryption or duplicate serialization when updating the cached [ResultRow] in place), while
+ * delegating [setParameter] directly to [delegate] so drivers observe the original column type.
+ */
+private class CachingDbValueColumnType(
+    private val delegate: IColumnType<Any>
+) : IColumnType<Any> by delegate {
+    var hasConverted: Boolean = false
+        private set
+    var convertedValue: Any? = null
+        private set
+
+    override fun valueToDB(value: Any?): Any? {
+        if (!hasConverted) {
+            convertedValue = delegate.valueToDB(value)
+            hasConverted = true
+        }
+        return convertedValue
+    }
+
+    override fun notNullValueToDB(value: Any): Any {
+        if (!hasConverted) {
+            val converted = delegate.notNullValueToDB(value)
+            convertedValue = converted
+            hasConverted = true
+            return converted
+        }
+        return convertedValue!!
+    }
+
+    override fun setParameter(stmt: PreparedStatementApi, index: Int, value: Any?) {
+        delegate.setParameter(stmt, index, value)
+    }
 }
 
 /**
@@ -111,15 +162,27 @@ open class Entity<ID : Any>(val id: EntityID<ID>) {
         return row[this]
     }
 
-    /** Records a column mutation and marks this entity dirty in the current transaction's [EntityCache]. */
+    /**
+     * Records a column mutation and marks this entity dirty in the current transaction's [EntityCache].
+     *
+     * Because Kotlin property-delegate setters are synchronous, persisted entities resolve the active transaction via
+     * thread-local [currentKmpTransaction]. On non-JVM targets (Native, JS, Wasm), switching dispatchers inside
+     * `suspendTransaction` via raw `withContext(dispatcher)` replaces the `ContinuationInterceptor` and clears the
+     * thread-local binding; use `withTransactionContext(...)` (in `org.jetbrains.exposed.v1.core.transactions`) when
+     * hopping dispatchers, or apply mutations inside [EntityClass.findByIdAndUpdate] / [EntityClass.new].
+     */
     @Suppress("UNCHECKED_CAST")
     operator fun <T> Column<T>.setValue(o: Entity<ID>, desc: KProperty<*>, value: T) {
         checkNotDeleted()
-        require(this.table == this@Entity.table) {
-            "Column '${this.name}' belongs to table '${this.table.tableName}', expected '${this@Entity.table.tableName}'"
+        val entityTable = this@Entity.table
+        require(this.table == entityTable) {
+            "Column '${this.name}' belongs to table '${this.table.tableName}', expected '${entityTable.tableName}'"
         }
-        require(this != this@Entity.table.id) {
-            "Cannot mutate primary key column '${this.name}' on entity ${this@Entity.table.tableName}"
+        val isPrimaryKeyColumn = this == entityTable.id ||
+            entityTable.idColumns.any { it == this } ||
+            entityTable.primaryKey?.columns?.any { it == this } == true
+        require(!isPrimaryKeyColumn) {
+            "Cannot mutate primary key column '${this.name}' on entity ${entityTable.tableName}"
         }
         if (!isNew) {
             val activeTx = currentKmpTransaction()
@@ -132,24 +195,59 @@ open class Entity<ID : Any>(val id: EntityID<ID>) {
     }
 
     /** Persists any pending property changes on this entity to the database. */
+    suspend fun flush(): Boolean = flush(currentCoroutineKmpTransaction())
+
     @OptIn(InternalApi::class)
-    suspend fun flush(): Boolean {
+    internal suspend fun flush(transaction: KmpTransaction): Boolean {
+        if (currentCoroutineKmpTransactionOrNull() === transaction) {
+            return flushInTransaction(transaction)
+        }
+        return withContext(TransactionCoroutineContext(transaction, currentCoroutineContext())) {
+            flushInTransaction(transaction)
+        }
+    }
+
+    @OptIn(InternalApi::class)
+    private suspend fun flushInTransaction(tx: KmpTransaction): Boolean {
         checkNotDeleted()
         checkSaved("flush")
-        val tx = currentCoroutineKmpTransaction()
         checkOwningTransaction(tx)
         val currentWrites = _writeValues
         if (currentWrites.isNullOrEmpty()) return false
         val cache = EntityCache.forTransaction(tx)
         val pending = LinkedHashMap(currentWrites)
         cache.recordTouchedTable(table)
+        val existingRow = readValues
+        val canUpdateInPlace = existingRow != null && pending.all { (col, value) ->
+            value !is Expression<*> &&
+                value !is AbstractQuery<*> &&
+                (value as? EntityID<*>)?.value !is CompositeID &&
+                col.table == table &&
+                existingRow.hasValue(col)
+        }
+        val cachedDbValues = if (canUpdateInPlace) HashMap<Column<*>, CachingDbValueColumnType>(pending.size) else null
         var registeredStmt: UpdateStatement? = null
         val updatedRows = try {
             table.update({ table.id eq id }) { stmt ->
                 registeredStmt = stmt
                 cache.registerInternalToken(stmt)
                 for ((col, value) in pending) {
-                    stmt[col] = value
+                    if (cachedDbValues != null) {
+                        val colType = col.columnType
+                        require(
+                            colType is NullableColumnWithTransform<*, *> ||
+                                colType.nullable ||
+                                value != null
+                        ) {
+                            "Trying to set null to not nullable column $col"
+                        }
+                        colType.validateValueBeforeUpdate(value)
+                        val caching = CachingDbValueColumnType(colType)
+                        cachedDbValues[col] = caching
+                        stmt.update(col, QueryParameter<Any?>(value, caching))
+                    } else {
+                        stmt[col] = value
+                    }
                 }
             }
         } finally {
@@ -160,16 +258,17 @@ open class Entity<ID : Any>(val id: EntityID<ID>) {
                 "Entity ${table.tableName}#${id.value} could not be flushed: row no longer exists (0 rows updated)"
             )
         }
-        val existingRow = readValues
-        val canUpdateInPlace = existingRow != null && pending.all { (col, value) ->
-            value !is Expression<*> && col.table == table && existingRow.hasValue(col)
-        }
-        if (existingRow != null && canUpdateInPlace) {
+        val targetRow = readValues
+        if (targetRow != null && canUpdateInPlace && targetRow === existingRow) {
             withThreadLocalTransaction(tx) {
                 for ((col, value) in pending) {
-                    @Suppress("UNCHECKED_CAST")
-                    val rawValue = (col.columnType as IColumnType<Any>).valueToDB(value)
-                    existingRow[col] = rawValue
+                    val cached = cachedDbValues?.get(col)
+                    val rawValue = if (cached != null && cached.hasConverted) {
+                        cached.convertedValue
+                    } else {
+                        col.columnType.valueToDB(value)
+                    }
+                    targetRow[col] = rawValue
                 }
             }
         } else {
@@ -178,8 +277,14 @@ open class Entity<ID : Any>(val id: EntityID<ID>) {
                 readValues = updatedRow
             }
         }
-        currentWrites.clear()
-        cache.clearDirty(this)
+        for ((col, flushedValue) in pending) {
+            if (currentWrites.containsKey(col) && currentWrites[col] === flushedValue) {
+                currentWrites.remove(col)
+            }
+        }
+        if (currentWrites.isEmpty()) {
+            cache.clearDirty(this)
+        }
         return true
     }
 
@@ -216,7 +321,12 @@ open class Entity<ID : Any>(val id: EntityID<ID>) {
         }
         _writeValues?.clear()
         isDeleted = true
-        cache.remove(klass, this)
+        val entityClass = klassOrNull()
+        if (entityClass != null) {
+            cache.remove(entityClass, this)
+        } else {
+            cache.remove(table, this)
+        }
     }
 
     /** Resolves a required foreign-key reference to another [Entity]. */
@@ -266,6 +376,7 @@ open class Entity<ID : Any>(val id: EntityID<ID>) {
         refColumn: Column<EntityID<ID>>
     ): List<CHILD> {
         checkNotDeleted()
+        checkSaved("load referrers for")
         require(refColumn.table == childClass.table) {
             "Referrer column '${refColumn.name}' belongs to table '${refColumn.table.tableName}', expected '${childClass.table.tableName}'"
         }
@@ -278,6 +389,7 @@ open class Entity<ID : Any>(val id: EntityID<ID>) {
         refColumn: Column<EntityID<ID>?>
     ): List<CHILD> {
         checkNotDeleted()
+        checkSaved("load referrers for")
         require(refColumn.table == childClass.table) {
             "Referrer column '${refColumn.name}' belongs to table '${refColumn.table.tableName}', expected '${childClass.table.tableName}'"
         }
@@ -294,6 +406,12 @@ open class Entity<ID : Any>(val id: EntityID<ID>) {
         return thisId == otherId && table == other.table
     }
 
+    /**
+     * Returns the hash code of the persisted primary key, or a unique per-instance pending hash while unsaved.
+     *
+     * Note that this value changes once [EntityClass.new] assigns the generated primary key; avoid storing unsaved
+     * entities as keys in hash-based collections across the `INSERT`.
+     */
     override fun hashCode(): Int =
         id._value?.hashCode() ?: (id as? PendingEntityID<*>)?.pendingHashCode() ?: 0
 
@@ -322,15 +440,21 @@ abstract class EntityClass<ID : Any, out T : Entity<ID>>(
         it.klass = this as EntityClass<ID, Entity<ID>>
     }
 
-    /** Wraps an already-queried [ResultRow] into a cached [Entity] instance in the current thread-local transaction. */
+    /**
+     * Wraps an already-queried [ResultRow] into an [Entity] instance in the current thread-local transaction.
+     *
+     * Only complete rows containing every column in [table] are stored in (or used to update) [EntityCache];
+     * partial projections are returned uncached so subsequent [findById] calls never observe unloaded columns.
+     */
     fun wrapRow(row: ResultRow): T = wrapRow(row, currentKmpTransaction())
 
     internal fun wrapRow(row: ResultRow, tx: KmpTransaction): T {
         val entityId = row[table.id]
+        val isCompleteRow = table.columns.all { row.hasValue(it) }
         val cache = EntityCache.forTransaction(tx)
         val existing = cache.find(this, entityId.value)
         if (existing != null) {
-            if (table.columns.all { row.hasValue(it) }) {
+            if (isCompleteRow) {
                 existing.readValues = row
             }
             return existing
@@ -338,14 +462,21 @@ abstract class EntityClass<ID : Any, out T : Entity<ID>>(
         return createInstance(entityId).also { entity ->
             entity.owningTransaction = tx
             entity.readValues = row
-            cache.store(this, entity)
+            if (isCompleteRow) {
+                cache.store(this, entity)
+            }
         }
     }
 
     /**
      * Creates and immediately inserts a new entity row into [table], returning the persisted instance
      * with its generated or supplied [EntityID].
+     *
+     * [init] runs with [tx][KmpTransaction] bound as the thread-local transaction so synchronous column helpers remain
+     * accessible after coroutine dispatcher hops. Do not place `this` or `this.id` into a [HashSet] or [HashMap] inside
+     * [init], because its [Entity.hashCode] transitions to the persisted key's hash code once the `INSERT` completes.
      */
+    @OptIn(InternalApi::class)
     suspend fun new(id: ID? = null, init: T.() -> Unit): T {
         val tx = currentCoroutineKmpTransaction()
         val cache = EntityCache.forTransaction(tx)
@@ -353,7 +484,9 @@ abstract class EntityClass<ID : Any, out T : Entity<ID>>(
         val entity = createInstance(pendingId)
         entity.owningTransaction = tx
         entity.isNew = true
-        entity.init()
+        withThreadLocalTransaction(tx) {
+            entity.init()
+        }
 
         val initialWrites = entity._writeValues
         @Suppress("UNCHECKED_CAST")
@@ -379,6 +512,7 @@ abstract class EntityClass<ID : Any, out T : Entity<ID>>(
         entity.readValues = loadedRow
         initialWrites?.clear()
         entity.isNew = false
+        cache.recordTouchedTable(table)
         cache.store(this, entity)
         return entity
     }
@@ -394,7 +528,15 @@ abstract class EntityClass<ID : Any, out T : Entity<ID>>(
         }
         val tx = currentCoroutineKmpTransaction()
         val cache = EntityCache.forTransaction(tx)
-        cache.find(this, id.value)?.let { return it }
+        cache.find(this, id.value)?.let { cached ->
+            val cachedRow = cached.readValues
+            if (cachedRow == null || table.columns.all { cachedRow.hasValue(it) }) {
+                return cached
+            }
+            val fullRow = table.selectAll().where { table.id eq id }.singleOrNull() ?: return null
+            cached.readValues = fullRow
+            return cached
+        }
         val row = table.selectAll().where { table.id eq id }.singleOrNull() ?: return null
         return withThreadLocalTransaction(tx) { wrapRow(row, tx) }
     }

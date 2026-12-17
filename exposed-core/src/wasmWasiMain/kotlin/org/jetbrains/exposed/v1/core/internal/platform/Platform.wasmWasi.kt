@@ -6,10 +6,12 @@ import org.jetbrains.exposed.v1.core.InternalApi
 import org.jetbrains.exposed.v1.core.Transaction
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
+import kotlin.wasm.ExperimentalWasmInterop
 import kotlin.wasm.WasmImport
 import kotlin.wasm.unsafe.UnsafeWasmMemoryApi
 import kotlin.wasm.unsafe.withScopedMemoryAllocator
 
+@OptIn(ExperimentalWasmInterop::class)
 @WasmImport("wasi_snapshot_preview1", "random_get")
 private external fun wasiRandomGet(bufPtr: Int, bufLen: Int): Int
 
@@ -27,16 +29,22 @@ actual fun secureRandomBytes(size: Int): ByteArray {
     val bufSize = minOf(WASI_RANDOM_CHUNK_SIZE, size)
     withScopedMemoryAllocator { allocator ->
         val ptr = allocator.allocate(bufSize)
-        val ptrAddr = ptr.address.toInt()
-        var offset = 0
-        while (offset < size) {
-            val chunkLen = minOf(bufSize, size - offset)
-            val errno = wasiRandomGet(ptrAddr, chunkLen)
-            check(errno == 0) { "WASI random_get failed with errno=$errno" }
-            for (i in 0 until chunkLen) {
-                out[offset + i] = (ptr + i).loadByte()
+        try {
+            val ptrAddr = ptr.address.toInt()
+            var offset = 0
+            while (offset < size) {
+                val chunkLen = minOf(bufSize, size - offset)
+                val errno = wasiRandomGet(ptrAddr, chunkLen)
+                check(errno == 0) { "WASI random_get failed with errno=$errno" }
+                for (i in 0 until chunkLen) {
+                    out[offset + i] = (ptr + i).loadByte()
+                }
+                offset += chunkLen
             }
-            offset += chunkLen
+        } finally {
+            for (i in 0 until bufSize) {
+                (ptr + i).storeByte(0)
+            }
         }
     }
     return out
@@ -50,18 +58,14 @@ actual class PlatformLock actual constructor() {
 
 @InternalApi
 actual class ConcurrentMap<K : Any, V : Any> private constructor(
-    private val delegate: HashMap<K, V>
+    private val delegate: SnapshotMutableMap<K, V>
 ) : MutableMap<K, V> by delegate {
-    actual constructor() : this(HashMap())
+    actual constructor() : this(SnapshotMutableMap())
 
-    actual fun putIfAbsent(key: K, value: V): V? {
-        val existing = delegate[key]
-        if (existing == null) {
-            delegate[key] = value
-            return null
-        }
-        return existing
-    }
+    actual fun putIfAbsent(key: K, value: V): V? = delegate.putIfAbsent(key, value)
+    override fun equals(other: Any?): Boolean = this === other || (other is Map<*, *> && delegate == other)
+    override fun hashCode(): Int = delegate.hashCode()
+    override fun toString(): String = delegate.toString()
 }
 
 @InternalApi

@@ -27,7 +27,7 @@ class AuditRemediationPostgresTest {
         assertEquals("world", cfg.extraParams["search_path"])
         assertFalse("sslmode" in cfg.extraParams)
         assertFalse("connect_timeout" in cfg.extraParams)
-        assertEquals("postgresql://[::1]:5433/my db", cfg.url)
+        assertEquals("postgresql://[::1]:5433/my%20db", cfg.url)
         assertFalse(cfg.toString().contains("p@ss:w/rd"))
         assertTrue(cfg.toString().contains("password=***"))
 

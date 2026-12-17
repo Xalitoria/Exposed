@@ -12,40 +12,77 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/kmp' }}
 
 jobs:
+  # Note: CI currently runs on ubuntu-latest only. macOS/Windows native test execution and
+  # exposed-driver-sqlite Apple cinterop compilation require macOS/Windows runners and are
+  # documented in README.md as outside automated Linux CI coverage.
   kmp-check:
     name: Pure KMP Build, Test & Cross-Compile
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
 
       - name: Install system SQLite3 development library
         run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
 
       - name: Set up JDK 21
-        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
         with:
           distribution: temurin
           java-version: 21
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c # v5.0.2
+        with:
+          cache-read-only: ${{ github.event_name != 'push' || github.ref != 'refs/heads/kmp' }}
 
       - name: Verify zero JVM imports in non-JVM source sets
+        shell: bash
         run: |
-          if grep -rnE "^\s*import\s+(java|javax|org\.slf4j|kotlin\.reflect\.full|org\.springframework|io\.r2dbc|org\.bouncycastle)\." \
-            */src/commonMain/ */src/nativeMain/ */src/linuxMain/ */src/appleMain/ */src/mingwMain/ */src/jsMain/ */src/wasmJsMain/ */src/wasmWasiMain/ \
-            --include="*.kt" 2>/dev/null; then
-            echo "ERROR: Forbidden JVM-only import found in non-JVM source set!"
+          set -euo pipefail
+          MAIN_DIRS_RAW="$(find . -maxdepth 3 -path './*/src/*Main' -not -path './buildSrc/*' -not -path './.*/*' -not -name 'jvmMain' -type d | sort)"
+          if [[ -z "$MAIN_DIRS_RAW" ]]; then
+            echo "ERROR: No non-JVM *Main source sets discovered!"
             exit 1
           fi
-          echo "Verified: zero JVM-only imports in non-JVM source sets across all modules."
+          TEST_DIRS_RAW="$(find . -maxdepth 3 -path './*/src/*Test' -not -path './buildSrc/*' -not -path './.*/*' -not -name 'jvmTest' -type d | sort)"
 
-      - name: Run multi-target tests, cross-compilation, and POM generation
+          mapfile -t SOURCE_DIRS <<< "$MAIN_DIRS_RAW"
+          if [[ -n "$TEST_DIRS_RAW" ]]; then
+            mapfile -t TEST_DIRS <<< "$TEST_DIRS_RAW"
+            SOURCE_DIRS+=("${TEST_DIRS[@]}")
+          fi
+
+          # Fully-qualified JVM references are also rejected by Kotlin compilation across non-JVM
+          # targets; scanning import statements avoids false positives on comments and KDocs.
+          set +e
+          grep -rnE --include='*.kt' \
+            '^[[:space:]]*import[[:space:]]+(java|javax|org\.slf4j|kotlin\.reflect\.full|org\.springframework|io\.r2dbc|org\.bouncycastle)\.' \
+            "${SOURCE_DIRS[@]}"
+          rc=$?
+          set -e
+
+          case "$rc" in
+            0)
+              echo "ERROR: Forbidden JVM-only import found in non-JVM source set!"
+              exit 1
+              ;;
+            1)
+              echo "Verified: zero JVM-only imports across ${#SOURCE_DIRS[@]} non-JVM source sets."
+              ;;
+            *)
+              echo "ERROR: grep failed with exit code $rc while scanning non-JVM source sets!"
+              exit "$rc"
+              ;;
+          esac
+
+      - name: Run multi-target tests, cross-compilation, and publication verification
         run: |
           ./gradlew \
             :exposed-core:jvmTest :exposed-core:linuxX64Test :exposed-core:jsNodeTest :exposed-core:wasmJsNodeTest :exposed-core:wasmWasiNodeTest \
@@ -66,15 +103,17 @@ jobs:
             :exposed-json:compileKotlinWasmJs :exposed-json:compileKotlinWasmWasi :exposed-json:compileKotlinLinuxArm64 :exposed-json:compileKotlinMingwX64 :exposed-json:compileKotlinMacosArm64 :exposed-json:compileKotlinIosArm64 :exposed-json:compileKotlinIosSimulatorArm64 \
             :exposed-kotlin-datetime:compileKotlinWasmJs :exposed-kotlin-datetime:compileKotlinWasmWasi :exposed-kotlin-datetime:compileKotlinLinuxArm64 :exposed-kotlin-datetime:compileKotlinMingwX64 :exposed-kotlin-datetime:compileKotlinMacosArm64 :exposed-kotlin-datetime:compileKotlinIosArm64 :exposed-kotlin-datetime:compileKotlinIosSimulatorArm64 \
             :exposed-migration-core:compileKotlinWasmJs :exposed-migration-core:compileKotlinWasmWasi :exposed-migration-core:compileKotlinLinuxArm64 :exposed-migration-core:compileKotlinMingwX64 :exposed-migration-core:compileKotlinMacosArm64 :exposed-migration-core:compileKotlinIosArm64 :exposed-migration-core:compileKotlinIosSimulatorArm64 \
-            :exposed-core:generateMetadataFileForKotlinMultiplatformPublication \
-            :exposed-driver:generateMetadataFileForKotlinMultiplatformPublication \
-            :exposed-driver-sqlite:generateMetadataFileForKotlinMultiplatformPublication \
-            :exposed-driver-postgres:generateMetadataFileForKotlinMultiplatformPublication \
-            :exposed-dao:generateMetadataFileForKotlinMultiplatformPublication \
-            :exposed-crypt:generateMetadataFileForKotlinMultiplatformPublication \
-            :exposed-json:generateMetadataFileForKotlinMultiplatformPublication \
-            :exposed-kotlin-datetime:generateMetadataFileForKotlinMultiplatformPublication \
-            :exposed-migration-core:generateMetadataFileForKotlinMultiplatformPublication \
+            :exposed-core:generateMetadataFileForKotlinMultiplatformPublication :exposed-core:generatePomFileForKotlinMultiplatformPublication \
+            :exposed-driver:generateMetadataFileForKotlinMultiplatformPublication :exposed-driver:generatePomFileForKotlinMultiplatformPublication \
+            :exposed-driver-sqlite:generateMetadataFileForKotlinMultiplatformPublication :exposed-driver-sqlite:generatePomFileForKotlinMultiplatformPublication \
+            :exposed-driver-postgres:generateMetadataFileForKotlinMultiplatformPublication :exposed-driver-postgres:generatePomFileForKotlinMultiplatformPublication \
+            :exposed-dao:generateMetadataFileForKotlinMultiplatformPublication :exposed-dao:generatePomFileForKotlinMultiplatformPublication \
+            :exposed-crypt:generateMetadataFileForKotlinMultiplatformPublication :exposed-crypt:generatePomFileForKotlinMultiplatformPublication \
+            :exposed-json:generateMetadataFileForKotlinMultiplatformPublication :exposed-json:generatePomFileForKotlinMultiplatformPublication \
+            :exposed-kotlin-datetime:generateMetadataFileForKotlinMultiplatformPublication :exposed-kotlin-datetime:generatePomFileForKotlinMultiplatformPublication \
+            :exposed-migration-core:generateMetadataFileForKotlinMultiplatformPublication :exposed-migration-core:generatePomFileForKotlinMultiplatformPublication \
             :exposed-bom:generatePomFileForMavenPublication \
             :exposed-version-catalog:generatePomFileForMavenPublication \
+            :exposed-version-catalog:generateCatalogAsToml \
+            publishToMavenLocal \
             --console=plain

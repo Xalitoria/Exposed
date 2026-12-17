@@ -2,9 +2,13 @@ package org.jetbrains.exposed.v1.driver.postgres
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.jetbrains.exposed.v1.core.ArrayColumnType
 import org.jetbrains.exposed.v1.core.IColumnType
 import org.jetbrains.exposed.v1.core.SqlTypes
@@ -120,12 +124,19 @@ internal class PgWireConnection(
         AUTHENTICATED
     }
 
+    private enum class QueryMode {
+        SIMPLE,
+        EXTENDED_SINGLE,
+        EXTENDED_BATCH_PIPELINED
+    }
+
     companion object {
         internal const val MAX_SERVER_PARAMS = 256
         internal const val MAX_SERVER_PARAM_LENGTH = 16_384
         internal const val MAX_STARTUP_MESSAGES = 1024
         internal const val MAX_IGNORED_COPY_DATA_FRAMES = 4096
         internal const val BATCH_CHUNK_SIZE = 500
+        internal const val BATCH_CHUNK_MAX_BYTES = 64 * 1024
     }
 
     private val mutex = Mutex()
@@ -169,7 +180,7 @@ internal class PgWireConnection(
 
     internal suspend fun startup() = mutex.withLock {
         var scram: ScramSha256Client? = null
-        try {
+        val performStartup: suspend () -> Unit = {
             // Optional SSL/TLS negotiation (PostgreSQL SSLRequest before StartupMessage)
             if (config.sslMode != PgSslMode.DISABLE) {
                 val initial = currentTransport()
@@ -210,6 +221,7 @@ internal class PgWireConnection(
                 put("client_encoding", "UTF8")
                 put("DateStyle", "ISO")
                 put("bytea_output", "hex")
+                put("standard_conforming_strings", "on")
                 put("application_name", config.applicationName)
             }
             activeTransport.write(PgWireCodec.encodeStartup(config.user, config.database, params))
@@ -261,6 +273,13 @@ internal class PgWireConnection(
                                 "Unexpected AuthenticationMD5Password in auth state $authState (possible downgrade attack)"
                             )
                         }
+                        if (!isTls && !config.allowMd5Auth) {
+                            markBrokenAndCloseTransport()
+                            throw SqlException(
+                                "Server requested MD5 password authentication over a non-TLS connection. " +
+                                    "Enable TLS (sslmode=verify-full) or set allowMd5Auth=true only for trusted local networks."
+                            )
+                        }
                         authState = AuthState.MD5_SENT
                         val response = PgCrypto.pgMd5Password(config.user, config.password, msg.salt)
                         activeTransport.write(PgWireCodec.encodePasswordMessage(response))
@@ -273,7 +292,11 @@ internal class PgWireConnection(
                         if ("SCRAM-SHA-256" !in msg.mechanisms) {
                             throw SqlException("Unsupported PostgreSQL SASL mechanisms: ${msg.mechanisms}")
                         }
-                        val client = ScramSha256Client(config.user, config.password)
+                        val client = ScramSha256Client(
+                            config.user,
+                            config.password,
+                            maxIterations = config.maxScramIterations
+                        )
                         scram = client
                         authState = AuthState.SCRAM_INITIAL_SENT
                         activeTransport.write(
@@ -286,7 +309,7 @@ internal class PgWireConnection(
                             throw PgProtocolException("Unexpected AuthenticationSASLContinue in auth state $authState")
                         }
                         val client = scram ?: throw PgProtocolException("Missing SCRAM client state")
-                        val clientFinal = client.processServerFirstAndBuildClientFinal(msg.data)
+                        val clientFinal = client.processServerFirstAndBuildClientFinalSuspending(msg.data)
                         authState = AuthState.SCRAM_FINAL_SENT
                         activeTransport.write(PgWireCodec.encodeSaslResponse(clientFinal))
                         activeTransport.flush()
@@ -305,9 +328,19 @@ internal class PgWireConnection(
                         )
                     }
                     is PgBackendMessage.ParameterStatus -> {
+                        if (authState != AuthState.AUTHENTICATED) {
+                            throw PgProtocolException(
+                                "PostgreSQL server sent ParameterStatus before completing authentication (state=$authState)"
+                            )
+                        }
                         recordServerParam(msg.name, msg.value)
                     }
                     is PgBackendMessage.BackendKeyData -> {
+                        if (authState != AuthState.AUTHENTICATED) {
+                            throw PgProtocolException(
+                                "PostgreSQL server sent BackendKeyData before completing authentication (state=$authState)"
+                            )
+                        }
                         processId = msg.processId
                         secretKey = msg.secretKey
                     }
@@ -318,7 +351,7 @@ internal class PgWireConnection(
                             )
                         }
                         txStatusRef.store(msg.status.code)
-                        return@withLock
+                        break
                     }
                     is PgBackendMessage.ErrorResponse -> {
                         throw PgSqlException(msg)
@@ -327,6 +360,19 @@ internal class PgWireConnection(
                     else -> Unit
                 }
             }
+        }
+        try {
+            if (config.connectTimeoutMs > 0L) {
+                withTimeout(config.connectTimeoutMs) {
+                    performStartup()
+                }
+            } else {
+                performStartup()
+            }
+        } catch (e: TimeoutCancellationException) {
+            markBrokenAndCloseTransport()
+            if (!currentCoroutineContext().isActive) throw e
+            throw SqlException("PostgreSQL startup/authentication timed out after ${config.connectTimeoutMs}ms", e)
         } catch (e: CancellationException) {
             markBrokenAndCloseTransport()
             throw e
@@ -344,13 +390,17 @@ internal class PgWireConnection(
         }
     }
 
-    internal suspend fun executeSimple(sql: String): PgQueryOutput = mutex.withLock {
+    internal suspend fun executeSimple(sql: String): PgQueryOutput = executeSimpleInternal(sql).second
+
+    private suspend fun executeSimpleInternal(sql: String): Pair<Boolean, PgQueryOutput> = mutex.withLock {
         check(!isClosed) { "PostgreSQL connection is closed" }
-        try {
+        val wasAborted = txStatusRef.load().toChar() == 'E'
+        val queryFrame = PgWireCodec.encodeSimpleQuery(sql)
+        val out = try {
             val t = currentTransport()
-            t.write(PgWireCodec.encodeSimpleQuery(sql))
+            t.write(queryFrame)
             t.flush()
-            return@withLock readUntilReady(expectDescribe = true)
+            readUntilReady(mode = QueryMode.SIMPLE, expectDescribe = true)
         } catch (e: PgSqlException) {
             if (e.isFatal) {
                 markBrokenAndCloseTransport()
@@ -369,6 +419,10 @@ internal class PgWireConnection(
             markBrokenAndCloseTransport()
             throw t
         }
+        if (out.copyOutEncountered) {
+            throw SqlException("COPY TO STDOUT is not supported")
+        }
+        return@withLock wasAborted to out
     }
 
     internal suspend fun executeExtended(
@@ -379,27 +433,22 @@ internal class PgWireConnection(
     ): PgQueryOutput = mutex.withLock {
         check(!isClosed) { "PostgreSQL connection is closed" }
         val pgSql = if (alreadyRewritten) sql else rewriteQuestionMarksToDollarParams(sql)
-        try {
-            val payload = if (describeRows) {
-                PgWireCodec.concatFrames(
-                    PgWireCodec.encodeParse("", pgSql),
-                    PgWireCodec.encodeBind("", "", params),
-                    PgWireCodec.encodeDescribe('P', ""),
-                    PgWireCodec.encodeExecute("", 0),
-                    PgWireCodec.encodeSync()
-                )
-            } else {
-                PgWireCodec.concatFrames(
-                    PgWireCodec.encodeParse("", pgSql),
-                    PgWireCodec.encodeBind("", "", params),
-                    PgWireCodec.encodeExecute("", 0),
-                    PgWireCodec.encodeSync()
-                )
-            }
+        val parseFrame = PgWireCodec.encodeParse("", pgSql)
+        val bindFrame = PgWireCodec.encodeBind("", "", params)
+        val describeFrame = if (describeRows) PgWireCodec.encodeDescribe('P', "") else null
+        val executeFrame = PgWireCodec.encodeExecute("", 0)
+        val syncFrame = PgWireCodec.encodeSync()
+        val out = try {
             val t = currentTransport()
-            t.write(payload)
+            t.write(parseFrame)
+            t.write(bindFrame)
+            if (describeFrame != null) {
+                t.write(describeFrame)
+            }
+            t.write(executeFrame)
+            t.write(syncFrame)
             t.flush()
-            return@withLock readUntilReady(expectDescribe = describeRows)
+            readUntilReady(mode = QueryMode.EXTENDED_SINGLE, expectDescribe = describeRows)
         } catch (e: PgSqlException) {
             if (e.isFatal) {
                 markBrokenAndCloseTransport()
@@ -418,6 +467,10 @@ internal class PgWireConnection(
             markBrokenAndCloseTransport()
             throw t
         }
+        if (out.copyOutEncountered) {
+            throw SqlException("COPY TO STDOUT is not supported")
+        }
+        return@withLock out
     }
 
     internal suspend fun executeExtendedBatch(
@@ -427,58 +480,102 @@ internal class PgWireConnection(
     ): Pair<IntArray, List<ListSqlRow>> = mutex.withLock {
         check(!isClosed) { "PostgreSQL connection is closed" }
         if (batches.isEmpty()) return@withLock IntArray(0) to emptyList()
+        val parseFrame = PgWireCodec.encodeParse("", pgSql)
+        val describeFrame = if (returnKeys) PgWireCodec.encodeDescribe('S', "") else null
+        val executeFrame = PgWireCodec.encodeExecute("", 0)
+        val syncFrame = PgWireCodec.encodeSync()
+        val fixedOverhead = parseFrame.size.toLong() + (describeFrame?.size?.toLong() ?: 0L) + syncFrame.size.toLong()
+        val wasInTransaction = isInTransaction
         val counts = IntArray(batches.size)
         val accumulatedRows = mutableListOf<ListSqlRow>()
-        try {
-            val parseFrame = PgWireCodec.encodeParse("", pgSql)
-            val describeFrame = if (returnKeys) PgWireCodec.encodeDescribe('P', "") else null
-            val executeFrame = PgWireCodec.encodeExecute("", 0)
-            val syncFrame = PgWireCodec.encodeSync()
-            val framesPerItem = if (describeFrame != null) 3 else 2
-            var start = 0
-            while (start < batches.size) {
-                val end = minOf(start + BATCH_CHUNK_SIZE, batches.size)
-                val chunkLen = end - start
-                val frames = ArrayList<ByteArray>(chunkLen * framesPerItem + 2)
-                frames.add(parseFrame)
-                for (i in start until end) {
-                    frames.add(PgWireCodec.encodeBind("", "", batches[i]))
-                    if (describeFrame != null) frames.add(describeFrame)
-                    frames.add(executeFrame)
-                }
-                frames.add(syncFrame)
-                val t = currentTransport()
-                t.write(PgWireCodec.concatFrames(frames))
-                t.flush()
-                val chunkCounts = ArrayList<Int>(chunkLen)
-                val out = readUntilReady(expectDescribe = returnKeys, commandCounts = chunkCounts)
-                for (i in 0 until chunkLen) {
-                    counts[start + i] = chunkCounts.getOrElse(i) { 0 }
-                }
-                if (out.rows.isNotEmpty()) {
-                    accumulatedRows.addAll(out.rows)
-                }
-                start = end
-            }
-            return@withLock counts to accumulatedRows
-        } catch (e: PgSqlException) {
-            if (e.isFatal) {
-                markBrokenAndCloseTransport()
-            }
-            throw e
-        } catch (e: CancellationException) {
-            markBrokenAndCloseTransport()
-            throw e
-        } catch (e: SqlException) {
-            markBrokenAndCloseTransport()
-            throw e
-        } catch (e: Exception) {
-            markBrokenAndCloseTransport()
-            throw SqlException(e.message ?: "PostgreSQL batch execution failed", e)
-        } catch (t: Throwable) {
-            markBrokenAndCloseTransport()
-            throw t
+        var pendingBind: ByteArray? = null
+        var start = 0
+
+        fun wrapPartialAutocommit(cause: Throwable): Throwable {
+            if (cause !is Exception || cause is CancellationException || wasInTransaction || start == 0) return cause
+            val sqlState = (cause as? SqlException)?.sqlState.orEmpty()
+            return PgBatchUpdateException(
+                completedUpdateCounts = counts.copyOf(start),
+                message = "PostgreSQL batch execution failed at item ${start + 1} of ${batches.size}; " +
+                    "the first $start item(s) already completed and were committed in autocommit mode" +
+                    (cause.message?.let { ": $it" } ?: ""),
+                cause = cause,
+                sqlState = sqlState
+            )
         }
+
+        while (start < batches.size) {
+            val chunkBinds = try {
+                val binds = ArrayList<ByteArray>(minOf(BATCH_CHUNK_SIZE, batches.size - start))
+                var chunkBytes = fixedOverhead
+                while (binds.size < BATCH_CHUNK_SIZE && start + binds.size < batches.size) {
+                    val idx = start + binds.size
+                    val queued = pendingBind
+                    val bindFrame = if (queued != null) {
+                        pendingBind = null
+                        queued
+                    } else {
+                        PgWireCodec.encodeBind("", "", batches[idx])
+                    }
+                    val itemBytes = bindFrame.size.toLong() + executeFrame.size.toLong()
+                    if (binds.isNotEmpty() && chunkBytes + itemBytes > BATCH_CHUNK_MAX_BYTES.toLong()) {
+                        pendingBind = bindFrame
+                        break
+                    }
+                    binds.add(bindFrame)
+                    chunkBytes += itemBytes
+                }
+                binds
+            } catch (t: Throwable) {
+                throw wrapPartialAutocommit(t)
+            }
+
+            val chunkLen = chunkBinds.size
+            val mode = if (chunkLen > 1) QueryMode.EXTENDED_BATCH_PIPELINED else QueryMode.EXTENDED_SINGLE
+            val chunkCounts = ArrayList<Int>(chunkLen)
+            val out = try {
+                val t = currentTransport()
+                t.write(parseFrame)
+                if (describeFrame != null) {
+                    t.write(describeFrame)
+                }
+                for (bindFrame in chunkBinds) {
+                    t.write(bindFrame)
+                    t.write(executeFrame)
+                }
+                t.write(syncFrame)
+                t.flush()
+                readUntilReady(mode = mode, expectDescribe = returnKeys, commandCounts = chunkCounts)
+            } catch (e: PgSqlException) {
+                if (e.isFatal) {
+                    markBrokenAndCloseTransport()
+                }
+                throw wrapPartialAutocommit(e)
+            } catch (e: CancellationException) {
+                markBrokenAndCloseTransport()
+                throw e
+            } catch (e: SqlException) {
+                markBrokenAndCloseTransport()
+                throw wrapPartialAutocommit(e)
+            } catch (e: Exception) {
+                markBrokenAndCloseTransport()
+                throw wrapPartialAutocommit(SqlException(e.message ?: "PostgreSQL batch execution failed", e))
+            } catch (t: Throwable) {
+                markBrokenAndCloseTransport()
+                throw t
+            }
+            if (out.copyOutEncountered) {
+                throw wrapPartialAutocommit(SqlException("COPY TO STDOUT is not supported"))
+            }
+            for (i in 0 until chunkLen) {
+                counts[start + i] = chunkCounts.getOrElse(i) { 0 }
+            }
+            if (out.rows.isNotEmpty()) {
+                accumulatedRows.addAll(out.rows)
+            }
+            start += chunkLen
+        }
+        return@withLock counts to accumulatedRows
     }
 
     private suspend fun markBrokenAndCloseTransport() {
@@ -490,28 +587,42 @@ internal class PgWireConnection(
     }
 
     private suspend fun readUntilReady(
+        mode: QueryMode,
         expectDescribe: Boolean = true,
         commandCounts: MutableList<Int>? = null
     ): PgQueryOutput {
         var fields: List<PgFieldDescription> = emptyList()
         var colNames: List<String> = emptyList()
+        var colIndexMap: Map<String, Int> = emptyMap()
         val rows = mutableListOf<ListSqlRow>()
         var affectedRows = 0
+        var lastCommandTag: String? = null
         var firstError: PgBackendMessage.ErrorResponse? = null
         var copyAborted = false
         var inCopyOut = false
+        var sawCopyOut = false
         var ignoredCopyDataFrames = 0
         val t = currentTransport()
 
         while (true) {
             when (val msg = PgWireCodec.readBackendMessage(t)) {
                 is PgBackendMessage.RowDescription -> {
+                    for (field in msg.fields) {
+                        if (field.formatCode != 0.toShort()) {
+                            markBrokenAndCloseTransport()
+                            throw PgProtocolException(
+                                "Unsupported non-text PostgreSQL result format code ${field.formatCode} for column '${field.name}'"
+                            )
+                        }
+                    }
                     fields = msg.fields
                     colNames = fields.map { it.name }
+                    colIndexMap = ListSqlRow.buildColumnIndexMap(colNames)
                 }
                 is PgBackendMessage.NoData -> {
                     fields = emptyList()
                     colNames = emptyList()
+                    colIndexMap = emptyMap()
                 }
                 is PgBackendMessage.DataRow -> {
                     if (!expectDescribe && fields.isEmpty()) {
@@ -527,11 +638,12 @@ internal class PgWireConnection(
                     val values = msg.columns.mapIndexed { idx, rawBytes ->
                         PgTypeCodec.decodeColumn(rawBytes, fields[idx].dataTypeOid)
                     }
-                    rows.add(ListSqlRow(colNames, values))
+                    rows.add(ListSqlRow(colNames, values, colIndexMap))
                 }
                 is PgBackendMessage.CommandComplete -> {
+                    lastCommandTag = msg.tag
                     val count = PgTypeCodec.parseAffectedRows(msg.tag)
-                    affectedRows += count
+                    affectedRows = if (count >= Int.MAX_VALUE - affectedRows) Int.MAX_VALUE else affectedRows + count
                     commandCounts?.add(count)
                 }
                 is PgBackendMessage.EmptyQueryResponse -> {
@@ -540,7 +652,18 @@ internal class PgWireConnection(
                 is PgBackendMessage.ReadyForQuery -> {
                     txStatusRef.store(msg.status.code)
                     firstError?.let { throw PgSqlException(it) }
-                    return PgQueryOutput(rows, affectedRows)
+                    if (inCopyOut) {
+                        markBrokenAndCloseTransport()
+                        throw PgProtocolException(
+                            "PostgreSQL server sent ReadyForQuery without CopyDone during COPY TO STDOUT"
+                        )
+                    }
+                    return PgQueryOutput(
+                        rows = rows,
+                        affectedRows = affectedRows,
+                        lastCommandTag = lastCommandTag,
+                        copyOutEncountered = sawCopyOut
+                    )
                 }
                 is PgBackendMessage.ErrorResponse -> {
                     val isFatal = msg.severity.equals("FATAL", ignoreCase = true) ||
@@ -553,16 +676,26 @@ internal class PgWireConnection(
                         firstError = msg
                     }
                 }
-                is PgBackendMessage.CopyInResponse,
                 is PgBackendMessage.CopyBothResponse -> {
+                    markBrokenAndCloseTransport()
+                    throw PgProtocolException("PostgreSQL COPY BOTH is not supported")
+                }
+                is PgBackendMessage.CopyInResponse -> {
+                    if (mode == QueryMode.EXTENDED_BATCH_PIPELINED) {
+                        markBrokenAndCloseTransport()
+                        throw PgProtocolException("COPY FROM STDIN is not supported in pipelined batch execution")
+                    }
                     if (copyAborted) {
                         markBrokenAndCloseTransport()
                         throw PgProtocolException("Repeated PostgreSQL COPY-IN response received within a single query")
                     }
                     copyAborted = true
-                    // Abort unsupported COPY FROM STDIN without sending an extra Sync:
-                    // Simple Query already ends with ReadyForQuery, and Extended Query already sent Sync.
                     t.write(PgWireCodec.encodeCopyFail("COPY FROM STDIN is not supported"))
+                    if (mode == QueryMode.EXTENDED_SINGLE) {
+                        // Per PG v3.0 wire protocol, the backend discards Sync received while in copy-in mode,
+                        // so a fresh Sync must follow CopyFail to prompt ReadyForQuery after ErrorResponse.
+                        t.write(PgWireCodec.encodeSync())
+                    }
                     t.flush()
                 }
                 is PgBackendMessage.CopyOutResponse -> {
@@ -571,6 +704,7 @@ internal class PgWireConnection(
                         throw PgProtocolException("Repeated PostgreSQL CopyOutResponse received within a single query")
                     }
                     inCopyOut = true
+                    sawCopyOut = true
                 }
                 is PgBackendMessage.ParameterStatus -> {
                     recordServerParam(msg.name, msg.value)
@@ -619,7 +753,13 @@ internal class PgWireConnection(
     }
 
     override suspend fun commit() {
-        executeSimple("COMMIT")
+        val (wasAborted, out) = executeSimpleInternal("COMMIT")
+        if (wasAborted || out.lastCommandTag?.trim().equals("ROLLBACK", ignoreCase = true)) {
+            throw SqlException(
+                "PostgreSQL transaction was aborted and rolled back instead of committed",
+                sqlState = if (wasAborted) "25P02" else "40000"
+            )
+        }
     }
 
     override suspend fun rollback() {
@@ -790,7 +930,9 @@ internal fun mapPgUdtToSqlType(udtName: String, dataTypeUpper: String): Int = wh
 
 internal data class PgQueryOutput(
     val rows: List<ListSqlRow>,
-    val affectedRows: Int
+    val affectedRows: Int,
+    val lastCommandTag: String? = null,
+    val copyOutEncountered: Boolean = false
 )
 
 private class PgWirePreparedStatement(
@@ -898,6 +1040,17 @@ private class PgWirePreparedStatement(
         lastReturnedRows = null
     }
 }
+
+/**
+ * Exception raised when a multi-chunk PostgreSQL batch fails after earlier chunks have already
+ * completed and been committed in autocommit mode.
+ */
+class PgBatchUpdateException(
+    val completedUpdateCounts: IntArray,
+    message: String,
+    cause: Throwable? = null,
+    sqlState: String = (cause as? SqlException)?.sqlState.orEmpty()
+) : SqlException(message = message, cause = cause, sqlState = sqlState)
 
 /**
  * Exception raised when a PostgreSQL server returns an `ErrorResponse` (`'E'`) wire message.

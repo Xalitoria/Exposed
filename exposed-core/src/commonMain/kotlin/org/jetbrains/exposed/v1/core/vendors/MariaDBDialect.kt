@@ -32,7 +32,7 @@ internal object MariaDBFunctionProvider : MysqlFunctionProvider() {
         caseSensitive: Boolean,
         queryBuilder: QueryBuilder
     ): Unit = queryBuilder {
-        append(expr1, " REGEXP ", pattern)
+        append(expr1, if (caseSensitive) " REGEXP BINARY " else " REGEXP ", pattern)
     }
 
     override fun <T : String?> locate(
@@ -118,7 +118,7 @@ open class MariaDBDialect : MysqlDialect() {
         currentTransaction().db.version.covers(SEQUENCE_MIN_MAJOR_VERSION, SEQUENCE_MIN_MINOR_VERSION)
     }
 
-    // actually MariaDb supports it but jdbc driver prepares statement without RETURNING clause
+    // MariaDB supports sequence-generated keys via RETURNING, but statements are prepared without RETURNING for compatibility
     override val supportsSequenceAsGeneratedKeys: Boolean = false
 
     @Suppress("MagicNumber")
@@ -150,13 +150,14 @@ open class MariaDBDialect : MysqlDialect() {
         // This check is quite optimistic, it will not allow to create a varchar columns with "CURRENT_DATE" default value for example
         // Comparing to the previous variant with white list of functions the new variant does not reject valid values,
         // it could be checked on the test UpsertTests::testUpsertWithColumnExpressions()
-        return e.toString().trim() !in notAcceptableDefaults
+        return e.toString().trim().uppercase() !in notAcceptableDefaults
     }
 
     override fun createIndex(index: Index): String {
-        if (index.functions != null) {
+        val functions = index.functions
+        if (!functions.isNullOrEmpty()) {
             exposedLogger.warn(
-                "Functional index on ${index.table.tableName} using ${index.functions.joinToString { it.toString() }} can't be created in MariaDB"
+                "Functional index on ${index.table.tableName} using ${functions.joinToString { it.toString() }} can't be created in MariaDB"
             )
             return ""
         }

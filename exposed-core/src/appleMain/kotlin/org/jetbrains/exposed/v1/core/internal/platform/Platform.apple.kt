@@ -32,12 +32,13 @@ actual class PlatformLock actual constructor() {
         try {
             memScoped {
                 val attr = alloc<pthread_mutexattr_t>()
-                check(pthread_mutexattr_init(attr.ptr) == 0) { "pthread_mutexattr_init failed" }
+                val attrInitRc = pthread_mutexattr_init(attr.ptr)
+                check(attrInitRc == 0) { "pthread_mutexattr_init failed (rc=$attrInitRc)" }
                 try {
-                    check(pthread_mutexattr_settype(attr.ptr, PTHREAD_MUTEX_RECURSIVE) == 0) {
-                        "pthread_mutexattr_settype failed"
-                    }
-                    check(pthread_mutex_init(m.ptr, attr.ptr) == 0) { "pthread_mutex_init failed" }
+                    val setTypeRc = pthread_mutexattr_settype(attr.ptr, PTHREAD_MUTEX_RECURSIVE)
+                    check(setTypeRc == 0) { "pthread_mutexattr_settype failed (rc=$setTypeRc)" }
+                    val initRc = pthread_mutex_init(m.ptr, attr.ptr)
+                    check(initRc == 0) { "pthread_mutex_init failed (rc=$initRc)" }
                 } finally {
                     pthread_mutexattr_destroy(attr.ptr)
                 }
@@ -49,17 +50,25 @@ actual class PlatformLock actual constructor() {
     }
 
     @Suppress("unused")
-    private val cleaner = createCleaner(mutex) { m ->
-        pthread_mutex_destroy(m.ptr)
-        nativeHeap.free(m)
+    private val cleaner = try {
+        createCleaner(mutex) { m ->
+            pthread_mutex_destroy(m.ptr)
+            nativeHeap.free(m)
+        }
+    } catch (t: Throwable) {
+        pthread_mutex_destroy(mutex.ptr)
+        nativeHeap.free(mutex)
+        throw t
     }
 
     actual fun lock() {
-        check(pthread_mutex_lock(mutex.ptr) == 0) { "pthread_mutex_lock failed" }
+        val rc = pthread_mutex_lock(mutex.ptr)
+        check(rc == 0) { "pthread_mutex_lock failed (rc=$rc)" }
     }
 
     actual fun unlock() {
-        check(pthread_mutex_unlock(mutex.ptr) == 0) { "pthread_mutex_unlock failed" }
+        val rc = pthread_mutex_unlock(mutex.ptr)
+        check(rc == 0) { "pthread_mutex_unlock failed (rc=$rc)" }
     }
 }
 

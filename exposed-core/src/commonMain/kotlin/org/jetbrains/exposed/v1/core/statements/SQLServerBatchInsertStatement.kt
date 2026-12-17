@@ -5,8 +5,10 @@ import org.jetbrains.exposed.v1.core.QueryBuilder
 import org.jetbrains.exposed.v1.core.Table
 import org.jetbrains.exposed.v1.core.Transaction
 import org.jetbrains.exposed.v1.core.autoIncColumnType
+import org.jetbrains.exposed.v1.core.isAutoInc
+import org.jetbrains.exposed.v1.exceptions.throwUnsupportedException
 
-private const val OUTPUT_ROW_LIMIT = 1000
+private const val OUTPUT_ROW_LIMIT = SQLSERVER_ROW_LIMIT
 
 /**
  * Represents the SQL statement that batch inserts new rows into a table, specifically for the SQL Server database.
@@ -27,6 +29,12 @@ open class SQLServerBatchInsertStatement(
         if (data.size > OUTPUT_ROW_LIMIT) {
             throw BatchDataInconsistentException("Too much rows in one batch. Exceed $OUTPUT_ROW_LIMIT limit")
         }
+        val parameterCount = data.size.toLong() * table.columns.size.toLong()
+        if (parameterCount > SQLSERVER_PARAMETER_LIMIT) {
+            throw BatchDataInconsistentException(
+                "Too many parameters in one batch. Exceeds SQL Server's limit of $SQLSERVER_PARAMETER_LIMIT bind parameters."
+            )
+        }
     }
 
     /** @suppress */
@@ -35,29 +43,46 @@ open class SQLServerBatchInsertStatement(
         shouldReturnGeneratedValues && it.autoIncColumnType?.nextValExpression == null
     }
 
+    @OptIn(InternalApi::class)
     override fun prepareSQL(transaction: Transaction, prepared: Boolean): String {
+        if (data.isNotEmpty()) {
+            validateLastBatch()
+        }
         val values = arguments!!
+        val columnsToUse = values.firstOrNull()?.map { it.first }.orEmpty()
+        val output = columnToReturnValue?.let {
+            "OUTPUT inserted.${transaction.identity(it)} AS GENERATED_KEYS "
+        }.orEmpty()
+        if (values.size > 1 && columnsToUse.isEmpty() && output.isNotEmpty()) {
+            val targetCol = table.columns.firstOrNull { !it.columnType.isAutoInc }
+                ?: transaction.throwUnsupportedException(
+                    "${transaction.db.dialect.name} does not support inserting multiple empty rows in a single INSERT statement."
+                )
+            val rows = List(values.size) { "(DEFAULT)" }.joinToString(", ")
+            return transaction.db.dialect.functionProvider
+                .insert(isIgnore, table, listOf(targetCol), "${output}VALUES $rows", transaction)
+        }
         val sql = if (values.isEmpty()) {
             ""
         } else {
-            @OptIn(InternalApi::class)
-            val output = columnToReturnValue?.let {
-                " OUTPUT inserted.${transaction.identity(it)} AS GENERATED_KEYS"
-            }.orEmpty()
-
-            QueryBuilder(prepared).apply {
-                values.appendTo(prefix = "$output VALUES") {
+            val builder = QueryBuilder(prepared).apply {
+                values.appendTo(prefix = "${output}VALUES ") {
                     it.appendTo(prefix = "(", postfix = ")") { (col, value) ->
                         registerArgument(col, value)
                     }
                 }
-            }.toString()
+            }
+            if (prepared && builder.args.size > SQLSERVER_PARAMETER_LIMIT) {
+                throw BatchDataInconsistentException(
+                    "Too many parameters in one batch. Exceeds SQL Server's limit of $SQLSERVER_PARAMETER_LIMIT bind parameters."
+                )
+            }
+            builder.toString()
         }
-        return transaction.db.dialect.functionProvider.insert(isIgnore, table, values.firstOrNull()?.map { it.first }.orEmpty(), sql, transaction)
+        return transaction.db.dialect.functionProvider
+            .insertMultiRowValues(isIgnore, table, columnsToUse, sql, values.size, transaction)
     }
 
-    override fun arguments() = listOfNotNull(
-        @OptIn(InternalApi::class)
-        super.arguments().flatten().takeIf { data.isNotEmpty() }
-    )
+    @OptIn(InternalApi::class)
+    override fun arguments() = if (data.isEmpty()) emptyList() else listOf(super.arguments().flatten())
 }

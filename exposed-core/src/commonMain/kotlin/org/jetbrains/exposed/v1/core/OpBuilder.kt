@@ -1,4 +1,6 @@
-@file:Suppress("internal", "INVISIBLE_REFERENCE", "INVISIBLE_MEMBER", "TooManyFunctions")
+// Retained for kotlin.internal.LowPriorityInOverloadResolution on generic value-taking DSL overloads (eq, neq, etc.)
+// so expression- and EntityID-specific overloads remain unambiguous.
+@file:Suppress("INVISIBLE_REFERENCE", "INVISIBLE_MEMBER", "TooManyFunctions")
 
 package org.jetbrains.exposed.v1.core
 

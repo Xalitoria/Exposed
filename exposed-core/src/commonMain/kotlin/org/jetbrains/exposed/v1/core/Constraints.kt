@@ -1,9 +1,13 @@
 package org.jetbrains.exposed.v1.core
 
 import org.jetbrains.exposed.v1.core.transactions.currentTransaction
+import org.jetbrains.exposed.v1.core.transactions.currentTransactionOrNull
 import org.jetbrains.exposed.v1.core.vendors.DatabaseDialect
+import org.jetbrains.exposed.v1.core.vendors.H2Dialect
 import org.jetbrains.exposed.v1.core.vendors.MysqlDialect
+import org.jetbrains.exposed.v1.core.vendors.PostgreSQLDialect
 import org.jetbrains.exposed.v1.core.vendors.RedshiftDialect
+import org.jetbrains.exposed.v1.core.vendors.SQLServerDialect
 import org.jetbrains.exposed.v1.core.vendors.SQLiteDialect
 import org.jetbrains.exposed.v1.core.vendors.currentDialect
 import org.jetbrains.exposed.v1.core.vendors.currentDialectIfAvailable
@@ -206,7 +210,18 @@ data class ForeignKeyConstraint(
         return copy(references = references + other.references)
     }
 
-    override fun toString() = "ForeignKeyConstraint(fkName='$fkName')"
+    @OptIn(InternalApi::class)
+    override fun toString(): String {
+        val resolvedName = if (currentTransactionOrNull() != null) {
+            fkName
+        } else {
+            name ?: (
+                "fk_${fromTable.tableNameWithoutSchemeSanitized.replace('.', '_')}_${from.joinToString("_") { it.name }}__" +
+                    target.joinToString("_") { it.name }
+                )
+        }
+        return "ForeignKeyConstraint(fkName='$resolvedName')"
+    }
 }
 
 /**
@@ -250,7 +265,7 @@ data class CheckConstraint(
             val tr = currentTransaction()
             val identifierManager = tr.db.identifierManager
             val tableName = tr.identity(table)
-            val checkOpSQL = op.toString().replace("$tableName.", "")
+            val checkOpSQL = replaceQualifiedPrefixOutsideLiterals(op.toString(), tableName)
             return CheckConstraint(tableName, identifierManager.cutIfNecessaryAndQuote(name).inProperCase(), checkOpSQL)
         }
     }
@@ -265,7 +280,7 @@ typealias FilterCondition = (() -> Op<Boolean>)?
 data class Index(
     /** Columns that are part of the index. */
     val columns: List<Column<*>>,
-    /** Whether the index in unique or not. */
+    /** Whether the index is unique or not. */
     val unique: Boolean,
     /** Optional custom name for the index. */
     val customName: String? = null,
@@ -346,4 +361,203 @@ data class Index(
 
     private fun String.asIndexStatement(): List<String> =
         if (isBlank() && currentDialect is RedshiftDialect) emptyList() else listOf(this)
+}
+
+private fun Char.isSqlIdentifierChar(): Boolean =
+    this in 'A'..'Z' || this in 'a'..'z' || this in '0'..'9' || this == '_' || this == '$'
+
+/**
+ * Replaces occurrences of `"$qualifier."` with [replacement] only outside SQL string literals,
+ * quoted identifiers (unless [qualifier] itself starts with that quote delimiter and matches at the
+ * current position), line comments (`-- ...\n`), and block comments (`/* ... */`), and only when the
+ * preceding character (if any) is not a SQL identifier character (`[A-Za-z0-9_$]`).
+ */
+internal fun replaceQualifiedPrefixOutsideLiterals(
+    sql: String,
+    qualifier: String,
+    replacement: String = ""
+): String {
+    if (qualifier.isEmpty()) return sql
+    val target = "$qualifier."
+    if (!sql.contains(target)) return sql
+
+    val dialect = currentDialectIfAvailable
+    val isMysql = dialect is MysqlDialect
+    val isPostgres = dialect is PostgreSQLDialect
+    val supportsNestedBlockComments = isPostgres || dialect is SQLServerDialect || dialect is H2Dialect
+    val firstQual = qualifier[0]
+    val len = sql.length
+
+    fun isAtBoundary(index: Int): Boolean = index == 0 || !sql[index - 1].isSqlIdentifierChar()
+
+    return buildString(len) {
+        var i = 0
+        while (i < len) {
+            val c = sql[i]
+            when {
+                // PostgreSQL E'...' / e'...' escape string literal
+                isPostgres && (c == 'E' || c == 'e') && i + 1 < len && sql[i + 1] == '\'' && isAtBoundary(i) -> {
+                    append(c)
+                    append('\'')
+                    i += 2
+                    while (i < len) {
+                        val ch = sql[i]
+                        if (ch == '\\' && i + 1 < len) {
+                            append(ch)
+                            append(sql[i + 1])
+                            i += 2
+                        } else if (ch == '\'') {
+                            append(ch)
+                            i++
+                            if (i < len && sql[i] == '\'') {
+                                append('\'')
+                                i++
+                            } else {
+                                break
+                            }
+                        } else {
+                            append(ch)
+                            i++
+                        }
+                    }
+                }
+                // Single-quoted SQL string literal
+                c == '\'' -> {
+                    append(c)
+                    i++
+                    while (i < len) {
+                        val ch = sql[i]
+                        if (isMysql && ch == '\\' && i + 1 < len) {
+                            append(ch)
+                            append(sql[i + 1])
+                            i += 2
+                        } else if (ch == '\'') {
+                            append(ch)
+                            i++
+                            if (i < len && sql[i] == '\'') {
+                                append('\'')
+                                i++
+                            } else {
+                                break
+                            }
+                        } else {
+                            append(ch)
+                            i++
+                        }
+                    }
+                }
+                // Double-quoted identifier (or MySQL double-quoted literal when ANSI_QUOTES is off)
+                c == '"' -> {
+                    if (firstQual == '"' && isAtBoundary(i) && sql.startsWith(target, i)) {
+                        append(replacement)
+                        i += target.length
+                    } else {
+                        append(c)
+                        i++
+                        while (i < len) {
+                            val ch = sql[i]
+                            if (isMysql && ch == '\\' && i + 1 < len) {
+                                append(ch)
+                                append(sql[i + 1])
+                                i += 2
+                            } else if (ch == '"') {
+                                append(ch)
+                                i++
+                                if (i < len && sql[i] == '"') {
+                                    append('"')
+                                    i++
+                                } else {
+                                    break
+                                }
+                            } else {
+                                append(ch)
+                                i++
+                            }
+                        }
+                    }
+                }
+                // Backtick-quoted identifier
+                c == '`' -> {
+                    if (firstQual == '`' && isAtBoundary(i) && sql.startsWith(target, i)) {
+                        append(replacement)
+                        i += target.length
+                    } else {
+                        append(c)
+                        i++
+                        while (i < len) {
+                            val ch = sql[i++]
+                            append(ch)
+                            if (ch == '`') {
+                                if (i < len && sql[i] == '`') {
+                                    append('`')
+                                    i++
+                                } else {
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+                // Bracket-quoted identifier (SQL Server)
+                c == '[' -> {
+                    if (firstQual == '[' && isAtBoundary(i) && sql.startsWith(target, i)) {
+                        append(replacement)
+                        i += target.length
+                    } else {
+                        append(c)
+                        i++
+                        while (i < len) {
+                            val ch = sql[i++]
+                            append(ch)
+                            if (ch == ']') {
+                                if (i < len && sql[i] == ']') {
+                                    append(']')
+                                    i++
+                                } else {
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+                // Line comment -- ...\n
+                c == '-' && i + 1 < len && sql[i + 1] == '-' -> {
+                    append("--")
+                    i += 2
+                    while (i < len) {
+                        val ch = sql[i++]
+                        append(ch)
+                        if (ch == '\n') break
+                    }
+                }
+                // Block comment /* ... */
+                c == '/' && i + 1 < len && sql[i + 1] == '*' -> {
+                    append("/*")
+                    i += 2
+                    var depth = 1
+                    while (i < len && depth > 0) {
+                        if (supportsNestedBlockComments && sql[i] == '/' && i + 1 < len && sql[i + 1] == '*') {
+                            append("/*")
+                            i += 2
+                            depth++
+                        } else if (sql[i] == '*' && i + 1 < len && sql[i + 1] == '/') {
+                            append("*/")
+                            i += 2
+                            depth--
+                        } else {
+                            append(sql[i++])
+                        }
+                    }
+                }
+                isAtBoundary(i) && sql.startsWith(target, i) -> {
+                    append(replacement)
+                    i += target.length
+                }
+                else -> {
+                    append(c)
+                    i++
+                }
+            }
+        }
+    }
 }

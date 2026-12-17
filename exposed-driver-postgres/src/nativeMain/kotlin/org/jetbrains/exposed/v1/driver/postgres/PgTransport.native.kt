@@ -40,6 +40,7 @@ private class KtorNativePgTransport(
     }
 
     override suspend fun readExact(count: Int): ByteArray {
+        require(count >= 0) { "readExact count must be >= 0, got $count" }
         check(!closed.load()) { "PostgreSQL transport is closed" }
         if (count == 0) return ByteArray(0)
         val buf = ByteArray(count)
@@ -79,20 +80,22 @@ actual fun defaultPgTransportFactory(): PgTransportFactory = object : PgTranspor
                     }
                 }
             }
-            socket = if (options.connectTimeoutMs > 0L) {
+            val opened = if (options.connectTimeoutMs > 0L) {
                 try {
-                    withTimeout(options.connectTimeoutMs) { connectBlock() }
+                    withTimeout(options.connectTimeoutMs) {
+                        connectBlock().also { s -> socket = s }
+                    }
                 } catch (e: TimeoutCancellationException) {
                     if (!currentCoroutineContext().isActive) throw e
                     throw SqlException("Connection to PostgreSQL timed out after ${options.connectTimeoutMs}ms", e)
                 }
             } else {
-                connectBlock()
+                connectBlock().also { s -> socket = s }
             }
             return KtorNativePgTransport(
-                socket = socket,
-                input = socket.openReadChannel(),
-                output = socket.openWriteChannel(autoFlush = false)
+                socket = opened,
+                input = opened.openReadChannel(),
+                output = opened.openWriteChannel(autoFlush = false)
             )
         } catch (t: Throwable) {
             withContext(NonCancellable) {

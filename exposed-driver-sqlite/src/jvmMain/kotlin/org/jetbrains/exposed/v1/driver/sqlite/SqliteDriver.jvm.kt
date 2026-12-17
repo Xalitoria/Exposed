@@ -33,6 +33,11 @@ actual class SqliteDriver actual constructor(
     private val mutex = Mutex()
     private var sharedConn: Connection? = null
     private val closed = AtomicBoolean(false)
+    private val sharedTainted = AtomicBoolean(false)
+
+    init {
+        validateJvmSqlitePath(config.path)
+    }
 
     actual override val url: String = "sqlite:${config.path}"
     actual override val vendor: String = "sqlite"
@@ -53,9 +58,8 @@ actual class SqliteDriver actual constructor(
         }
         try {
             conn.createStatement().use { st ->
-                if (config.busyTimeoutMs > 0) {
-                    st.execute("PRAGMA busy_timeout = ${config.busyTimeoutMs}")
-                }
+                // Execute unconditionally so busyTimeoutMs = 0 overrides xerial sqlite-jdbc's 3000ms default.
+                st.execute("PRAGMA busy_timeout = ${config.busyTimeoutMs}")
                 st.execute("PRAGMA foreign_keys = ${if (config.foreignKeys) "ON" else "OFF"}")
                 if (config.walMode && !isMemory) {
                     st.execute("PRAGMA journal_mode = WAL")
@@ -93,24 +97,60 @@ actual class SqliteDriver actual constructor(
         }
     }
 
+    private suspend fun closeSharedLocked() {
+        val c = sharedConn
+        sharedConn = null
+        if (c != null) {
+            withContext(NonCancellable + ioDispatcher) { runCatching { c.close() } }
+        }
+    }
+
+    private suspend fun releaseSharedHandle(tainted: Boolean) {
+        if (tainted) sharedTainted.store(true)
+        try {
+            if (closed.load() || sharedTainted.load()) {
+                closeSharedLocked()
+            }
+        } finally {
+            mutex.unlock()
+        }
+        // Re-check against a concurrent close() whose tryLock() raced right before unlock().
+        if ((closed.load() || sharedTainted.load()) && mutex.tryLock()) {
+            try {
+                if (closed.load() || sharedTainted.load()) {
+                    closeSharedLocked()
+                }
+            } finally {
+                mutex.unlock()
+            }
+        }
+    }
+
     actual override suspend fun openConnection(): SqlConnection {
         check(!closed.load()) { "SqliteDriver is closed" }
         return if (isMemory) {
+            check(!sharedTainted.load()) { "Shared SQLite in-memory connection is tainted and cannot be reused" }
             mutex.lock()
+            var handedOff = false
             try {
                 check(!closed.load()) { "SqliteDriver is closed" }
+                check(!sharedTainted.load()) { "Shared SQLite in-memory connection is tainted and cannot be reused" }
                 val conn = sharedConn?.takeIf { !it.isClosed }
                     ?: openJdbcConnectionCancellably().also { sharedConn = it }
-                JvmSqliteConnection(
+                check(!closed.load()) { "SqliteDriver is closed" }
+                val wrapped = JvmSqliteConnection(
                     conn = conn,
                     isMemory = true,
                     ownedByDriver = true,
                     ioDispatcher = ioDispatcher,
-                    unlockOnRelease = { mutex.unlock() }
+                    onReleaseShared = { tainted -> releaseSharedHandle(tainted) }
                 )
-            } catch (t: Throwable) {
-                mutex.unlock()
-                throw t
+                handedOff = true
+                wrapped
+            } finally {
+                if (!handedOff) {
+                    releaseSharedHandle(tainted = false)
+                }
             }
         } else {
             val conn = openJdbcConnectionCancellably()
@@ -123,7 +163,7 @@ actual class SqliteDriver actual constructor(
                 isMemory = false,
                 ownedByDriver = false,
                 ioDispatcher = ioDispatcher,
-                unlockOnRelease = null
+                onReleaseShared = null
             )
         }
     }
@@ -141,19 +181,49 @@ actual class SqliteDriver actual constructor(
     }
 
     actual override suspend fun close() {
+        if (!closed.compareAndSet(false, true)) return
         withContext(NonCancellable) {
-            mutex.withLock {
-                if (!closed.compareAndSet(false, true)) return@withLock
-                val c = sharedConn
-                sharedConn = null
-                if (c != null) {
-                    withContext(ioDispatcher) { runCatching { c.close() } }
+            if (mutex.tryLock()) {
+                try {
+                    closeSharedLocked()
+                } finally {
+                    mutex.unlock()
                 }
             }
         }
     }
 
     companion object {
+        private val FORBIDDEN_XERIAL_PRAGMAS = setOf(
+            "enable_load_extension",
+            "open_mode",
+            "temp_store_directory"
+        )
+
+        private fun validateJvmSqlitePath(path: String) {
+            val queryStart = path.indexOf('?')
+            if (queryStart < 0) return
+            val rawAfterQuery = path.substring(queryStart + 1)
+            // Check both fragment-stripped query and raw '&'-delimited tokens because xerial's
+            // SQLiteConnection.extractPragmasFromFilename splits on '&' without stripping '#' first.
+            fun checkQuery(query: String) {
+                for (token in query.split('&')) {
+                    val eq = token.indexOf('=')
+                    val rawKey = (if (eq >= 0) token.substring(0, eq) else token).trim()
+                    if (rawKey.isEmpty()) continue
+                    val decodedKey = percentDecodeSqliteUri(rawKey).trim().lowercase()
+                    val literalKey = rawKey.lowercase()
+                    require(decodedKey !in FORBIDDEN_XERIAL_PRAGMAS && literalKey !in FORBIDDEN_XERIAL_PRAGMAS) {
+                        "SQLite URI query parameter '$decodedKey' is not permitted on JVM"
+                    }
+                }
+            }
+            checkQuery(rawAfterQuery.substringBefore('#'))
+            if ('#' in rawAfterQuery) {
+                checkQuery(rawAfterQuery)
+            }
+        }
+
         private val cachedVersion: String by lazy {
             val conn = DriverManager.getConnection("jdbc:sqlite::memory:")
             try {
@@ -171,7 +241,7 @@ private class JvmSqliteConnection(
     private val isMemory: Boolean,
     val ownedByDriver: Boolean,
     private val ioDispatcher: CoroutineDispatcher,
-    private val unlockOnRelease: (() -> Unit)?
+    private val onReleaseShared: (suspend (Boolean) -> Unit)?
 ) : SqlConnection {
 
     private val connMutex = Mutex()
@@ -183,11 +253,66 @@ private class JvmSqliteConnection(
 
     override val isClosed: Boolean get() = closedFlag.load()
     override val isInTransaction: Boolean get() = !closedFlag.load() && inTxFlag.load()
-    override suspend fun isValid(): Boolean = !closedFlag.load() && !inTxFlag.load() && !taintedFlag.load()
 
-    private fun resetReadOnly(c: Connection) {
-        if (readOnlyFlag.exchange(false)) {
-            if (runCatching { c.createStatement().use { it.execute("PRAGMA query_only = OFF") } }.isFailure) {
+    private fun isQueryOnly(c: Connection): Boolean = try {
+        c.createStatement().use { st ->
+            st.executeQuery("PRAGMA query_only").use { rs ->
+                rs.next() && rs.getInt(1) != 0
+            }
+        }
+    } catch (_: Throwable) {
+        true
+    }
+
+    private fun probeInTransaction(c: Connection): Boolean {
+        if (!runCatching { c.autoCommit }.getOrDefault(true)) return true
+        return try {
+            c.createStatement().use { st -> st.execute("BEGIN") }
+            try {
+                c.createStatement().use { st -> st.execute("ROLLBACK") }
+            } catch (rb: SQLException) {
+                if (!isNoActiveTransactionError(rb.message)) {
+                    taintedFlag.store(true)
+                    return true
+                }
+            }
+            false
+        } catch (e: SQLException) {
+            if (isAlreadyInTransactionError(e.message)) {
+                true
+            } else {
+                taintedFlag.store(true)
+                true
+            }
+        }
+    }
+
+    internal fun syncTxStateIfNeeded(c: Connection, sql: String) {
+        if (mayAlterSqliteTransaction(sql)) {
+            inTxFlag.store(probeInTransaction(c))
+        }
+    }
+
+    override suspend fun isValid(): Boolean {
+        if (closedFlag.load() || inTxFlag.load() || taintedFlag.load()) return false
+        return connMutex.withLock {
+            if (closedFlag.load() || inTxFlag.load() || taintedFlag.load()) return@withLock false
+            withContext(ioDispatcher) {
+                if (closedFlag.load() || runCatching { conn.isClosed }.getOrDefault(true)) return@withContext false
+                val inTx = probeInTransaction(conn)
+                inTxFlag.store(inTx)
+                if (inTx || taintedFlag.load()) return@withContext false
+                !isQueryOnly(conn)
+            }
+        }
+    }
+
+    private fun resetReadOnly(c: Connection, forceCheck: Boolean = false) {
+        if (readOnlyFlag.exchange(false) || (forceCheck && isQueryOnly(c))) {
+            val ok = runCatching {
+                c.createStatement().use { it.execute("PRAGMA query_only = OFF") }
+            }.isSuccess && !isQueryOnly(c)
+            if (!ok) {
                 taintedFlag.store(true)
             }
         }
@@ -205,7 +330,7 @@ private class JvmSqliteConnection(
         }
     }
 
-    private fun totalChanges(c: Connection): Long = c.createStatement().use { st ->
+    internal fun totalChanges(c: Connection): Long = c.createStatement().use { st ->
         st.executeQuery("SELECT total_changes()").use { rs ->
             if (rs.next()) rs.getLong(1) else 0L
         }
@@ -213,16 +338,24 @@ private class JvmSqliteConnection(
 
     override suspend fun prepareStatement(sql: String, returnKeys: Boolean): SqlPreparedStatement {
         check(!closedFlag.load()) { "SQLite connection is closed" }
+        rejectNulSql(sql)
         return JvmSqlitePreparedStatement(this, sql, returnKeys)
     }
 
-    override suspend fun execute(sql: String): Int = withJdbc { c ->
-        val before = totalChanges(c)
-        c.createStatement().use { st ->
-            // executeUpdate delegates to sqlite3_exec in xerial sqlite-jdbc, executing multi-statement scripts
-            st.executeUpdate(sql)
+    override suspend fun execute(sql: String): Int {
+        rejectNulSql(sql)
+        return withJdbc { c ->
+            val before = totalChanges(c)
+            try {
+                c.createStatement().use { st ->
+                    // executeUpdate delegates to sqlite3_exec in xerial sqlite-jdbc, executing multi-statement scripts
+                    st.executeUpdate(sql)
+                }
+            } finally {
+                syncTxStateIfNeeded(c, sql)
+            }
+            (totalChanges(c) - before).toInt().coerceAtLeast(0)
         }
-        (totalChanges(c) - before).toInt().coerceAtLeast(0)
     }
 
     override suspend fun beginTransaction(isolation: IsolationLevel, readOnly: Boolean) {
@@ -332,20 +465,32 @@ private class JvmSqliteConnection(
     suspend fun releaseShared() {
         withContext(NonCancellable) {
             if (!releasedFlag.compareAndSet(false, true)) return@withContext
-            connMutex.withLock {
-                closedFlag.store(true)
-                val wasInTx = inTxFlag.exchange(false)
-                val wasReadOnly = readOnlyFlag.load()
-                if (wasInTx || wasReadOnly) {
+            try {
+                connMutex.withLock {
+                    closedFlag.store(true)
+                    val wasInTx = inTxFlag.exchange(false)
                     withContext(ioDispatcher) {
-                        if (wasInTx) {
-                            runCatching { conn.createStatement().use { it.execute("ROLLBACK") } }
+                        if (runCatching { conn.isClosed }.getOrDefault(true)) {
+                            taintedFlag.store(true)
+                            return@withContext
                         }
-                        resetReadOnly(conn)
+                        if (wasInTx || probeInTransaction(conn)) {
+                            val rb = runCatching { conn.createStatement().use { it.execute("ROLLBACK") } }
+                            if (rb.isFailure && !isNoActiveTransactionError(rb.exceptionOrNull()?.message)) {
+                                taintedFlag.store(true)
+                            } else if (!taintedFlag.load() && probeInTransaction(conn)) {
+                                taintedFlag.store(true)
+                            }
+                        }
+                        resetReadOnly(conn, forceCheck = true)
                     }
                 }
+            } catch (t: Throwable) {
+                taintedFlag.store(true)
+                throw t
+            } finally {
+                onReleaseShared?.invoke(taintedFlag.load())
             }
-            unlockOnRelease?.invoke()
         }
     }
 
@@ -415,27 +560,31 @@ private class JvmSqlitePreparedStatement(
         val timeout = queryTimeoutSeconds
         val fSize = fetchSize
         return conn.withJdbc { c ->
-            c.prepareStatement(sql).use { ps ->
-                if (timeout != null && timeout > 0) ps.queryTimeout = timeout
-                if (fSize != null && fSize > 0) ps.fetchSize = fSize
-                bindAll(ps, paramsSnapshot)
-                ps.executeQuery().use { rs ->
-                    val meta = rs.metaData
-                    val colCount = meta.columnCount
-                    val colNames = List(colCount) { i -> meta.getColumnLabel(i + 1) }
-                    val indexMap = ListSqlRow.buildColumnIndexMap(colNames)
-                    val rows = mutableListOf<ListSqlRow>()
-                    while (rs.next()) {
-                        val values = List(colCount) { i ->
-                            when (val raw = rs.getObject(i + 1)) {
-                                is Int -> raw.toLong()
-                                else -> raw
+            try {
+                c.prepareStatement(sql).use { ps ->
+                    if (timeout != null && timeout > 0) ps.queryTimeout = timeout
+                    if (fSize != null && fSize > 0) ps.fetchSize = fSize
+                    bindAll(ps, paramsSnapshot)
+                    ps.executeQuery().use { rs ->
+                        val meta = rs.metaData
+                        val colCount = meta.columnCount
+                        val colNames = List(colCount) { i -> meta.getColumnLabel(i + 1) }
+                        val indexMap = ListSqlRow.buildColumnIndexMap(colNames)
+                        val rows = mutableListOf<ListSqlRow>()
+                        while (rs.next()) {
+                            val values = List(colCount) { i ->
+                                when (val raw = rs.getObject(i + 1)) {
+                                    is Int -> raw.toLong()
+                                    else -> raw
+                                }
                             }
+                            rows.add(ListSqlRow(colNames, values, indexMap))
                         }
-                        rows.add(ListSqlRow(colNames, values, indexMap))
+                        ListSqlResult(rows)
                     }
-                    ListSqlResult(rows)
                 }
+            } finally {
+                conn.syncTxStateIfNeeded(c, sql)
             }
         }
     }
@@ -447,14 +596,20 @@ private class JvmSqlitePreparedStatement(
         val captureKey = returnKeys && isSqliteInsertStatement(sql)
         val timeout = queryTimeoutSeconds
         return conn.withJdbc { c ->
-            c.prepareStatement(sql).use { ps ->
-                if (timeout != null && timeout > 0) ps.queryTimeout = timeout
-                bindAll(ps, paramsSnapshot)
-                val changes = ps.executeUpdate().coerceAtLeast(0)
-                if (captureKey && changes > 0) {
-                    readLastInsertRowId(c)?.let { lastInsertedIds.add(it) }
+            val beforeTotal = conn.totalChanges(c)
+            try {
+                c.prepareStatement(sql).use { ps ->
+                    if (timeout != null && timeout > 0) ps.queryTimeout = timeout
+                    bindAll(ps, paramsSnapshot)
+                    val rawChanges = ps.executeUpdate().coerceAtLeast(0)
+                    val changes = if (rawChanges > 0 && conn.totalChanges(c) == beforeTotal) 0 else rawChanges
+                    if (captureKey && changes > 0) {
+                        readLastInsertRowId(c)?.let { lastInsertedIds.add(it) }
+                    }
+                    changes
                 }
-                changes
+            } finally {
+                conn.syncTxStateIfNeeded(c, sql)
             }
         }
     }
@@ -475,19 +630,25 @@ private class JvmSqlitePreparedStatement(
         val timeout = queryTimeoutSeconds
 
         return conn.withJdbc { c ->
-            c.prepareStatement(sql).use { ps ->
-                if (timeout != null && timeout > 0) ps.queryTimeout = timeout
-                val counts = IntArray(items.size)
-                for (i in items.indices) {
-                    ps.clearParameters()
-                    bindAll(ps, items[i])
-                    val changes = ps.executeUpdate().coerceAtLeast(0)
-                    counts[i] = changes
-                    if (captureKey && changes > 0) {
-                        readLastInsertRowId(c)?.let { lastInsertedIds.add(it) }
+            try {
+                c.prepareStatement(sql).use { ps ->
+                    if (timeout != null && timeout > 0) ps.queryTimeout = timeout
+                    val counts = IntArray(items.size)
+                    for (i in items.indices) {
+                        ps.clearParameters()
+                        bindAll(ps, items[i])
+                        val beforeTotal = conn.totalChanges(c)
+                        val rawChanges = ps.executeUpdate().coerceAtLeast(0)
+                        val changes = if (rawChanges > 0 && conn.totalChanges(c) == beforeTotal) 0 else rawChanges
+                        counts[i] = changes
+                        if (captureKey && changes > 0) {
+                            readLastInsertRowId(c)?.let { lastInsertedIds.add(it) }
+                        }
                     }
+                    counts
                 }
-                counts
+            } finally {
+                conn.syncTxStateIfNeeded(c, sql)
             }
         }
     }

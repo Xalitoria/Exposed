@@ -140,8 +140,6 @@ fun <T> Iterable<T>.appendTo(
  * Represents an SQL expression of type [T].
  */
 abstract class Expression<T> {
-    private val _hashCode: Int by lazy { toString().hashCode() }
-
     /** Appends the SQL representation of this expression to the specified [queryBuilder]. */
     abstract fun toQueryBuilder(queryBuilder: QueryBuilder)
 
@@ -154,7 +152,11 @@ abstract class Expression<T> {
         return true
     }
 
-    override fun hashCode(): Int = _hashCode
+    override fun hashCode(): Int = try {
+        toString().hashCode()
+    } catch (_: IllegalArgumentException) {
+        0
+    }
 
     override fun toString(): String = QueryBuilder(false).append(this).toString()
 

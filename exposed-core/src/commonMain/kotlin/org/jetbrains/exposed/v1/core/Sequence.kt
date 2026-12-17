@@ -1,6 +1,7 @@
 package org.jetbrains.exposed.v1.core
 
 import org.jetbrains.exposed.v1.core.transactions.currentTransaction
+import org.jetbrains.exposed.v1.core.transactions.currentTransactionOrNull
 import org.jetbrains.exposed.v1.core.vendors.currentDialect
 import org.jetbrains.exposed.v1.exceptions.UnsupportedByDialectException
 
@@ -25,12 +26,16 @@ class Sequence(
     val cycle: Boolean? = null,
     val cache: Long? = null
 ) {
-    /** This name of this sequence in proper database casing. */
+    /** The name of this sequence in proper database casing. */
     val identifier: String
         @OptIn(InternalApi::class)
         get() = currentTransaction().db.identifierManager.cutIfNecessaryAndQuote(name)
 
-    override fun toString(): String = "Sequence(identifier=$identifier)"
+    @OptIn(InternalApi::class)
+    override fun toString(): String {
+        val resolved = if (currentTransactionOrNull() != null) identifier else name
+        return "Sequence(identifier=$resolved)"
+    }
 
     /** The SQL statements that create this sequence. */
     val ddl: List<String>

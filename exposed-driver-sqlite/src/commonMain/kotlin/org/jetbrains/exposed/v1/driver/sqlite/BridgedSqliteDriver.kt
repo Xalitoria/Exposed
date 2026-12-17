@@ -37,8 +37,9 @@ internal class BridgedSqliteDriver(
     private val isMemory: Boolean = isSqliteMemoryPath(config.path)
     private val mutex = Mutex()
     private val closed = AtomicBoolean(false)
+    private val sharedTainted = AtomicBoolean(false)
     private var sharedHandle: Long? = null
-    private var sharedBridge: SqliteHostBridge? = null
+    private val sharedBridge = AtomicReference<SqliteHostBridge?>(null)
     private val cachedVersionRef = AtomicReference<CachedBridgeVersion?>(null)
 
     private fun requireBridge(): SqliteHostBridge =
@@ -48,7 +49,7 @@ internal class BridgedSqliteDriver(
         )
 
     private fun resolveVersion(): CachedBridgeVersion {
-        val activeBridge = config.bridge ?: sharedBridge ?: SqliteHostRegistry.bridge
+        val activeBridge = config.bridge ?: sharedBridge.load() ?: SqliteHostRegistry.bridge
             ?: return DEFAULT_CACHED_VERSION
         val cached = cachedVersionRef.load()
         if (cached != null && cached.bridge === activeBridge) {
@@ -91,13 +92,46 @@ internal class BridgedSqliteDriver(
     override val supportsSelectForUpdate: Boolean = false
     override val supportsConnectionPooling: Boolean = !isMemory
 
+    private fun closeSharedLocked() {
+        val h = sharedHandle
+        val b = sharedBridge.exchange(null)
+        sharedHandle = null
+        if (h != null && b != null) {
+            runCatching { b.close(h) }
+        }
+    }
+
+    private fun releaseSharedHandle(tainted: Boolean) {
+        if (tainted) sharedTainted.store(true)
+        try {
+            if (closed.load() || sharedTainted.load()) {
+                closeSharedLocked()
+            }
+        } finally {
+            mutex.unlock()
+        }
+        // Re-check against a concurrent close() whose tryLock() raced right before unlock().
+        if ((closed.load() || sharedTainted.load()) && mutex.tryLock()) {
+            try {
+                if (closed.load() || sharedTainted.load()) {
+                    closeSharedLocked()
+                }
+            } finally {
+                mutex.unlock()
+            }
+        }
+    }
+
     override suspend fun openConnection(): SqlConnection {
         check(!closed.load()) { "SqliteDriver is closed" }
         return if (isMemory) {
+            check(!sharedTainted.load()) { "Shared SQLite in-memory connection is tainted and cannot be reused" }
             mutex.lock()
+            var handedOff = false
             try {
                 check(!closed.load()) { "SqliteDriver is closed" }
-                val existingBridge = sharedBridge
+                check(!sharedTainted.load()) { "Shared SQLite in-memory connection is tainted and cannot be reused" }
+                val existingBridge = sharedBridge.load()
                 val existingHandle = sharedHandle
                 val (bridge, handle) = if (existingBridge != null && existingHandle != null) {
                     existingBridge to existingHandle
@@ -105,20 +139,24 @@ internal class BridgedSqliteDriver(
                     val b = requireBridge()
                     val h = wrapBridgeCall { b.open(config) }
                     configureHandle(b, h)
-                    sharedBridge = b
+                    sharedBridge.store(b)
                     sharedHandle = h
+                    check(!closed.load()) { "SqliteDriver is closed" }
                     b to h
                 }
-                BridgedSqliteConnection(
+                val conn = BridgedSqliteConnection(
                     bridge = bridge,
                     handle = handle,
                     isMemory = true,
                     ownedByDriver = true,
-                    unlockOnRelease = { mutex.unlock() }
+                    onReleaseShared = { tainted -> releaseSharedHandle(tainted) }
                 )
-            } catch (t: Throwable) {
-                mutex.unlock()
-                throw t
+                handedOff = true
+                conn
+            } finally {
+                if (!handedOff) {
+                    releaseSharedHandle(tainted = false)
+                }
             }
         } else {
             val bridge = requireBridge()
@@ -137,7 +175,7 @@ internal class BridgedSqliteDriver(
                 handle = handle,
                 isMemory = false,
                 ownedByDriver = false,
-                unlockOnRelease = null
+                onReleaseShared = null
             )
         }
     }
@@ -155,15 +193,13 @@ internal class BridgedSqliteDriver(
     }
 
     override suspend fun close() {
+        if (!closed.compareAndSet(false, true)) return
         withContext(NonCancellable) {
-            mutex.withLock {
-                if (!closed.compareAndSet(false, true)) return@withLock
-                val h = sharedHandle
-                val b = sharedBridge
-                sharedHandle = null
-                sharedBridge = null
-                if (h != null && b != null) {
-                    runCatching { b.close(h) }
+            if (mutex.tryLock()) {
+                try {
+                    closeSharedLocked()
+                } finally {
+                    mutex.unlock()
                 }
             }
         }
@@ -180,6 +216,12 @@ private inline fun <R> wrapBridgeCall(block: () -> R): R = try {
     throw e
 } catch (e: SqlException) {
     throw e
+} catch (e: Error) {
+    throw e
+} catch (e: IllegalArgumentException) {
+    throw e
+} catch (e: IllegalStateException) {
+    throw e
 } catch (t: Throwable) {
     throw SqlException(t.message, t)
 }
@@ -189,22 +231,76 @@ private class BridgedSqliteConnection(
     private val handle: Long,
     private val isMemory: Boolean,
     val ownedByDriver: Boolean,
-    private val unlockOnRelease: (() -> Unit)?
+    private val onReleaseShared: (suspend (Boolean) -> Unit)?
 ) : SqlConnection {
     private val connMutex = Mutex()
     private val closedFlag = AtomicBoolean(false)
     private val releasedFlag = AtomicBoolean(false)
     private val inTxFlag = AtomicBoolean(false)
+    private val rawTxTouched = AtomicBoolean(false)
     private val readOnlyFlag = AtomicBoolean(false)
     private val taintedFlag = AtomicBoolean(false)
 
     override val isClosed: Boolean get() = closedFlag.load()
     override val isInTransaction: Boolean get() = !closedFlag.load() && inTxFlag.load()
-    override suspend fun isValid(): Boolean = !closedFlag.load() && !inTxFlag.load() && !taintedFlag.load()
 
-    private fun resetReadOnly(b: SqliteHostBridge, h: Long) {
-        if (readOnlyFlag.exchange(false)) {
-            if (runCatching { b.execute(h, "PRAGMA query_only = OFF", emptyList()) }.isFailure) {
+    private fun isQueryOnly(b: SqliteHostBridge, h: Long): Boolean = try {
+        val res = b.query(h, "PRAGMA query_only", emptyList())
+        val first = res.rows.firstOrNull()?.firstOrNull() ?: return false
+        when (first) {
+            is Number -> first.toLong() != 0L
+            is Boolean -> first
+            else -> first.toString().trim().let { it != "0" && !it.equals("false", ignoreCase = true) }
+        }
+    } catch (_: Throwable) {
+        true
+    }
+
+    private fun probeInTransaction(b: SqliteHostBridge, h: Long): Boolean = try {
+        b.execute(h, "BEGIN", emptyList())
+        try {
+            b.execute(h, "ROLLBACK", emptyList())
+        } catch (t: Throwable) {
+            if (!isNoActiveTransactionError(t.message)) {
+                taintedFlag.store(true)
+                return true
+            }
+        }
+        false
+    } catch (t: Throwable) {
+        if (isAlreadyInTransactionError(t.message)) {
+            true
+        } else {
+            taintedFlag.store(true)
+            true
+        }
+    }
+
+    internal fun syncTxStateIfNeeded(b: SqliteHostBridge, h: Long, sql: String) {
+        if (mayAlterSqliteTransaction(sql)) {
+            rawTxTouched.store(true)
+            inTxFlag.store(probeInTransaction(b, h))
+        }
+    }
+
+    override suspend fun isValid(): Boolean {
+        if (closedFlag.load() || inTxFlag.load() || taintedFlag.load()) return false
+        return connMutex.withLock {
+            if (closedFlag.load() || inTxFlag.load() || taintedFlag.load()) return@withLock false
+            if (rawTxTouched.load() && probeInTransaction(bridge, handle)) {
+                inTxFlag.store(true)
+                return@withLock false
+            }
+            if (taintedFlag.load()) return@withLock false
+            !isQueryOnly(bridge, handle)
+        }
+    }
+
+    private fun resetReadOnly(b: SqliteHostBridge, h: Long, forceCheck: Boolean = false) {
+        if (readOnlyFlag.exchange(false) || (forceCheck && isQueryOnly(b, h))) {
+            val ok = runCatching { b.execute(h, "PRAGMA query_only = OFF", emptyList()) }.isSuccess &&
+                !isQueryOnly(b, h)
+            if (!ok) {
                 taintedFlag.store(true)
             }
         }
@@ -217,11 +313,19 @@ private class BridgedSqliteConnection(
 
     override suspend fun prepareStatement(sql: String, returnKeys: Boolean): SqlPreparedStatement {
         check(!closedFlag.load()) { "SQLite connection is closed" }
+        rejectNulSql(sql)
         return BridgedSqlitePreparedStatement(this, sql, returnKeys)
     }
 
-    override suspend fun execute(sql: String): Int = withBridge { b, h ->
-        b.execute(h, sql, emptyList()).changes
+    override suspend fun execute(sql: String): Int {
+        rejectNulSql(sql)
+        return withBridge { b, h ->
+            try {
+                b.execute(h, sql, emptyList()).changes
+            } finally {
+                syncTxStateIfNeeded(b, h, sql)
+            }
+        }
     }
 
     override suspend fun beginTransaction(isolation: IsolationLevel, readOnly: Boolean) {
@@ -313,14 +417,25 @@ private class BridgedSqliteConnection(
     suspend fun releaseShared() {
         withContext(NonCancellable) {
             if (!releasedFlag.compareAndSet(false, true)) return@withContext
-            connMutex.withLock {
-                closedFlag.store(true)
-                if (inTxFlag.exchange(false)) {
-                    runCatching { bridge.execute(handle, "ROLLBACK", emptyList()) }
+            try {
+                connMutex.withLock {
+                    closedFlag.store(true)
+                    val wasInTx = inTxFlag.exchange(false)
+                    val hadRawTx = rawTxTouched.exchange(false)
+                    if (wasInTx || hadRawTx) {
+                        val rb = runCatching { bridge.execute(handle, "ROLLBACK", emptyList()) }
+                        if (rb.isFailure && !isNoActiveTransactionError(rb.exceptionOrNull()?.message)) {
+                            taintedFlag.store(true)
+                        }
+                    }
+                    resetReadOnly(bridge, handle, forceCheck = true)
                 }
-                resetReadOnly(bridge, handle)
+            } catch (t: Throwable) {
+                taintedFlag.store(true)
+                throw t
+            } finally {
+                onReleaseShared?.invoke(taintedFlag.load())
             }
-            unlockOnRelease?.invoke()
         }
     }
 
@@ -388,9 +503,13 @@ private class BridgedSqlitePreparedStatement(
         checkOpen()
         val ordered = orderedParams(params)
         return conn.withBridge { b, h ->
-            val res = b.query(h, sql, ordered)
-            val indexMap = ListSqlRow.buildColumnIndexMap(res.columns)
-            ListSqlResult(res.rows.map { ListSqlRow(res.columns, it, indexMap) })
+            try {
+                val res = b.query(h, sql, ordered)
+                val indexMap = ListSqlRow.buildColumnIndexMap(res.columns)
+                ListSqlResult(res.rows.map { ListSqlRow(res.columns, it, indexMap) })
+            } finally {
+                conn.syncTxStateIfNeeded(b, h, sql)
+            }
         }
     }
 
@@ -400,11 +519,15 @@ private class BridgedSqlitePreparedStatement(
         val ordered = orderedParams(params)
         val captureKey = returnKeys && isSqliteInsertStatement(sql)
         return conn.withBridge { b, h ->
-            val res = b.execute(h, sql, ordered)
-            if (captureKey && res.changes > 0) {
-                lastInsertedIds.add(res.lastInsertRowId)
+            try {
+                val res = b.execute(h, sql, ordered)
+                if (captureKey && res.changes > 0) {
+                    lastInsertedIds.add(res.lastInsertRowId)
+                }
+                res.changes
+            } finally {
+                conn.syncTxStateIfNeeded(b, h, sql)
             }
-            res.changes
         }
     }
 
@@ -423,15 +546,19 @@ private class BridgedSqlitePreparedStatement(
         val captureKey = returnKeys && isSqliteInsertStatement(sql)
 
         return conn.withBridge { b, h ->
-            val counts = IntArray(items.size)
-            for (i in items.indices) {
-                val res = b.execute(h, sql, orderedParams(items[i]))
-                counts[i] = res.changes
-                if (captureKey && res.changes > 0) {
-                    lastInsertedIds.add(res.lastInsertRowId)
+            try {
+                val counts = IntArray(items.size)
+                for (i in items.indices) {
+                    val res = b.execute(h, sql, orderedParams(items[i]))
+                    counts[i] = res.changes
+                    if (captureKey && res.changes > 0) {
+                        lastInsertedIds.add(res.lastInsertRowId)
+                    }
                 }
+                counts
+            } finally {
+                conn.syncTxStateIfNeeded(b, h, sql)
             }
-            counts
         }
     }
 

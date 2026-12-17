@@ -58,11 +58,11 @@ class ExposedKmpPlugin : Plugin<Project> {
             }
 
             compilerOptions {
-                freeCompilerArgs.addAll(
-                    "-Xexpect-actual-classes",
-                    "-opt-in=kotlin.time.ExperimentalTime",
-                    "-opt-in=kotlin.uuid.ExperimentalUuidApi",
-                    "-opt-in=kotlin.concurrent.atomics.ExperimentalAtomicApi",
+                freeCompilerArgs.add("-Xexpect-actual-classes")
+                optIn.addAll(
+                    "kotlin.time.ExperimentalTime",
+                    "kotlin.uuid.ExperimentalUuidApi",
+                    "kotlin.concurrent.atomics.ExperimentalAtomicApi",
                 )
             }
 

@@ -18,7 +18,7 @@ import org.jetbrains.exposed.v1.core.vendors.SQLiteDialect
 import org.jetbrains.exposed.v1.core.vendors.currentDialect
 import kotlin.time.Instant
 
-private val SQLITE_ORACLE_DATETIME_FORMAT: DateTimeFormat<LocalDateTime> by lazy { createLocalDateTimeFormatter(fraction = 3) }
+private val ORACLE_DATETIME_FORMAT: DateTimeFormat<LocalDateTime> by lazy { createLocalDateTimeFormatter(fraction = 6) }
 
 private val MYSQL_FRACTION_DATETIME_FORMAT: DateTimeFormat<LocalDateTime> by lazy { createLocalDateTimeFormatter(fraction = 6) }
 
@@ -50,8 +50,8 @@ abstract class LocalDateTimeColumnType<T> : ColumnType<T>(), IDateColumnType {
         return when (val dialect = currentDialect) {
             is SQLiteDialect -> "'${formatLocalDateTimeSql(dateTime)}'"
             is OracleDialect -> {
-                val formatted = SQLITE_ORACLE_DATETIME_FORMAT.format(dateTime)
-                "TO_TIMESTAMP('$formatted', 'YYYY-MM-DD HH24:MI:SS.FF3')"
+                val formatted = ORACLE_DATETIME_FORMAT.format(dateTime)
+                "TO_TIMESTAMP('$formatted', 'YYYY-MM-DD HH24:MI:SS.FF6')"
             }
             is MysqlDialect -> {
                 val formatter = if (dialect.isFractionDateTimeSupported()) {
@@ -69,8 +69,10 @@ abstract class LocalDateTimeColumnType<T> : ColumnType<T>(), IDateColumnType {
         is LocalDateTime -> value
         is Instant -> value.toLocalDateTime(TimeZone.UTC)
         is OffsetDateTime -> value.localDateTime
-        is Int -> longToLocalDateTime(value.toLong())
         is Long -> longToLocalDateTime(value)
+        // Keep Double before Int: Kotlin/JS compiles both to `typeof === 'number'`.
+        is Double -> longToLocalDateTime(doubleToExactLong(value, "LocalDateTime"))
+        is Int -> longToLocalDateTime(value.toLong())
         is String -> parseLocalDateTimeFlexible(value)
         else -> parseLocalDateTimeFlexible(value.toString())
     }

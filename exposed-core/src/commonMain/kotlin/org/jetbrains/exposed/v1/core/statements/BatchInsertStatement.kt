@@ -90,15 +90,26 @@ open class BatchInsertStatement(
         arguments = null
     }
 
+    override fun isColumnSetInPreviousBatch(column: Column<*>): Boolean = column in allColumnsInDataSet
+
     @OptIn(InternalApi::class)
     fun removeLastBatch() {
+        if (data.isEmpty()) return
         data.removeAt(data.size - 1)
         allColumnsInDataSet.clear()
-        data.flatMapTo(allColumnsInDataSet) { it.keys }
-        values.clear()
-        data.lastOrNull()?.let(values::putAll)
+        for (i in 0 until data.size - 1) {
+            allColumnsInDataSet.addAll(data[i].keys)
+        }
+        val last = data.lastOrNull()
+        if (last == null) {
+            values.clear()
+        } else if (last !== values) {
+            values.clear()
+            values.putAll(last)
+            data[data.size - 1] = values
+        }
         arguments = null
-        hasBatchedValues = data.isNotEmpty()
+        hasBatchedValues = data.size > 1
     }
 
     /** @suppress */

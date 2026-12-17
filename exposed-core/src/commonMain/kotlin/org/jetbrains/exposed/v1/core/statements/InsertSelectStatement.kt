@@ -21,8 +21,8 @@ open class InsertSelectStatement(
 
     init {
         if (columns.isEmpty()) error("Can't insert without provided columns")
-        val tables = columns.distinctBy { it.table }
-        if (tables.count() > 1) error("Can't insert to different tables ${tables.joinToString { it.name }} from single select")
+        val tables = columns.map { it.table }.distinct()
+        if (tables.size > 1) error("Can't insert to different tables ${tables.joinToString { it.tableName }} from single select")
         if (columns.size != selectQuery.set.fields.size) error("Columns count doesn't equal to query columns count")
     }
 

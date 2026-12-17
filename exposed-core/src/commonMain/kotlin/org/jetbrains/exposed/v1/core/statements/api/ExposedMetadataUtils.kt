@@ -131,15 +131,67 @@ object ExposedMetadataUtils {
                 defaultValue.startsWith("b'") -> defaultValue.substringAfter("b'").trim('\'')
                 else -> defaultValue.extractNullAndStringFromDefaultValue()
             }
-            dialect is SQLServerDialect -> defaultValue.trim('(', ')').extractNullAndStringFromDefaultValue()
+            dialect is SQLServerDialect -> defaultValue.stripBalancedOuterParens().extractNullAndStringFromDefaultValue()
             dialect is OracleDialect -> defaultValue.trim().extractNullAndStringFromDefaultValue()
             else -> defaultValue.extractNullAndStringFromDefaultValue()
         }
     }
 
+    private fun String.stripBalancedOuterParens(): String {
+        var current = this
+        while (current.length >= 2 && current.first() == '(' && current.last() == ')') {
+            var depth = 0
+            var inQuote = false
+            var wrapsWhole = true
+            var i = 0
+            while (i < current.length) {
+                val c = current[i]
+                if (inQuote) {
+                    if (c == '\'') {
+                        if (i + 1 < current.length && current[i + 1] == '\'') {
+                            i += 2
+                            continue
+                        }
+                        inQuote = false
+                    }
+                } else {
+                    when (c) {
+                        '\'' -> inQuote = true
+                        '(' -> depth++
+                        ')' -> {
+                            depth--
+                            if (depth == 0 && i < current.length - 1) {
+                                wrapsWhole = false
+                                break
+                            }
+                        }
+                    }
+                }
+                i++
+            }
+            if (!wrapsWhole || depth != 0 || inQuote) break
+            current = current.substring(1, current.length - 1)
+        }
+        return current
+    }
+
+    private fun String.isSingleQuotedString(): Boolean {
+        if (length < 2 || first() != '\'' || last() != '\'') return false
+        var i = 1
+        while (i < length - 1) {
+            if (this[i] == '\'') {
+                if (i + 1 >= length - 1 || this[i + 1] != '\'') return false
+                i += 2
+            } else {
+                i++
+            }
+        }
+        return true
+    }
+
     private fun String.extractNullAndStringFromDefaultValue() = when {
-        this.startsWith("NULL") -> null
-        this.startsWith('\'') && this.endsWith('\'') -> this.trim('\'')
+        this == "NULL" || this.startsWith("NULL::") -> null
+        this.isSingleQuotedString() -> this.substring(1, this.length - 1).replace("''", "'")
         else -> this
     }
 }

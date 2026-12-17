@@ -284,7 +284,9 @@ class DivideOp<T, S : T>(
 ) : CustomOperator<T>("/", columnType, dividend, divisor) {
     companion object {
         fun <T : BigDecimal?, S : T> DivideOp<T, S>.withScale(scale: Int): DivideOp<T, S> {
-            val precision = (columnType as DecimalColumnType).precision + scale
+            val precision = ((columnType as DecimalColumnType).precision.toLong() + scale.toLong())
+                .coerceIn(0L, Int.MAX_VALUE.toLong())
+                .toInt()
             val decimalColumnType = DecimalColumnType(precision, scale)
 
             val newExpression = (dividend as? LiteralOp<BigDecimal>)?.value?.takeIf { it.scale() == 0 }?.let {
@@ -327,7 +329,7 @@ class ModOp<T : Number?, S : Number?, R : Number?>(
             expr2: Expression<S>
         ): ExpressionWithColumnType<T> where T : Number, T : Comparable<T> {
             val column = originalColumn(expr1)
-            return ModOp(column, expr2, column.columnType)
+            return ModOp(NoOpConversion(expr1, column.columnType), expr2, column.columnType)
         }
 
         internal operator fun <T, S : Number, K : EntityID<T>?> invoke(
@@ -335,7 +337,7 @@ class ModOp<T : Number?, S : Number?, R : Number?>(
             expr2: ExpressionWithColumnType<K>
         ): ExpressionWithColumnType<T> where T : Number, T : Comparable<T> {
             val column = originalColumn(expr2)
-            return ModOp(expr1, column, column.columnType)
+            return ModOp(expr1, NoOpConversion(expr2, column.columnType), column.columnType)
         }
 
         internal operator fun <T, S : Number, K : EntityID<T>?> invoke(
@@ -343,7 +345,7 @@ class ModOp<T : Number?, S : Number?, R : Number?>(
             expr2: S
         ): ExpressionWithColumnType<T> where T : Number, T : Comparable<T> {
             val column = originalColumn(expr1)
-            return ModOp(column, column.wrap(expr2), column.columnType)
+            return ModOp(NoOpConversion(expr1, column.columnType), column.wrap(expr2), column.columnType)
         }
     }
 }

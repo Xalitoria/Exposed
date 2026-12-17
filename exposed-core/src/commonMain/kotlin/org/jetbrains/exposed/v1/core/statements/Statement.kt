@@ -4,8 +4,10 @@ import org.jetbrains.exposed.v1.core.IColumnType
 import org.jetbrains.exposed.v1.core.Table
 import org.jetbrains.exposed.v1.core.Transaction
 import org.jetbrains.exposed.v1.core.statements.api.ResultApi
+import org.jetbrains.exposed.v1.core.vendors.H2Dialect
 import org.jetbrains.exposed.v1.core.vendors.MysqlDialect
 import org.jetbrains.exposed.v1.core.vendors.PostgreSQLDialect
+import org.jetbrains.exposed.v1.core.vendors.SQLServerDialect
 
 /**
  * Base class representing an SQL statement that can be executed.
@@ -45,16 +47,21 @@ fun StatementContext.expandArgs(transaction: Transaction): String {
     val dialect = transaction.db.dialect
     val isMysql = dialect is MysqlDialect
     val isPostgres = dialect is PostgreSQLDialect
+    val isSqlServer = dialect is SQLServerDialect
+    val supportsNestedBlockComments = isPostgres || isSqlServer || dialect is H2Dialect
 
     return buildString(sql.length + 32) {
         var activeQuote: Char? = null
+        var inEscapeString = false
         var lastPos = 0
 
         var i = 0
         while (i < sql.length) {
             val char = sql[i]
             if (activeQuote != null) {
-                if (isMysql && activeQuote == '\'' && char == '\\') {
+                val supportsBackslashEscape = (isMysql && (activeQuote == '\'' || activeQuote == '"')) ||
+                    (inEscapeString && activeQuote == '\'')
+                if (supportsBackslashEscape && char == '\\') {
                     i += 2
                     continue
                 }
@@ -64,6 +71,7 @@ fun StatementContext.expandArgs(transaction: Transaction): String {
                         continue
                     }
                     activeQuote = null
+                    inEscapeString = false
                 }
                 i++
                 continue
@@ -75,11 +83,16 @@ fun StatementContext.expandArgs(transaction: Transaction): String {
                     while (i < sql.length && sql[i] != '\n' && sql[i] != '\r') i++
                     if (i < sql.length) i++
                 }
+                isMysql && char == '#' -> {
+                    i++
+                    while (i < sql.length && sql[i] != '\n' && sql[i] != '\r') i++
+                    if (i < sql.length) i++
+                }
                 char == '/' && sql.getOrNull(i + 1) == '*' -> {
                     var depth = 1
                     i += 2
                     while (i < sql.length && depth > 0) {
-                        if (sql[i] == '/' && sql.getOrNull(i + 1) == '*') {
+                        if (supportsNestedBlockComments && sql[i] == '/' && sql.getOrNull(i + 1) == '*') {
                             depth++
                             i += 2
                         } else if (sql[i] == '*' && sql.getOrNull(i + 1) == '/') {
@@ -90,7 +103,7 @@ fun StatementContext.expandArgs(transaction: Transaction): String {
                         }
                     }
                 }
-                isPostgres && char == '$' -> {
+                isPostgres && char == '$' && !sql.getOrNull(i - 1).isSqlIdentifierChar() -> {
                     val tagEnd = findDollarQuoteTagEnd(sql, i)
                     if (tagEnd > i) {
                         val tag = sql.substring(i, tagEnd + 1)
@@ -98,6 +111,27 @@ fun StatementContext.expandArgs(transaction: Transaction): String {
                         i = if (closeIdx < 0) sql.length else closeIdx + tag.length
                     } else {
                         i++
+                    }
+                }
+                isPostgres && (char == 'E' || char == 'e') && sql.getOrNull(i + 1) == '\'' &&
+                    !sql.getOrNull(i - 1).isSqlIdentifierChar() -> {
+                    activeQuote = '\''
+                    inEscapeString = true
+                    i += 2
+                }
+                isSqlServer && char == '[' -> {
+                    i++
+                    while (i < sql.length) {
+                        if (sql[i] == ']') {
+                            if (sql.getOrNull(i + 1) == ']') {
+                                i += 2
+                            } else {
+                                i++
+                                break
+                            }
+                        } else {
+                            i++
+                        }
                     }
                 }
                 char == '\'' || char == '"' || (isMysql && char == '`') -> {
@@ -129,6 +163,9 @@ fun StatementContext.expandArgs(transaction: Transaction): String {
         }
     }
 }
+
+private fun Char?.isSqlIdentifierChar(): Boolean =
+    this != null && (this in 'a'..'z' || this in 'A'..'Z' || this in '0'..'9' || this == '_' || this == '$')
 
 private fun findDollarQuoteTagEnd(sql: String, start: Int): Int {
     var j = start + 1

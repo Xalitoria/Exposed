@@ -41,13 +41,13 @@ abstract class ExposedDatabaseMetadata(val database: String) {
     }
 
     @Suppress("CyclomaticComplexMethod")
-    private fun areEquivalentColumnTypesH2(columnMetadataSqlType: String, columnMetadataJdbcType: Int, columnType: String): Boolean {
+    private fun areEquivalentColumnTypesH2(columnMetadataSqlType: String, columnMetadataType: Int, columnType: String): Boolean {
         val dialect = currentDialect
 
         val columnMetadataSqlType = columnMetadataSqlType.uppercase()
         val columnType = columnType.uppercase()
 
-        if (columnMetadataJdbcType == Types.ARRAY) {
+        if (columnMetadataType == Types.ARRAY) {
             val baseType = columnMetadataSqlType.substringBefore(" ARRAY")
             return areEquivalentColumnTypes(baseType, Types.OTHER, columnType.substringBefore(" ARRAY")) &&
                 areEquivalentColumnTypes(columnMetadataSqlType.replaceBefore("ARRAY", ""), Types.OTHER, columnType.replaceBefore("ARRAY", ""))
@@ -96,7 +96,7 @@ abstract class ExposedDatabaseMetadata(val database: String) {
                     columnType.equals("uniqueidentifier", ignoreCase = true) && columnMetadataSqlType == "UUID" -> true
                     // Auto-increment difference is dealt with elsewhere
                     columnType.contains(" IDENTITY") ->
-                        areEquivalentColumnTypes(columnMetadataSqlType, columnMetadataJdbcType, columnType.substringBefore(" IDENTITY"))
+                        areEquivalentColumnTypes(columnMetadataSqlType, columnMetadataType, columnType.substringBefore(" IDENTITY"))
                     // H2 maps DATETIME2 to TIMESTAMP
                     H2Dialect.DATETIME2_REGEX.matches(columnType) && H2Dialect.TIMESTAMP_REGEX.matches(columnMetadataSqlType) -> true
                     // H2 maps NVARCHAR to VARCHAR
@@ -107,7 +107,7 @@ abstract class ExposedDatabaseMetadata(val database: String) {
                 when {
                     // Auto-increment difference is dealt with elsewhere
                     columnType.contains(" AUTO_INCREMENT") ->
-                        areEquivalentColumnTypes(columnMetadataSqlType, columnMetadataJdbcType, columnType.substringBefore(" AUTO_INCREMENT"))
+                        areEquivalentColumnTypes(columnMetadataSqlType, columnMetadataType, columnType.substringBefore(" AUTO_INCREMENT"))
                     // H2 maps DATETIME to TIMESTAMP
                     H2Dialect.DATETIME_REGEX.matches(columnType) && H2Dialect.TIMESTAMP_REGEX.matches(columnMetadataSqlType) -> true
                     else -> false

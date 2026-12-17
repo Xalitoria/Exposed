@@ -1,4 +1,6 @@
-@file:Suppress("internal", "INVISIBLE_REFERENCE", "INVISIBLE_MEMBER")
+// INVISIBLE_REFERENCE is required to reference kotlin.internal.LowPriorityInOverloadResolution below
+// until Kotlin provides a public overload-priority mechanism; track when upgrading past Kotlin 2.4.x.
+@file:Suppress("INVISIBLE_REFERENCE")
 
 package org.jetbrains.exposed.v1.core.statements
 
@@ -29,10 +31,16 @@ abstract class UpdateBuilder<out T>(type: StatementType, targets: List<Table>) :
     protected var hasBatchedValues: Boolean = false
 
     @OptIn(InternalApi::class)
+    internal open fun isColumnSetInPreviousBatch(column: Column<*>): Boolean =
+        values.containsKey(column) && hasBatchedValues
+
     private fun checkThatExpressionWasNotSetInPreviousBatch(column: Column<*>) {
-        require(!(values.containsKey(column) && hasBatchedValues)) { "$column is already initialized in a batch" }
+        require(!isColumnSetInPreviousBatch(column)) { "$column is already initialized in a batch" }
     }
 
+    // Keep lower priority so the more specific EntityID, Expression, and AbstractQuery `set` overloads
+    // (e.g., assigning `null` or raw ID values to `Column<EntityID<S>?>`, or expressions to `Column<Any?>`)
+    // are preferred over this catch-all overload.
     @LowPriorityInOverloadResolution
     open operator fun <S> set(column: Column<S>, value: S) {
         require(column.columnType is NullableColumnWithTransform<*, *> || column.columnType.nullable || (value != null && value !is Op.NULL)) {
@@ -55,9 +63,7 @@ abstract class UpdateBuilder<out T>(type: StatementType, targets: List<Table>) :
             value.setComponentValues()
         } else {
             val entityId: EntityID<S> = EntityID(value, (column.foreignKey?.targetTable ?: column.table) as IdTable<S>)
-            column.columnType.validateValueBeforeUpdate(entityId)
-            @OptIn(InternalApi::class)
-            values[column] = entityId
+            set<EntityID<S>>(column, entityId)
         }
     }
 
@@ -71,20 +77,17 @@ abstract class UpdateBuilder<out T>(type: StatementType, targets: List<Table>) :
             value.setComponentValues()
         } else {
             val entityId: EntityID<S>? = value?.let { EntityID(it, (column.foreignKey?.targetTable ?: column.table) as IdTable<S>) }
-            column.columnType.validateValueBeforeUpdate(entityId)
-            @OptIn(InternalApi::class)
-            values[column] = entityId
+            set<EntityID<S>?>(column, entityId)
         }
     }
 
+    @Suppress("UNCHECKED_CAST")
     @JvmName("setWithEntityIdExpression")
     operator fun <S : Any, ID : EntityID<S>, E : Expression<S>> set(column: Column<ID>, value: E) {
         require(column.columnType.nullable || value !is Op.NULL) {
             "Trying to set null to not nullable column $column"
         }
-        checkThatExpressionWasNotSetInPreviousBatch(column)
-        @OptIn(InternalApi::class)
-        values[column] = value
+        update(column as Column<S>, value)
     }
 
     open operator fun <T, S : T?, E : Expression<S>> set(column: Column<T>, value: E) = update(column, value)

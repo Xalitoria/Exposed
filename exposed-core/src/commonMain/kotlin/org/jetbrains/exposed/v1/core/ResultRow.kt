@@ -4,7 +4,6 @@ import org.jetbrains.exposed.v1.core.dao.id.CompositeID
 import org.jetbrains.exposed.v1.core.dao.id.CompositeIdTable
 import org.jetbrains.exposed.v1.core.dao.id.EntityID
 import org.jetbrains.exposed.v1.core.statements.api.RowApi
-import org.jetbrains.exposed.v1.core.transactions.currentTransaction
 import org.jetbrains.exposed.v1.core.transactions.currentTransactionOrNull
 import org.jetbrains.exposed.v1.core.vendors.withDialect
 
@@ -69,17 +68,29 @@ class ResultRow private constructor(
      * @param value value to be set for the given expression
      */
     operator fun <T> set(expression: Expression<out T>, value: T) {
-        setInternal(expression, value)
-        lookUpCache.remove(expression)
+        val index = setInternal(expression, value)
+        lookUpCache.remove(expression, index)
     }
 
-    private fun <T> setInternal(expression: Expression<out T>, value: T) {
+    private fun <T> setInternal(expression: Expression<out T>, value: T): Int {
         val index = getExpressionIndex(expression)
         data[index] = value
+        return index
     }
 
     /** Whether the given [expression] has been initialized with a value on this row. */
-    fun <T> hasValue(expression: Expression<T>): Boolean = fieldIndex[expression]?.let { data[it] != NotInitializedValue } ?: false
+    fun <T> hasValue(expression: Expression<T>): Boolean {
+        if (expression is CompositeColumn<*>) {
+            val realColumns = expression.getRealColumns()
+            return realColumns.isNotEmpty() && realColumns.all { hasValue(it) }
+        }
+        val column = expression as? Column<*>
+        if (column?.isEntityIdentifier() == true && column.table is CompositeIdTable) {
+            val idColumns = column.table.idColumns
+            return idColumns.isNotEmpty() && idColumns.all { hasValue(it) }
+        }
+        return getExpressionIndexOrNull(expression)?.let { data[it] !== NotInitializedValue } ?: false
+    }
 
     /**
      * Retrieves the value of a given expression on this row.
@@ -87,7 +98,26 @@ class ResultRow private constructor(
      *
      * @param expression expression to evaluate
      */
-    fun <T> getOrNull(expression: Expression<T>): T? = if (hasValue(expression)) getInternal(expression, checkNullability = false) else null
+    @Suppress("UNCHECKED_CAST")
+    fun <T> getOrNull(expression: Expression<T>): T? {
+        if (!hasValue(expression)) return null
+        val column = expression as? Column<*>
+        return if (column?.isEntityIdentifier() == true && column.table is CompositeIdTable) {
+            val idParts = column.table.idColumns.map { idCol ->
+                val rawId: Any? = getInternal(idCol, checkNullability = false)
+                val entityId = rawId as? EntityID<Any> ?: return null
+                (idCol as Column<EntityID<Any>>) to entityId
+            }
+            val resultID = CompositeID {
+                idParts.forEach { (idCol, entityId) ->
+                    it[idCol] = entityId.value
+                }
+            }
+            EntityID(resultID, column.table) as T
+        } else {
+            getInternal(expression, checkNullability = false)
+        }
+    }
 
     @OptIn(InternalApi::class)
     private fun <T> getInternal(expression: Expression<T>, checkNullability: Boolean): T = lookUpCache.cached(expression) {
@@ -114,13 +144,13 @@ class ResultRow private constructor(
     @Suppress("UNCHECKED_CAST")
     private fun <T> rawToColumnValue(raw: T?, expression: Expression<T>): T {
         return when {
-            // It covers the case when nullable database columns imitates non-nullable column on table object
+            raw === NotInitializedValue -> error("$expression is not initialized yet")
+            expression is ExpressionWithColumnTypeAlias<T> -> rawToColumnValue(raw, expression.delegate)
+            expression is ExpressionAlias<T> -> rawToColumnValue(raw, expression.delegate)
+            // It covers the case when nullable database column imitates non-nullable column on table object
             expression is ExpressionWithColumnType<T> && expression.columnType is NonNullableColumnWithTransform<*, *> ->
                 (expression.columnType as NonNullableColumnWithTransform<Any, T>).valueFromDBOrNull(raw)
             raw == null -> null
-            raw == NotInitializedValue -> error("$expression is not initialized yet")
-            expression is ExpressionWithColumnTypeAlias<T> -> rawToColumnValue(raw, expression.delegate)
-            expression is ExpressionAlias<T> -> rawToColumnValue(raw, expression.delegate)
             expression is ExpressionWithColumnType<T> -> expression.columnType.valueFromDB(raw)
             expression is Op.OpBoolean -> BooleanColumnType.INSTANCE.valueFromDB(raw)
             else -> raw
@@ -130,7 +160,11 @@ class ResultRow private constructor(
     @Suppress("UNCHECKED_CAST")
     private fun <T> getRaw(expression: Expression<T>): T? {
         if (expression is CompositeColumn<T>) {
-            val rawParts = expression.getRealColumns().associateWith { getRaw(it) }
+            val rawParts = expression.getRealColumns().associateWith { partCol ->
+                val part = getRaw(partCol)
+                if (part === NotInitializedValue) error("$partCol is not initialized yet")
+                part
+            }
             return expression.restoreValueFromParts(rawParts)
         }
 
@@ -138,13 +172,7 @@ class ResultRow private constructor(
         return data[index] as T?
     }
 
-    /**
-     * Retrieves the index of a given expression in the [fieldIndex] map.
-     *
-     * @param expression expression for which to get the index
-     * @throws IllegalStateException if expression is not in record set
-     */
-    private fun <T> getExpressionIndex(expression: Expression<T>): Int {
+    private fun <T> getExpressionIndexOrNull(expression: Expression<T>): Int? {
         return fieldIndex[expression]
             ?: fieldIndex.keys.firstOrNull { exp ->
                 when (exp) {
@@ -153,8 +181,16 @@ class ResultRow private constructor(
                     else -> false
                 }
             }?.let { exp -> fieldIndex[exp] }
-            ?: error("$expression is not in record set")
     }
+
+    /**
+     * Retrieves the index of a given expression in the [fieldIndex] map.
+     *
+     * @param expression expression for which to get the index
+     * @throws IllegalStateException if expression is not in record set
+     */
+    private fun <T> getExpressionIndex(expression: Expression<T>): Int =
+        getExpressionIndexOrNull(expression) ?: error("$expression is not in record set")
 
     override fun toString(): String =
         fieldIndex.entries.joinToString { "${it.key}=${data[it.value]}" }
@@ -275,6 +311,8 @@ class ResultRow private constructor(
         companion object {
             // Sentinel distinguishing "slot not yet populated" from a legitimately cached null.
             private val UNCACHED = Any()
+            // Sentinel storing a legitimately cached null inside overflow (since MutableMap.get returns null for missing).
+            private val CACHED_NULL = Any()
         }
 
         // Primary cache: indexed by fieldIndex position.
@@ -315,26 +353,42 @@ class ResultRow private constructor(
             // column-type view of the same field index.
             val key = expression to colType
             val ovf = overflow ?: HashMap<Pair<Expression<*>, IColumnType<*>?>, Any?>().also { overflow = it }
-            @Suppress("UNCHECKED_CAST")
-            return ovf.getOrPut(key, initializer) as T
+            val existing = ovf[key]
+            if (existing != null) {
+                @Suppress("UNCHECKED_CAST")
+                return (if (existing === CACHED_NULL) null else existing) as T
+            }
+            val value = initializer()
+            ovf[key] = value ?: CACHED_NULL
+            return value
         }
 
         /**
-         * Invalidates the cached value for [expression].
+         * Invalidates the cached value for [expression] at [resolvedIndex].
          *
-         * This clears the primary slot for [expression]'s field index and removes the single overflow
-         * entry keyed by exactly `(expression, expression.columnType)`. It does **not** invalidate
-         * overflow entries belonging to *other* column-type views of the same field index. For example,
-         * after `set(entityIdCol, …)` the raw-id view cached under `(rawIdCol, IntegerColumnType)` is
-         * left untouched, so a subsequent `row[rawIdCol]` may return the pre-set value. This matches the
-         * pre-cache per-key invalidation semantics — it is a known limitation, not a regression.
+         * This clears the primary slot for [resolvedIndex] and removes the overflow entry for [expression]
+         * as well as any paired alias/delegate entry for that slot. It does **not** invalidate
+         * overflow entries belonging to *other* column-type views of the same field index.
          */
-        fun remove(expression: Expression<*>) {
-            val index = fieldIndex[expression]
-            if (index != null) {
-                cacheData[index] = UNCACHED
+        fun remove(expression: Expression<*>, resolvedIndex: Int? = fieldIndex[expression]) {
+            if (resolvedIndex != null) {
+                cacheData[resolvedIndex] = UNCACHED
             }
-            overflow?.remove(expression to (expression as? Column<*>)?.columnType)
+            val ovf = overflow ?: return
+            ovf.remove(expression to (expression as? Column<*>)?.columnType)
+            if (resolvedIndex != null) {
+                val canonicalKey = fieldIndex.entries.firstOrNull { it.value == resolvedIndex }?.key
+                if (canonicalKey != null) {
+                    ovf.remove(canonicalKey to (canonicalKey as? Column<*>)?.columnType)
+                }
+                if (expression is IExpressionAlias<*>) {
+                    val delegate = expression.delegate
+                    ovf.remove(delegate to (delegate as? Column<*>)?.columnType)
+                } else if (canonicalKey is IExpressionAlias<*>) {
+                    val delegate = canonicalKey.delegate
+                    ovf.remove(delegate to (delegate as? Column<*>)?.columnType)
+                }
+            }
         }
     }
 }

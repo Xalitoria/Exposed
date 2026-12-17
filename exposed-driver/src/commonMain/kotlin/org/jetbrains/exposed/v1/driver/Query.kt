@@ -11,17 +11,20 @@ import kotlinx.coroutines.flow.singleOrNull as flowSingleOrNull
 import kotlinx.coroutines.flow.toList as flowToList
 import kotlinx.coroutines.withContext
 import org.jetbrains.exposed.v1.core.AbstractQuery
+import org.jetbrains.exposed.v1.core.Column
 import org.jetbrains.exposed.v1.core.ColumnSet
 import org.jetbrains.exposed.v1.core.Expression
 import org.jetbrains.exposed.v1.core.ExpressionWithColumnType
 import org.jetbrains.exposed.v1.core.FieldSet
 import org.jetbrains.exposed.v1.core.IColumnType
+import org.jetbrains.exposed.v1.core.IExpressionAlias
 import org.jetbrains.exposed.v1.core.InternalApi
 import org.jetbrains.exposed.v1.core.Op
 import org.jetbrains.exposed.v1.core.QueryBuilder
 import org.jetbrains.exposed.v1.core.ResultRow
 import org.jetbrains.exposed.v1.core.Slice
 import org.jetbrains.exposed.v1.core.SortOrder
+import org.jetbrains.exposed.v1.core.alias
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.or
 import org.jetbrains.exposed.v1.core.statements.StatementContext
@@ -30,6 +33,8 @@ import org.jetbrains.exposed.v1.core.statements.api.RowApi
 import org.jetbrains.exposed.v1.core.targetTables
 import org.jetbrains.exposed.v1.core.transactions.withThreadLocalTransaction
 import org.jetbrains.exposed.v1.core.vendors.ForUpdateOption
+import org.jetbrains.exposed.v1.core.vendors.H2Dialect
+import org.jetbrains.exposed.v1.core.vendors.OracleDialect
 import org.jetbrains.exposed.v1.exceptions.ExposedSQLException
 import org.jetbrains.exposed.v1.exceptions.SqlException
 import org.jetbrains.exposed.v1.exceptions.UnsupportedByDialectException
@@ -123,7 +128,9 @@ open class Query(
         val ctx = StatementContext(this, argsList)
         tx.logAndNotifyBefore(ctx)
 
-        val mapping = buildExpressionColumnMapping(set.realFields)
+        val mapping = withThreadLocalTransaction(tx) {
+            buildExpressionColumnMapping(set.realFields)
+        }
         val conn = tx.connection()
         val stmt = try {
             conn.prepareStatement(sql, returnKeys = false)
@@ -156,29 +163,31 @@ open class Query(
             val elapsed = start.elapsedNow().inWholeMilliseconds
             tx.logAndNotifyAfter(listOf(ctx), stmt, elapsed)
 
+            var inEmit = false
             try {
-                // Keep collector.emit OUTSIDE SQL exception wrapping so AbortFlowException
-                // (from first/firstOrNull/empty/singleOrNull/take) and user exceptions propagate intact.
-                val mappedFlow = result.mapRows { row ->
-                    try {
+                result.use { res ->
+                    // Track inEmit so collector.emit exceptions (including AbortFlowException
+                    // from first/firstOrNull/empty/singleOrNull/take and user exceptions) propagate
+                    // intact, while streaming cursor fetch SqlExceptions are wrapped in ExposedSQLException.
+                    res.mapRows { row ->
                         withThreadLocalTransaction(tx) {
                             mapping.createResultRow(row)
                         }
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: ExposedSQLException) {
-                        throw e
-                    } catch (e: SqlException) {
-                        throw ExposedSQLException(e, listOf(ctx), tx)
+                    }.collect { resultRow ->
+                        if (resultRow != null) {
+                            inEmit = true
+                            collector.emit(resultRow)
+                            inEmit = false
+                        }
                     }
                 }
-                mappedFlow.collect { resultRow ->
-                    if (resultRow != null) {
-                        collector.emit(resultRow)
-                    }
-                }
-            } finally {
-                result.close()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: ExposedSQLException) {
+                throw e
+            } catch (e: SqlException) {
+                if (inEmit) throw e
+                throw ExposedSQLException(e, listOf(ctx), tx)
             }
         } finally {
             withContext(NonCancellable) {
@@ -191,13 +200,48 @@ open class Query(
     @OptIn(InternalApi::class)
     suspend fun count(): Long {
         val tx = currentCoroutineKmpTransaction()
-        val needsSubquery = distinct || distinctOn != null || groupedByColumns.isNotEmpty() || limit != null || offset > 0L
+        val needsSubquery = distinct || distinctOn != null || groupedByColumns.isNotEmpty() || having != null || limit != null || offset > 0L
         val countQuery = copy().apply {
             forUpdate = null
             if (!needsSubquery) {
                 count = true
-            } else if (limit == null && offset == 0L) {
-                (orderByExpressions as MutableList).clear()
+            } else {
+                if (limit == null && offset == 0L) {
+                    (orderByExpressions as MutableList).clear()
+                }
+                val realFields = set.realFields
+                val fieldKeys = realFields.map { expr ->
+                    when (expr) {
+                        is IExpressionAlias<*> -> expr.alias.trim('"', '`', '[', ']').lowercase()
+                        is Column<*> -> expr.name.trim('"', '`', '[', ']').lowercase()
+                        else -> null
+                    }
+                }
+                val seenCheck = HashSet<String>(realFields.size)
+                val needsAliasing = fieldKeys.any { key -> key == null || !seenCheck.add(key) }
+                if (needsAliasing) {
+                    val reserved = fieldKeys.filterNotNullTo(HashSet(realFields.size))
+                    val emitted = HashSet<String>(realFields.size)
+                    var suffix = 0
+                    fun nextUniqueAlias(): String {
+                        while (true) {
+                            val candidate = "_exposed_count_col_${suffix++}"
+                            if (reserved.add(candidate)) {
+                                emitted.add(candidate)
+                                return candidate
+                            }
+                        }
+                    }
+                    val uniqueFields = realFields.mapIndexed { idx, expr ->
+                        val key = fieldKeys[idx]
+                        when {
+                            key != null && emitted.add(key) -> expr
+                            expr is IExpressionAlias<*> -> expr.delegate.alias(nextUniqueAlias())
+                            else -> expr.alias(nextUniqueAlias())
+                        }
+                    }
+                    adjustSelect { uniqueFields }
+                }
             }
         }
 
@@ -205,7 +249,14 @@ open class Query(
             val qb = QueryBuilder(prepared = true)
             val innerSql = countQuery.prepareSQL(qb)
             val finalSql = if (needsSubquery) {
-                "SELECT COUNT(*) FROM ($innerSql) AS _exposed_count_subquery"
+                val dialect = tx.db.dialect
+                val omitAs = dialect is OracleDialect ||
+                    (dialect is H2Dialect && dialect.h2Mode == H2Dialect.H2CompatibilityMode.Oracle)
+                if (omitAs) {
+                    "SELECT COUNT(*) FROM ($innerSql) _exposed_count_subquery"
+                } else {
+                    "SELECT COUNT(*) FROM ($innerSql) AS _exposed_count_subquery"
+                }
             } else {
                 innerSql
             }
@@ -234,11 +285,9 @@ open class Query(
             val result = stmt.executeQuery()
             val elapsed = start.elapsedNow().inWholeMilliseconds
             tx.logAndNotifyAfter(listOf(ctx), stmt, elapsed)
-            try {
-                val rows = result.mapRows { row -> row.getObject(1, Long::class) ?: 0L }.flowToList()
+            result.use { res ->
+                val rows = res.mapRows { row -> row.getObject(1, Long::class) ?: 0L }.flowToList()
                 rows.firstOrNull() ?: 0L
-            } finally {
-                result.close()
             }
         } catch (e: CancellationException) {
             throw e

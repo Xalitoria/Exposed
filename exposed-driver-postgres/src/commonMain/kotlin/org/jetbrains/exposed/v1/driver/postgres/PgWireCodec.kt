@@ -419,11 +419,25 @@ internal object PgWireCodec {
     }
 }
 
+private val NON_VALUE_ENDING_KEYWORDS = setOf(
+    "SELECT", "DISTINCT", "ALL", "FROM", "WHERE", "AND", "OR", "NOT",
+    "IN", "IS", "AS", "ON", "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "OUTER", "CROSS", "LATERAL", "NATURAL",
+    "GROUP", "ORDER", "BY", "HAVING", "LIMIT", "OFFSET", "FETCH",
+    "UNION", "INTERSECT", "EXCEPT",
+    "INSERT", "INTO", "VALUES", "UPDATE", "SET", "DELETE", "RETURNING",
+    "CASE", "WHEN", "THEN", "ELSE",
+    "BETWEEN", "SYMMETRIC", "ASYMMETRIC", "LIKE", "ILIKE", "SIMILAR", "TO", "ESCAPE",
+    "ANY", "SOME", "EXISTS",
+    "WITH", "RECURSIVE", "USING", "DEFAULT", "DO",
+    "COLLATE", "RETURN", "PLACING", "LEADING", "TRAILING", "BOTH"
+)
+
 /**
  * Rewrites standard `?` SQL placeholders into PostgreSQL `$1, $2, ...` positional placeholders
  * while respecting single-quoted literals (including `E'...'` C-style escape strings),
  * double-quoted identifiers, PostgreSQL dollar-quoted strings, nested `/* /* ... */ */` block comments,
- * `--` line comments (LF and CR terminated), `??` escaped question marks, and JSONB `?|` / `?&` operators.
+ * `--` line comments (LF and CR terminated), `??` escaped question marks, and JSONB `?|` / `?&` operators
+ * in infix operator position.
  */
 internal fun rewriteQuestionMarksToDollarParams(sql: String): String {
     if ('?' !in sql) return sql
@@ -436,6 +450,7 @@ internal fun rewriteQuestionMarksToDollarParams(sql: String): String {
     var blockCommentDepth = 0
     var dollarTag: String? = null
     var justClosedDollarQuote = false
+    var prevCanEndValue = false
 
     fun isIdentChar(ch: Char): Boolean = ch.isLetterOrDigit() || ch == '_' || ch == '$'
     fun isDollarTagStart(ch: Char): Boolean = ch.isLetter() || ch == '_'
@@ -466,6 +481,7 @@ internal fun rewriteQuestionMarksToDollarParams(sql: String): String {
                     i += dollarTag.length
                     dollarTag = null
                     justClosedDollarQuote = true
+                    prevCanEndValue = true
                 } else {
                     sb.append(c)
                     i++
@@ -483,6 +499,7 @@ internal fun rewriteQuestionMarksToDollarParams(sql: String): String {
                     if (c == '\'') {
                         inSingleQuote = false
                         inEscapeString = false
+                        prevCanEndValue = true
                     }
                     i++
                 }
@@ -493,7 +510,10 @@ internal fun rewriteQuestionMarksToDollarParams(sql: String): String {
                     sb.append('"')
                     i += 2
                 } else {
-                    if (c == '"') inDoubleQuote = false
+                    if (c == '"') {
+                        inDoubleQuote = false
+                        prevCanEndValue = true
+                    }
                     i++
                 }
             }
@@ -553,24 +573,48 @@ internal fun rewriteQuestionMarksToDollarParams(sql: String): String {
                     }
                 }
                 sb.append(c)
+                prevCanEndValue = false
                 i++
             }
             c == '?' -> {
                 val next = if (i + 1 < sql.length) sql[i + 1] else '\u0000'
                 if (next == '?') {
                     sb.append('?')
+                    prevCanEndValue = false
                     i += 2
-                } else if (next == '|' || next == '&') {
-                    // PostgreSQL JSONB ?| and ?& operators (maximal munch)
+                } else if ((next == '|' || next == '&') && prevCanEndValue) {
+                    // PostgreSQL JSONB ?| and ?& operators when following a value-ending token
                     sb.append(c).append(next)
+                    prevCanEndValue = false
                     i += 2
                 } else {
                     sb.append('$').append(paramIdx++)
+                    prevCanEndValue = true
                     i++
                 }
             }
+            c.isWhitespace() -> {
+                sb.append(c)
+                i++
+            }
+            c.isLetterOrDigit() || c == '_' -> {
+                var end = i + 1
+                while (end < sql.length && isIdentChar(sql[end])) {
+                    end++
+                }
+                val word = sql.substring(i, end)
+                prevCanEndValue = if (c.isDigit()) true else word.uppercase() !in NON_VALUE_ENDING_KEYWORDS
+                sb.append(word)
+                i = end
+            }
+            c == ')' || c == ']' -> {
+                sb.append(c)
+                prevCanEndValue = true
+                i++
+            }
             else -> {
                 sb.append(c)
+                prevCanEndValue = false
                 i++
             }
         }
@@ -655,7 +699,7 @@ internal object PgTypeCodec {
         is Boolean -> if (value) "true" else "false"
         is ByteArray -> "\\x" + PgCrypto.toHex(value)
         is ExposedBlob -> "\\x" + PgCrypto.toHex(value.bytes)
-        is BigDecimal -> value.toPlainString()
+        is BigDecimal -> value.toString()
         is Uuid -> value.toString()
         is Instant -> value.toString()
         is OffsetDateTime -> value.toIsoString()
@@ -746,10 +790,10 @@ internal object PgTypeCodec {
             OID_NUMERIC -> if (isSpecialNumeric(text)) text else BigDecimal(text)
             OID_UUID -> Uuid.parse(text)
             OID_BYTEA -> decodeBytea(text)
-            OID_DATE -> if (isSpecialTemporal(text)) text else LocalDate.parse(text)
-            OID_TIME -> LocalTime.parse(text)
-            OID_TIMESTAMP -> if (isSpecialTemporal(text)) text else LocalDateTime.parse(text.replace(' ', 'T'))
-            OID_TIMESTAMPTZ -> if (isSpecialTemporal(text)) text else OffsetDateTime.parse(text)
+            OID_DATE -> if (isSpecialTemporal(text)) text else LocalDate.parse(normalizePgExtendedYear(text))
+            OID_TIME -> if (isPgMidnight24(text)) text else LocalTime.parse(text)
+            OID_TIMESTAMP -> if (isSpecialTemporal(text)) text else LocalDateTime.parse(normalizePgExtendedYear(text).replace(' ', 'T'))
+            OID_TIMESTAMPTZ -> if (isSpecialTemporal(text)) text else OffsetDateTime.parse(normalizePgExtendedYear(text))
             else -> text
         }
     }
@@ -778,6 +822,30 @@ internal object PgTypeCodec {
             text.equals("-infinity", ignoreCase = true) ||
             text.endsWith(" BC", ignoreCase = true)
 
+    private fun isPgMidnight24(text: String): Boolean {
+        if (!text.startsWith("24:00:00")) return false
+        if (text.length == 8) return true
+        return text[8] == '.' && text.length > 9 && (9 until text.length).all { text[it] == '0' }
+    }
+
+    private fun normalizePgExtendedYear(text: String): String {
+        var digits = 0
+        while (digits < text.length && text[digits] in '0'..'9') {
+            digits++
+        }
+        return if (digits > 4 && digits < text.length && text[digits] == '-') "+$text" else text
+    }
+
+    private fun isSignedIntToken(token: String): Boolean {
+        if (token.isEmpty()) return false
+        val start = if (token[0] == '-' || token[0] == '+') 1 else 0
+        if (start >= token.length) return false
+        for (i in start until token.length) {
+            if (token[i] !in '0'..'9') return false
+        }
+        return token.toIntOrNull() != null
+    }
+
     /**
      * Decodes PostgreSQL text-format array literals (`{1,2}`, `{"a,b",NULL,"NULL"}`, `{{1,2},{3,4}}`, `[1:2]={a,b}`).
      */
@@ -785,8 +853,31 @@ internal object PgTypeCodec {
         var pos = 0
         // Optional dimension prefix, e.g. [1:2][1:2]={...}
         if (pos < text.length && text[pos] == '[') {
-            val eqIdx = text.indexOf('=')
-            if (eqIdx > 0) pos = eqIdx + 1
+            var dimCount = 0
+            while (pos < text.length && text[pos] == '[') {
+                if (++dimCount > MAX_ARRAY_DEPTH) {
+                    throw PgProtocolException("PostgreSQL array dimension count exceeds maximum of $MAX_ARRAY_DEPTH")
+                }
+                val closeIdx = text.indexOf(']', pos + 1)
+                if (closeIdx < 0) {
+                    throw PgProtocolException("Malformed PostgreSQL array dimension header: missing ']' at index $pos")
+                }
+                val spec = text.substring(pos + 1, closeIdx)
+                val colonIdx = spec.indexOf(':')
+                if (colonIdx <= 0 || colonIdx >= spec.lastIndex || spec.indexOf(':', colonIdx + 1) >= 0) {
+                    throw PgProtocolException("Malformed PostgreSQL array dimension header '[$spec]'")
+                }
+                val lower = spec.substring(0, colonIdx)
+                val upper = spec.substring(colonIdx + 1)
+                if (!isSignedIntToken(lower) || !isSignedIntToken(upper)) {
+                    throw PgProtocolException("Malformed PostgreSQL array dimension bounds '[$spec]'")
+                }
+                pos = closeIdx + 1
+            }
+            if (pos >= text.length || text[pos] != '=') {
+                throw PgProtocolException("Malformed PostgreSQL array dimension header: expected '=' at index $pos")
+            }
+            pos++ // skip '='
         }
         if (pos >= text.length || text[pos] != '{') {
             throw PgProtocolException("Malformed PostgreSQL array literal: expected '{' at index $pos")
@@ -832,9 +923,16 @@ internal object PgTypeCodec {
                     else -> {
                         val start = pos
                         while (pos < text.length && text[pos] != ',' && text[pos] != '}') {
+                            val ch = text[pos]
+                            if (ch == '{' || ch == '"' || ch == '\\') {
+                                throw PgProtocolException("Unexpected '$ch' in unquoted PostgreSQL array element at index $pos")
+                            }
                             pos++
                         }
                         val token = text.substring(start, pos)
+                        if (token.isEmpty()) {
+                            throw PgProtocolException("Empty unquoted element in PostgreSQL array literal at index $start")
+                        }
                         if (token.equals("NULL", ignoreCase = true)) {
                             items.add(null)
                         } else {
@@ -922,6 +1020,8 @@ internal object PgTypeCodec {
     fun parseAffectedRows(commandTag: String): Int {
         // Examples: "INSERT 0 1", "UPDATE 3", "DELETE 2", "SELECT 5"
         val lastToken = commandTag.trim().substringAfterLast(' ', "")
-        return lastToken.toIntOrNull() ?: 0
+        if (lastToken.isEmpty() || !lastToken.all { it in '0'..'9' }) return 0
+        val parsed = lastToken.toLongOrNull() ?: return Int.MAX_VALUE
+        return parsed.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
     }
 }

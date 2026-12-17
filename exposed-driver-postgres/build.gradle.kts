@@ -8,7 +8,7 @@ kotlin {
         commonMain.dependencies {
             api(project(":exposed-core"))
             api(project(":exposed-driver"))
-            api(libs.kotlinx.io.core)
+            implementation(libs.kotlinx.io.core)
         }
         nativeMain.dependencies {
             implementation(libs.ktor.network)

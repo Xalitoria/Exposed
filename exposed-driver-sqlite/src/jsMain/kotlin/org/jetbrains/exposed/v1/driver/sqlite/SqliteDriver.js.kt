@@ -34,7 +34,10 @@ private val nodeSqliteModule: dynamic by lazy {
         })()
         """
     )
-    mod ?: error("Node.js built-in 'node:sqlite' module is not available in this JS runtime (requires Node.js >= 22.5).")
+    mod ?: error(
+        "Node.js built-in 'node:sqlite' module is not available in this JS runtime " +
+            "(requires Node.js >= 22.16 / >= 24.0)."
+    )
 }
 
 private fun openNodeSqliteDb(path: String): dynamic {
@@ -66,7 +69,7 @@ private fun jsBigIntToLong(value: dynamic): Long {
     return if (isSafe) {
         (js("Number(value)") as Double).toLong()
     } else {
-        (value.toString() as String).toLong()
+        value.toString().toLong()
     }
 }
 
@@ -76,7 +79,7 @@ private fun jsNumericToLong(value: dynamic): Long {
     return when (t) {
         "bigint" -> jsBigIntToLong(value)
         "number" -> (value as Number).toLong()
-        else -> (value.toString() as String).toLong()
+        else -> value.toString().toLong()
     }
 }
 
@@ -125,6 +128,7 @@ actual class SqliteDriver actual constructor(
     private val mutex = Mutex()
     private var sharedDb: dynamic = null
     private val closed = AtomicBoolean(false)
+    private val sharedTainted = AtomicBoolean(false)
 
     actual override val url: String = "sqlite:${config.path}"
     actual override val vendor: String = "sqlite"
@@ -157,24 +161,60 @@ actual class SqliteDriver actual constructor(
         }
     }
 
+    private fun closeSharedLocked() {
+        val db = sharedDb
+        sharedDb = null
+        if (db != null) {
+            runCatching { db.close() }
+        }
+    }
+
+    private fun releaseSharedHandle(tainted: Boolean) {
+        if (tainted) sharedTainted.store(true)
+        try {
+            if (closed.load() || sharedTainted.load()) {
+                closeSharedLocked()
+            }
+        } finally {
+            mutex.unlock()
+        }
+        // Re-check against a concurrent close() whose tryLock() raced right before unlock().
+        if ((closed.load() || sharedTainted.load()) && mutex.tryLock()) {
+            try {
+                if (closed.load() || sharedTainted.load()) {
+                    closeSharedLocked()
+                }
+            } finally {
+                mutex.unlock()
+            }
+        }
+    }
+
     actual override suspend fun openConnection(): SqlConnection {
         check(!closed.load()) { "SqliteDriver is closed" }
         return if (isMemory) {
+            check(!sharedTainted.load()) { "Shared SQLite in-memory connection is tainted and cannot be reused" }
             mutex.lock()
+            var handedOff = false
             try {
                 check(!closed.load()) { "SqliteDriver is closed" }
+                check(!sharedTainted.load()) { "Shared SQLite in-memory connection is tainted and cannot be reused" }
                 if (sharedDb == null) {
                     sharedDb = createNodeDb()
                 }
-                JsSqliteConnection(
+                check(!closed.load()) { "SqliteDriver is closed" }
+                val wrapped = JsSqliteConnection(
                     db = sharedDb,
                     isMemory = true,
                     ownedByDriver = true,
-                    unlockOnRelease = { mutex.unlock() }
+                    onReleaseShared = { tainted -> releaseSharedHandle(tainted) }
                 )
-            } catch (t: Throwable) {
-                mutex.unlock()
-                throw t
+                handedOff = true
+                wrapped
+            } finally {
+                if (!handedOff) {
+                    releaseSharedHandle(tainted = false)
+                }
             }
         } else {
             val db = createNodeDb()
@@ -186,7 +226,7 @@ actual class SqliteDriver actual constructor(
                 db = db,
                 isMemory = false,
                 ownedByDriver = false,
-                unlockOnRelease = null
+                onReleaseShared = null
             )
         }
     }
@@ -204,13 +244,13 @@ actual class SqliteDriver actual constructor(
     }
 
     actual override suspend fun close() {
+        if (!closed.compareAndSet(false, true)) return
         withContext(NonCancellable) {
-            mutex.withLock {
-                if (!closed.compareAndSet(false, true)) return@withLock
-                val db = sharedDb
-                sharedDb = null
-                if (db != null) {
-                    runCatching { db.close() }
+            if (mutex.tryLock()) {
+                try {
+                    closeSharedLocked()
+                } finally {
+                    mutex.unlock()
                 }
             }
         }
@@ -235,7 +275,7 @@ private class JsSqliteConnection(
     private val db: dynamic,
     private val isMemory: Boolean,
     val ownedByDriver: Boolean,
-    private val unlockOnRelease: (() -> Unit)?
+    private val onReleaseShared: (suspend (Boolean) -> Unit)?
 ) : SqlConnection {
 
     private val connMutex = Mutex()
@@ -247,11 +287,61 @@ private class JsSqliteConnection(
 
     override val isClosed: Boolean get() = closedFlag.load()
     override val isInTransaction: Boolean get() = !closedFlag.load() && inTxFlag.load()
-    override suspend fun isValid(): Boolean = !closedFlag.load() && !inTxFlag.load() && !taintedFlag.load()
 
-    private fun resetReadOnly(handle: dynamic) {
-        if (readOnlyFlag.exchange(false)) {
-            if (runCatching { handle.exec("PRAGMA query_only = OFF") }.isFailure) {
+    private fun readIsTransactionOrNull(handle: dynamic): Boolean? = try {
+        val prop: dynamic = handle.isTransaction
+        if (js("typeof prop === 'boolean'") as Boolean) prop as Boolean else null
+    } catch (_: Throwable) {
+        null
+    }
+
+    private fun checkIsInTransaction(handle: dynamic): Boolean {
+        readIsTransactionOrNull(handle)?.let { return it }
+        return try {
+            handle.exec("BEGIN")
+            try {
+                handle.exec("ROLLBACK")
+            } catch (rb: Throwable) {
+                if (!isNoActiveTransactionError(rb.message)) {
+                    taintedFlag.store(true)
+                    return true
+                }
+            }
+            false
+        } catch (t: Throwable) {
+            if (isAlreadyInTransactionError(t.message)) {
+                true
+            } else {
+                taintedFlag.store(true)
+                true
+            }
+        }
+    }
+
+    private fun isQueryOnly(handle: dynamic): Boolean = try {
+        val stmt = handle.prepare("PRAGMA query_only")
+        val row = stmt.get()
+        jsNumericToLong(row?.query_only) != 0L
+    } catch (_: Throwable) {
+        true
+    }
+
+    override suspend fun isValid(): Boolean {
+        if (closedFlag.load() || inTxFlag.load() || taintedFlag.load()) return false
+        return connMutex.withLock {
+            if (closedFlag.load() || inTxFlag.load() || taintedFlag.load()) return@withLock false
+            val inTx = checkIsInTransaction(db)
+            inTxFlag.store(inTx)
+            if (inTx || taintedFlag.load()) return@withLock false
+            !isQueryOnly(db)
+        }
+    }
+
+    private fun resetReadOnly(handle: dynamic, forceCheck: Boolean = false) {
+        if (readOnlyFlag.exchange(false) || (forceCheck && isQueryOnly(handle))) {
+            val ok = runCatching { handle.exec("PRAGMA query_only = OFF") }.isSuccess &&
+                !isQueryOnly(handle)
+            if (!ok) {
                 taintedFlag.store(true)
             }
         }
@@ -271,10 +361,12 @@ private class JsSqliteConnection(
             throw e
         } catch (t: Throwable) {
             throw wrapJsSqliteError(t)
+        } finally {
+            readIsTransactionOrNull(db)?.let { inTxFlag.store(it) }
         }
     }
 
-    private fun totalChanges(handle: dynamic): Long {
+    internal fun totalChanges(handle: dynamic): Long {
         val stmt = handle.prepare("SELECT total_changes() AS c")
         val row = stmt.get()
         return jsNumericToLong(row?.c)
@@ -282,13 +374,23 @@ private class JsSqliteConnection(
 
     override suspend fun prepareStatement(sql: String, returnKeys: Boolean): SqlPreparedStatement {
         check(!closedFlag.load()) { "SQLite connection is closed" }
+        rejectNulSql(sql)
         return JsSqlitePreparedStatement(this, sql, returnKeys)
     }
 
-    override suspend fun execute(sql: String): Int = withDb { handle ->
-        val before = totalChanges(handle)
-        handle.exec(sql)
-        (totalChanges(handle) - before).toInt().coerceAtLeast(0)
+    override suspend fun execute(sql: String): Int {
+        rejectNulSql(sql)
+        return withDb { handle ->
+            val before = totalChanges(handle)
+            try {
+                handle.exec(sql)
+            } finally {
+                if (readIsTransactionOrNull(handle) == null && mayAlterSqliteTransaction(sql)) {
+                    inTxFlag.store(checkIsInTransaction(handle))
+                }
+            }
+            (totalChanges(handle) - before).toInt().coerceAtLeast(0)
+        }
     }
 
     override suspend fun beginTransaction(isolation: IsolationLevel, readOnly: Boolean) {
@@ -388,14 +490,26 @@ private class JsSqliteConnection(
     suspend fun releaseShared() {
         withContext(NonCancellable) {
             if (!releasedFlag.compareAndSet(false, true)) return@withContext
-            connMutex.withLock {
-                closedFlag.store(true)
-                if (inTxFlag.exchange(false)) {
-                    runCatching { db.exec("ROLLBACK") }
+            try {
+                connMutex.withLock {
+                    closedFlag.store(true)
+                    val wasInTx = inTxFlag.exchange(false)
+                    if (wasInTx || checkIsInTransaction(db)) {
+                        val rb = runCatching { db.exec("ROLLBACK") }
+                        if (rb.isFailure && !isNoActiveTransactionError(rb.exceptionOrNull()?.message)) {
+                            taintedFlag.store(true)
+                        } else if (!taintedFlag.load() && checkIsInTransaction(db)) {
+                            taintedFlag.store(true)
+                        }
+                    }
+                    resetReadOnly(db, forceCheck = true)
                 }
-                resetReadOnly(db)
+            } catch (t: Throwable) {
+                taintedFlag.store(true)
+                throw t
+            } finally {
+                onReleaseShared?.invoke(taintedFlag.load())
             }
-            unlockOnRelease?.invoke()
         }
     }
 
@@ -470,6 +584,7 @@ private class JsSqlitePreparedStatement(
         return conn.withDb { db ->
             val stmt = db.prepare(sql)
             // Return rows as positional arrays so JOINs with duplicate column names (e.g. `id`) never overwrite earlier columns.
+            // Requires Node.js >= 22.16 / >= 24.0 for setReturnArrays(true) and columns().
             stmt.setReturnArrays(true)
             val colsDyn = stmt.columns()
             val colCount = colsDyn.length as Int
@@ -495,8 +610,10 @@ private class JsSqlitePreparedStatement(
         return conn.withDb { db ->
             val stmt = db.prepare(sql)
             val jsArgs = orderedJsParams(paramsSnapshot)
+            val beforeTotal = conn.totalChanges(db)
             val info = stmt.run.apply(stmt, jsArgs)
-            val changes = jsNumericToLong(info.changes).toInt()
+            val rawChanges = jsNumericToLong(info.changes).toInt().coerceAtLeast(0)
+            val changes = if (rawChanges > 0 && conn.totalChanges(db) == beforeTotal) 0 else rawChanges
             if (captureKey && changes > 0) {
                 lastInsertedIds.add(jsNumericToLong(info.lastInsertRowid))
             }
@@ -523,8 +640,10 @@ private class JsSqlitePreparedStatement(
             val counts = IntArray(items.size)
             for (i in items.indices) {
                 val jsArgs = orderedJsParams(items[i])
+                val beforeTotal = conn.totalChanges(db)
                 val info = stmt.run.apply(stmt, jsArgs)
-                val changes = jsNumericToLong(info.changes).toInt()
+                val rawChanges = jsNumericToLong(info.changes).toInt().coerceAtLeast(0)
+                val changes = if (rawChanges > 0 && conn.totalChanges(db) == beforeTotal) 0 else rawChanges
                 counts[i] = changes
                 if (captureKey && changes > 0) {
                     lastInsertedIds.add(jsNumericToLong(info.lastInsertRowid))

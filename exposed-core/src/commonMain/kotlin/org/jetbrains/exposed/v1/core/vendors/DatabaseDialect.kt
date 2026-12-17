@@ -96,7 +96,7 @@ interface DatabaseDialect {
     /** Returns `true` if the dialect supports `SELECT FOR UPDATE` statements, `false` otherwise. */
     @Deprecated(
         "The parameter was moved to ExposedDatabaseMetadata.",
-        ReplaceWith("TransactionManager.current().db.supportsSelectForUpdate")
+        ReplaceWith("currentTransaction().db.supportsSelectForUpdate")
     )
     val supportsSelectForUpdate: Boolean get() = false
 
@@ -131,7 +131,7 @@ interface DatabaseDialect {
     /** Returns the SQL statement that creates a database with the specified [name]. */
     fun createDatabase(name: String): String {
         @OptIn(InternalApi::class)
-        return "CREATE DATABASE IF NOT EXISTS ${currentTransaction().db.identifierManager.quoteIfNecessary(name.inProperCase())}"
+        return "CREATE DATABASE IF NOT EXISTS ${currentTransaction().db.identifierManager.quoteSingleIdentifier(name.inProperCase())}"
     }
 
     /** Returns the SQL query that retrieves a set of existing databases. */
@@ -140,7 +140,7 @@ interface DatabaseDialect {
     /** Returns the SQL statement that drops the database with the specified [name]. */
     fun dropDatabase(name: String): String {
         @OptIn(InternalApi::class)
-        return "DROP DATABASE IF EXISTS ${currentTransaction().db.identifierManager.quoteIfNecessary(name.inProperCase())}"
+        return "DROP DATABASE IF EXISTS ${currentTransaction().db.identifierManager.quoteSingleIdentifier(name.inProperCase())}"
     }
 
     /** Returns the SQL statement that sets the current schema to the specified [schema]. */
@@ -151,7 +151,7 @@ interface DatabaseDialect {
         append("CREATE SCHEMA IF NOT EXISTS ")
         append(schema.identifier)
         @OptIn(InternalApi::class)
-        appendIfNotNull(" AUTHORIZATION", schema.authorization?.let { currentTransaction().db.identifierManager.quoteIfNecessary(it) })
+        appendIfNotNull(" AUTHORIZATION", schema.authorization?.let { currentTransaction().db.identifierManager.quoteSingleIdentifier(it) })
     }
 
     /** Returns the SQL statement that drops the specified [schema], as well as all its objects if [cascade] is `true`. */
@@ -165,7 +165,7 @@ interface DatabaseDialect {
 
     /** Returns whether the [columnMetadataSqlType] type and the [columnType] are equivalent.
      *
-     * [columnMetadataJdbcType], the value of which comes from [SqlTypes], is taken into consideration if needed by a specific database.
+     * [columnMetadataJdbcType], the SQL type code from [SqlTypes], is taken into consideration if needed by a specific database.
      * @see [H2Dialect.areEquivalentColumnTypes]
      */
     @Deprecated(
@@ -187,7 +187,7 @@ private val explicitDialect = org.jetbrains.exposed.v1.core.internal.platform.Pl
 @InternalApi
 fun <T> withDialect(dialect: DatabaseDialect, body: () -> T): T {
     val previous = explicitDialect.get()
-    if (previous === dialect || (previous == null && currentTransactionOrNull()?.db?.dialect === dialect)) {
+    if (previous === dialect) {
         return body()
     }
     return try {

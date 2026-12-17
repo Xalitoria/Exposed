@@ -6,9 +6,6 @@ on:
   pull_request:
     branches:
       - kmp
-      - main
-      - develop/*
-      - release/*
     types:
       - opened
       - edited
@@ -23,15 +20,19 @@ jobs:
 
     steps:
       - name: Validate PR title
+        shell: bash
         env:
           PR_TITLE: ${{ github.event.pull_request.title }}
         run: |
-          PR_TITLE_REGEX='^(build|chore|ci|deprecate|docs|feat|fix|perf|refactor|revert|style|test)(!)?(\([^\)]*\))?:\s?(EXPOSED-[0-9]+\s?)?.+$'
+          set -euo pipefail
 
-          if [[ ! "$PR_TITLE" =~ $PR_TITLE_REGEX ]]; then
+          PR_TITLE_REGEX='^(build|chore|ci|deprecate|docs|feat|fix|perf|refactor|revert|style|test)(\([^()[:space:]]+\))?!?:[[:space:]]+(EXPOSED-[0-9]+[[:space:]]+)?[^[:space:]].*$'
+          BARE_ISSUE_REGEX='^[^:]+:[[:space:]]+EXPOSED-[0-9]+:?[[:space:]]*$'
+
+          if [[ ! "$PR_TITLE" =~ $PR_TITLE_REGEX || "$PR_TITLE" =~ $BARE_ISSUE_REGEX ]]; then
             echo "The PR title does not follow the Conventional Commits specification."
             echo "PR Title -> $PR_TITLE"
-            echo "Valid PR title format: <type>(<optional scope>): <subject>"
+            echo "Valid PR title format: <type>(<optional scope>)[!]: <subject>"
             exit 1
           else
             echo "The PR title follows the Conventional Commits specification."

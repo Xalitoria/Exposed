@@ -13,10 +13,13 @@ import kotlin.concurrent.atomics.AtomicReference
  * Configuration options for [SqliteDriver].
  *
  * @property path File path, `":memory:"` for an in-memory SQLite database, or (only when
- *   [allowUri] is `true`) an SQLite `file:` URI (e.g., `"file::memory:?cache=shared"`). Must be
- *   non-blank, must not contain NUL (`'\u0000'`), and must not start with `":resource:"`.
+ *   [allowUri] is `true`) an SQLite `file:` URI or query-parameterized path (e.g.,
+ *   `"file::memory:?cache=shared"`). Must be non-blank, must not contain NUL (`'\u0000'`), must
+ *   not start with `":resource:"` (after trimming), and must not contain `'?'` when [allowUri] is
+ *   `false`.
  * @property busyTimeoutMs Non-negative busy timeout in milliseconds applied via
- *   `PRAGMA busy_timeout` (when `> 0`) when SQLite encounters a locked database.
+ *   `PRAGMA busy_timeout` (including `0` on JVM to override `xerial:sqlite-jdbc`'s 3000ms default)
+ *   when SQLite encounters a locked database.
  * @property foreignKeys Whether to execute `PRAGMA foreign_keys = ON` (or `OFF` when `false`) on
  *   connection initialization.
  * @property walMode Whether to enable Write-Ahead Logging (`PRAGMA journal_mode = WAL`) for
@@ -48,13 +51,17 @@ data class SqliteDriverConfig(
     val allowUri: Boolean = false
 ) {
     init {
-        require(path.isNotBlank()) { "SQLite database path must not be blank" }
+        val trimmed = path.trim()
+        require(trimmed.isNotEmpty()) { "SQLite database path must not be blank" }
         require('\u0000' !in path) { "SQLite database path must not contain NUL characters" }
-        require(!path.startsWith(":resource:", ignoreCase = true)) {
+        require(!trimmed.startsWith(":resource:", ignoreCase = true)) {
             "SQLite ':resource:' paths are not permitted"
         }
-        require(allowUri || !path.startsWith("file:", ignoreCase = true)) {
+        require(allowUri || !trimmed.startsWith("file:", ignoreCase = true)) {
             "SQLite URI paths ('file:...') require allowUri = true"
+        }
+        require(allowUri || '?' !in path) {
+            "SQLite URI query parameters ('?...') require allowUri = true"
         }
         require(busyTimeoutMs >= 0) { "busyTimeoutMs must be non-negative: $busyTimeoutMs" }
     }
@@ -156,7 +163,8 @@ object SqliteHostRegistry {
  * - **Native (Linux, macOS, iOS, Windows)**: Direct C-interop to `libsqlite3`.
  * - **JVM**: Delegates to `org.xerial:sqlite-jdbc` (dispatched onto [SqliteDriverConfig.ioDispatcher]
  *   or `Dispatchers.IO`).
- * - **JS (Node.js)**: Built-in `node:sqlite` (`DatabaseSync`, requires Node.js >= 22.5).
+ * - **JS (Node.js)**: Built-in `node:sqlite` (`DatabaseSync`, requires Node.js >= 22.16 / >= 24.0
+ *   for `setReturnArrays(true)` and `columns()`).
  * - **WasmJS / WasmWasi**: Pluggable [SqliteHostBridge] via [SqliteDriverConfig.bridge] or
  *   [SqliteHostRegistry.bridge].
  *
@@ -219,23 +227,88 @@ internal fun requireValidSqliteParamIndex(index: Int) {
     }
 }
 
+internal fun rejectNulSql(sql: String) {
+    require('\u0000' !in sql) { "SQL string must not contain NUL characters" }
+}
+
+internal fun mayAlterSqliteTransaction(sql: String): Boolean {
+    val upper = sql.uppercase()
+    return "BEGIN" in upper || "COMMIT" in upper || "END" in upper ||
+        "ROLLBACK" in upper || "SAVEPOINT" in upper || "RELEASE" in upper
+}
+
+internal fun isNoActiveTransactionError(message: String?): Boolean {
+    val msg = message?.lowercase() ?: return false
+    return "no transaction is active" in msg || "cannot rollback - no transaction" in msg
+}
+
+internal fun isAlreadyInTransactionError(message: String?): Boolean {
+    val msg = message?.lowercase() ?: return false
+    return "cannot start a transaction within a transaction" in msg
+}
+
+internal fun percentDecodeSqliteUri(input: String): String {
+    if ('%' !in input) return input
+    val out = StringBuilder(input.length)
+    var bytes: ByteArray? = null
+    var i = 0
+    val len = input.length
+    while (i < len) {
+        if (input[i] == '%' && i + 2 < len) {
+            val hi = hexDigitValue(input[i + 1])
+            val lo = hexDigitValue(input[i + 2])
+            if (hi >= 0 && lo >= 0) {
+                val buf = bytes ?: ByteArray(len - i).also { bytes = it }
+                var count = 0
+                while (i + 2 < len && input[i] == '%') {
+                    val h = hexDigitValue(input[i + 1])
+                    val l = hexDigitValue(input[i + 2])
+                    if (h < 0 || l < 0) break
+                    buf[count++] = ((h shl 4) or l).toByte()
+                    i += 3
+                }
+                out.append(buf.decodeToString(0, count))
+                continue
+            }
+        }
+        out.append(input[i])
+        i++
+    }
+    return out.toString()
+}
+
+private fun hexDigitValue(c: Char): Int = when (c) {
+    in '0'..'9' -> c - '0'
+    in 'a'..'f' -> c - 'a' + 10
+    in 'A'..'F' -> c - 'A' + 10
+    else -> -1
+}
+
 internal fun isSqliteMemoryPath(path: String): Boolean {
-    if (path == ":memory:") return true
-    if (!path.startsWith("file:", ignoreCase = true)) return false
-    val afterScheme = path.substring(5)
-    if (afterScheme.startsWith(":memory:")) {
-        val next = afterScheme.getOrNull(8)
+    if (path.startsWith(":memory:")) {
+        val next = path.getOrNull(8)
         if (next == null || next == '?' || next == '#') return true
     }
+    if (!path.startsWith("file:", ignoreCase = true)) return false
+    val afterScheme = path.substring(5)
     val queryStart = afterScheme.indexOf('?')
-    if (queryStart < 0) return false
-    val queryEnd = afterScheme.indexOf('#', queryStart + 1).let { if (it < 0) afterScheme.length else it }
+    val fragStart = afterScheme.indexOf('#')
+    val pathEnd = when {
+        queryStart >= 0 && fragStart >= 0 -> minOf(queryStart, fragStart)
+        queryStart >= 0 -> queryStart
+        fragStart >= 0 -> fragStart
+        else -> afterScheme.length
+    }
+    val rawTarget = afterScheme.substring(0, pathEnd)
+    if (rawTarget == ":memory:" || percentDecodeSqliteUri(rawTarget) == ":memory:") return true
+    if (queryStart < 0 || (fragStart in 0 until queryStart)) return false
+    val queryEnd = if (fragStart > queryStart) fragStart else afterScheme.length
     val query = afterScheme.substring(queryStart + 1, queryEnd)
     return query.split('&').any { param ->
         val eq = param.indexOf('=')
         eq > 0 &&
-            param.substring(0, eq).equals("mode", ignoreCase = true) &&
-            param.substring(eq + 1).equals("memory", ignoreCase = true)
+            percentDecodeSqliteUri(param.substring(0, eq)).equals("mode", ignoreCase = true) &&
+            percentDecodeSqliteUri(param.substring(eq + 1)).equals("memory", ignoreCase = true)
     }
 }
 
@@ -350,7 +423,51 @@ private fun StringBuilder.appendJsonString(text: String) {
 }
 
 internal fun isSqliteInsertStatement(sql: String): Boolean {
-    var i = 0
+    val len = sql.length
+    var i = skipSqliteTrivia(sql, 0)
+    if (i >= len) return false
+    val first = readSqliteWord(sql, i) ?: return false
+    if (first.equals("INSERT", ignoreCase = true) || first.equals("REPLACE", ignoreCase = true)) {
+        return true
+    }
+    if (!first.equals("WITH", ignoreCase = true)) return false
+
+    i += first.length
+    var parenDepth = 0
+    while (i < len) {
+        i = skipSqliteTrivia(sql, i)
+        if (i >= len) break
+        when (val c = sql[i]) {
+            '(' -> {
+                parenDepth++
+                i++
+            }
+            ')' -> {
+                if (parenDepth > 0) parenDepth--
+                i++
+            }
+            '\'' -> i = skipQuotedSegment(sql, i, '\'')
+            '"' -> i = skipQuotedSegment(sql, i, '"')
+            '`' -> i = skipQuotedSegment(sql, i, '`')
+            '[' -> i = skipQuotedSegment(sql, i, ']')
+            else -> if (c.isLetter() || c == '_') {
+                val word = readSqliteWord(sql, i)!!
+                if (parenDepth == 0) {
+                    val upper = word.uppercase()
+                    if (upper == "INSERT" || upper == "REPLACE") return true
+                    if (upper == "SELECT" || upper == "UPDATE" || upper == "DELETE" || upper == "VALUES") return false
+                }
+                i += word.length
+            } else {
+                i++
+            }
+        }
+    }
+    return false
+}
+
+private fun skipSqliteTrivia(sql: String, start: Int): Int {
+    var i = start
     val len = sql.length
     while (i < len) {
         val c = sql[i]
@@ -367,16 +484,32 @@ internal fun isSqliteInsertStatement(sql: String): Boolean {
             else -> break
         }
     }
-    if (i >= len) return false
-    return matchesKeywordAt(sql, i, "INSERT") || matchesKeywordAt(sql, i, "REPLACE")
+    return i
 }
 
-private fun matchesKeywordAt(sql: String, start: Int, keyword: String): Boolean {
-    if (!sql.regionMatches(start, keyword, 0, keyword.length, ignoreCase = true)) return false
-    val after = start + keyword.length
-    if (after >= sql.length) return true
-    val next = sql[after]
-    return !next.isLetterOrDigit() && next != '_'
+private fun skipQuotedSegment(sql: String, start: Int, closeChar: Char): Int {
+    var i = start + 1
+    val len = sql.length
+    while (i < len) {
+        if (sql[i] == closeChar) {
+            if (i + 1 < len && sql[i + 1] == closeChar) {
+                i += 2
+            } else {
+                return i + 1
+            }
+        } else {
+            i++
+        }
+    }
+    return len
+}
+
+private fun readSqliteWord(sql: String, start: Int): String? {
+    val len = sql.length
+    if (start >= len || !(sql[start].isLetter() || sql[start] == '_')) return null
+    var i = start + 1
+    while (i < len && (sql[i].isLetterOrDigit() || sql[i] == '_')) i++
+    return sql.substring(start, i)
 }
 
 internal fun normalizeSqliteParam(value: Any?): Any? = when (value) {

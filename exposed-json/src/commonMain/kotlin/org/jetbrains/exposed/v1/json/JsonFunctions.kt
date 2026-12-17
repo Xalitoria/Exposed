@@ -1,3 +1,8 @@
+// INVISIBLE_REFERENCE is required solely for kotlin.internal.LowPriorityInOverloadResolution on the 1-type-arg
+// castToJson<T>() overload below so 0-type-arg castToJson() stays unambiguous when an expected nullable return type
+// is present, preserving the receiver's existing serializer.
+// Kotlin 2.5 migration note: if Kotlin 2.5 disallows suppressing INVISIBLE_REFERENCE, replace this annotation (e.g.,
+// by renaming the 1-type-arg overload or adopting a supported public overload-resolution mechanism).
 @file:Suppress("INVISIBLE_REFERENCE", "MatchingDeclarationName")
 
 package org.jetbrains.exposed.v1.json
@@ -102,22 +107,27 @@ inline fun <reified T : Any> ExpressionWithColumnType<*>.extract(
  * Specifies a casting of the calling expression's data type to the non-binary JSON data type. This is useful when it may be
  * necessary to cast a JSONB column or expression to JSON, but some dialects also support casting text types as well.
  *
+ * @param jsonConfig Optional [Json] configuration used to encode and decode [T]. When `null` (the default) and the
+ * receiver is already backed by a [JsonColumnType], its existing serializer and deserializer are reused; when non-null
+ * (or when the receiver is not a [JsonColumnType]), a fresh [JsonColumnType] is built using [jsonConfig] (defaulting
+ * to [Json]) and `serializer<T>()`.
  * @return An expression with a non-binary [JsonColumnType] preserving the nullability of the receiver.
  * @see org.jetbrains.exposed.v1.core.castTo
  */
 @JvmName("castToJsonReceiverType")
 inline fun <reified T : Any, E : T?> ExpressionWithColumnType<E>.castToJson(
-    jsonConfig: Json = Json
+    jsonConfig: Json? = null
 ): CastToJson<E> {
     @Suppress("UNCHECKED_CAST")
-    val existing = this.columnType as? JsonColumnType<T>
+    val existing = if (jsonConfig == null) this.columnType as? JsonColumnType<T> else null
     val nonBinaryType = if (existing != null) {
         JsonColumnType(existing.serialize, existing.deserialize)
     } else {
+        val effectiveJson = jsonConfig ?: Json
         val kSerializer = serializer<T>()
         JsonColumnType(
-            { jsonConfig.encodeToString(kSerializer, it) },
-            { jsonConfig.decodeFromString(kSerializer, it) }
+            { effectiveJson.encodeToString(kSerializer, it) },
+            { effectiveJson.decodeFromString(kSerializer, it) }
         )
     }
     nonBinaryType.nullable = this.columnType.nullable
@@ -128,8 +138,10 @@ inline fun <reified T : Any, E : T?> ExpressionWithColumnType<E>.castToJson(
 /**
  * Specifies a casting of the calling expression's data type to the non-binary JSON data type for a target type [T].
  *
- * Always constructs a fresh serializer for [T] via [serializer] rather than reusing the receiver's erased
- * serializer. Returns a nullable [CastToJson] because the star-projected receiver may be nullable, while
+ * **Note:** Always constructs a fresh [JsonColumnType] using `serializer<T>()` and [jsonConfig], dropping any custom
+ * serializer or deserializer previously attached to the receiver column (even when [T] matches the receiver's element
+ * type). Omit the explicit type argument and leave `jsonConfig = null` to reuse the receiver's serializer via the
+ * sibling overload. Returns a nullable [CastToJson] because the star-projected receiver may be nullable, while
  * propagating `this.columnType.nullable` onto the underlying [JsonColumnType].
  *
  * @return An expression with a non-binary [JsonColumnType] that handles [T] in JSON format.

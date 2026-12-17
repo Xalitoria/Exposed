@@ -3,13 +3,19 @@ package org.jetbrains.exposed.v1.driver.spi
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.jetbrains.exposed.v1.core.ArrayColumnType
 import org.jetbrains.exposed.v1.core.IColumnType
+import org.jetbrains.exposed.v1.core.InternalApi
 import org.jetbrains.exposed.v1.core.Version
+import org.jetbrains.exposed.v1.core.internal.platform.PlatformLock
+import org.jetbrains.exposed.v1.core.internal.platform.withLock
 import org.jetbrains.exposed.v1.core.statements.api.IdentifierManagerApi
+import org.jetbrains.exposed.v1.core.statements.api.RowApi
 import org.jetbrains.exposed.v1.core.vendors.ColumnMetadata
 import org.jetbrains.exposed.v1.core.vendors.DatabaseDialect
 import org.jetbrains.exposed.v1.exceptions.SqlException
@@ -149,12 +155,24 @@ class PooledSqlDriver(
         val lease = connection as? PooledConnection
             ?: throw IllegalArgumentException("Connection does not belong to this PooledSqlDriver")
         require(lease.pool === this) { "Connection belongs to a different PooledSqlDriver instance" }
-        if (!lease.markReleased()) return
-
+        val drained = lease.markReleasedAndDrain() ?: return
+        val (openResults, openStatements) = drained
         val raw = lease.raw
         withContext(NonCancellable) {
             try {
-                val reusable = !closed.load() &&
+                var cleanupFailed = false
+                for (res in openResults) {
+                    if (runCatching { res.closeForRelease() }.isFailure) {
+                        cleanupFailed = true
+                    }
+                }
+                for (stmt in openStatements) {
+                    if (runCatching { stmt.closeForRelease() }.isFailure) {
+                        cleanupFailed = true
+                    }
+                }
+                val reusable = !cleanupFailed &&
+                    !closed.load() &&
                     !isExpired(lease.createdAt) &&
                     runCatching { !raw.isClosed && !raw.isInTransaction && raw.isValid() }.getOrDefault(false)
                 if (!reusable) {
@@ -186,11 +204,17 @@ class PooledSqlDriver(
         val lease = connection as? PooledConnection
             ?: throw IllegalArgumentException("Connection does not belong to this PooledSqlDriver")
         require(lease.pool === this) { "Connection belongs to a different PooledSqlDriver instance" }
-        if (!lease.markReleased()) return
-
+        val drained = lease.markReleasedAndDrain() ?: return
+        val (openResults, openStatements) = drained
         val raw = lease.raw
         withContext(NonCancellable) {
             try {
+                for (res in openResults) {
+                    runCatching { res.closeForRelease() }
+                }
+                for (stmt in openStatements) {
+                    runCatching { stmt.closeForRelease() }
+                }
                 runCatching { delegate.discardConnection(raw) }
             } finally {
                 permits.release()
@@ -214,16 +238,73 @@ class PooledSqlDriver(
         }
     }
 
+    @OptIn(InternalApi::class)
     private class PooledConnection(
         val pool: PooledSqlDriver,
         val raw: SqlConnection,
         val createdAt: TimeMark
     ) : SqlConnection {
+        private val stateLock = PlatformLock()
         private val released = AtomicBoolean(false)
+        private val openStatements = LinkedHashSet<PooledPreparedStatement>()
+        private val openResults = LinkedHashSet<PooledSqlResult>()
 
-        val isActive: Boolean get() = !released.load()
+        fun markReleasedAndDrain(): Pair<List<PooledSqlResult>, List<PooledPreparedStatement>>? = stateLock.withLock {
+            if (!released.compareAndSet(false, true)) return null
+            val results = openResults.toList()
+            openResults.clear()
+            val statements = openStatements.toList()
+            openStatements.clear()
+            results to statements
+        }
 
-        fun markReleased(): Boolean = released.compareAndSet(false, true)
+        fun registerStatement(stmt: PooledPreparedStatement): Boolean = stateLock.withLock {
+            if (released.load()) {
+                false
+            } else {
+                openStatements.add(stmt)
+                true
+            }
+        }
+
+        fun claimStatementClose(stmt: PooledPreparedStatement, claim: () -> Boolean): Boolean = stateLock.withLock {
+            if (released.load()) {
+                claim()
+                false
+            } else {
+                val won = claim()
+                if (won) openStatements.remove(stmt)
+                won
+            }
+        }
+
+        fun wrapResult(rawResult: SqlResult): SqlResult {
+            val wrapped = PooledSqlResult(this, rawResult)
+            val registered = stateLock.withLock {
+                if (released.load()) {
+                    false
+                } else {
+                    openResults.add(wrapped)
+                    true
+                }
+            }
+            if (!registered) {
+                runCatching { rawResult.close() }
+                error("Pooled connection has already been released back to the pool")
+            }
+            return wrapped
+        }
+
+        fun claimResultClose(result: PooledSqlResult, claim: () -> Boolean): Boolean = stateLock.withLock {
+            if (released.load()) {
+                claim()
+                false
+            } else {
+                val won = claim()
+                if (won) openResults.remove(result)
+                won
+            }
+        }
 
         override val isClosed: Boolean get() = released.load() || raw.isClosed
         override val isInTransaction: Boolean get() = !released.load() && raw.isInTransaction
@@ -236,7 +317,13 @@ class PooledSqlDriver(
 
         override suspend fun prepareStatement(sql: String, returnKeys: Boolean): SqlPreparedStatement {
             checkActive()
-            return PooledPreparedStatement(this, raw.prepareStatement(sql, returnKeys))
+            val rawStmt = raw.prepareStatement(sql, returnKeys)
+            val wrapped = PooledPreparedStatement(this, rawStmt)
+            if (!registerStatement(wrapped)) {
+                withContext(NonCancellable) { runCatching { rawStmt.close() } }
+                error("Pooled connection has already been released back to the pool")
+            }
+            return wrapped
         }
 
         override suspend fun execute(sql: String): Int {
@@ -347,7 +434,7 @@ class PooledSqlDriver(
 
         override suspend fun executeQuery(): SqlResult {
             checkActive()
-            return raw.executeQuery()
+            return lease.wrapResult(raw.executeQuery())
         }
 
         override suspend fun executeUpdate(): Int {
@@ -367,12 +454,52 @@ class PooledSqlDriver(
 
         override suspend fun generatedKeys(): SqlResult? {
             checkActive()
-            return raw.generatedKeys()
+            return raw.generatedKeys()?.let { lease.wrapResult(it) }
+        }
+
+        suspend fun closeForRelease() {
+            if (!closed.compareAndSet(false, true)) return
+            raw.close()
         }
 
         override suspend fun close() {
+            val shouldCloseRaw = lease.claimStatementClose(this) { closed.compareAndSet(false, true) }
+            if (!shouldCloseRaw) return
+            raw.close()
+        }
+    }
+
+    private class PooledSqlResult(
+        private val lease: PooledConnection,
+        private val raw: SqlResult
+    ) : SqlResult {
+        private val closed = AtomicBoolean(false)
+
+        private fun checkActive() {
+            lease.checkActive()
+            check(!closed.load()) { "Pooled SQL result is closed" }
+        }
+
+        override fun <T> mapRows(block: (row: RowApi) -> T?): Flow<T?> {
+            checkActive()
+            val rawFlow = raw.mapRows(block)
+            return flow {
+                checkActive()
+                rawFlow.collect { item ->
+                    checkActive()
+                    emit(item)
+                }
+            }
+        }
+
+        fun closeForRelease() {
             if (!closed.compareAndSet(false, true)) return
-            if (!lease.isActive) return
+            raw.close()
+        }
+
+        override fun close() {
+            val shouldCloseRaw = lease.claimResultClose(this) { closed.compareAndSet(false, true) }
+            if (!shouldCloseRaw) return
             raw.close()
         }
     }

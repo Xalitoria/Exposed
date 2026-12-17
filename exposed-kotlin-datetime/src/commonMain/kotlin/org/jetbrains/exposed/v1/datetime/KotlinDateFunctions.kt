@@ -131,7 +131,7 @@ sealed class CurrentTimestampBase<T>(columnType: IColumnType<T & Any>) : Functio
     }
 }
 
-/** SQL expression representing the current date and time without time zone (`LOCALTIMESTAMP` on PostgreSQL). */
+/** SQL expression representing the current date and time without time zone (`LOCALTIMESTAMP` on PostgreSQL, `SYSDATETIME()` on SQL Server). */
 object CurrentDateTime : CurrentTimestampBase<LocalDateTime>(KotlinLocalDateTimeColumnType.INSTANCE.clone()) {
     override val columnType: IColumnType<LocalDateTime>
         get() = KotlinLocalDateTimeColumnType.INSTANCE.clone()
@@ -139,6 +139,7 @@ object CurrentDateTime : CurrentTimestampBase<LocalDateTime>(KotlinLocalDateTime
     override fun toQueryBuilder(queryBuilder: QueryBuilder) = queryBuilder {
         +when {
             currentDialect is PostgreSQLDialect -> "LOCALTIMESTAMP"
+            currentDialect is SQLServerDialect -> "SYSDATETIME()"
             (currentDialect as? MysqlDialect)?.isFractionDateTimeSupported() == true -> "CURRENT_TIMESTAMP(6)"
             else -> "CURRENT_TIMESTAMP"
         }
@@ -151,10 +152,18 @@ object CurrentTimestamp : CurrentTimestampBase<Instant>(KotlinInstantColumnType.
         get() = KotlinInstantColumnType.INSTANCE.clone()
 }
 
-/** SQL expression representing the current timestamp with UTC offset (`CURRENT_TIMESTAMP`). */
+/** SQL expression representing the current timestamp with UTC offset (`CURRENT_TIMESTAMP`, or `SYSDATETIMEOFFSET()` on SQL Server). */
 object CurrentTimestampWithTimeZone : CurrentTimestampBase<OffsetDateTime>(KotlinOffsetDateTimeColumnType.INSTANCE.clone()) {
     override val columnType: IColumnType<OffsetDateTime>
         get() = KotlinOffsetDateTimeColumnType.INSTANCE.clone()
+
+    override fun toQueryBuilder(queryBuilder: QueryBuilder) {
+        if (currentDialect is SQLServerDialect) {
+            queryBuilder.append("SYSDATETIMEOFFSET()")
+        } else {
+            super.toQueryBuilder(queryBuilder)
+        }
+    }
 }
 
 /** SQL expression representing the current database date (`CURRENT_DATE`, or `CAST(GETDATE() AS DATE)` on SQL Server). */

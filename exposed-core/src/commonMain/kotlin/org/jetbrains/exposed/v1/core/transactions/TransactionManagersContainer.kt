@@ -4,6 +4,8 @@ import org.jetbrains.exposed.v1.core.DatabaseApi
 import org.jetbrains.exposed.v1.core.InternalApi
 import org.jetbrains.exposed.v1.core.Transaction
 import org.jetbrains.exposed.v1.core.internal.platform.ConcurrentMap
+import org.jetbrains.exposed.v1.core.internal.platform.PlatformLock
+import org.jetbrains.exposed.v1.core.internal.platform.withLock
 import kotlin.reflect.KClass
 
 internal interface TransactionManagersContainer<DB : DatabaseApi> {
@@ -22,6 +24,7 @@ internal interface TransactionManagersContainer<DB : DatabaseApi> {
 abstract class TransactionManagersContainerImpl<DB : DatabaseApi>(
     val databases: DatabasesManager<DB>
 ) : TransactionManagersContainer<DB> {
+    private val lock = PlatformLock()
     private val registeredDatabases = ConcurrentMap<DatabaseApi, TransactionManagerApi>()
 
     override fun getCurrentTransactionManager(): TransactionManagerApi {
@@ -35,19 +38,26 @@ abstract class TransactionManagersContainerImpl<DB : DatabaseApi>(
     protected abstract fun transactionClass(): KClass<out Transaction>
 
     override fun getCurrentTransactionManagerOrNull(): TransactionManagerApi? {
-        return TransactionsHolderProvider.holder.getTransactionIsInstance(transactionClass())?.transactionManager
-            ?: databases.getPrimaryDatabase()?.let { getTransactionManager(it) }
+        TransactionsHolderProvider.holder.getTransactionIsInstance(transactionClass())?.transactionManager
+            ?.let { return it }
+        return lock.withLock {
+            databases.getPrimaryDatabase()?.let { registeredDatabases[it] }
+        }
     }
 
-    override fun getTransactionManager(db: DB): TransactionManagerApi? = registeredDatabases[db]
+    override fun getTransactionManager(db: DB): TransactionManagerApi? = lock.withLock {
+        registeredDatabases[db]
+    }
 
-    override fun registerDatabaseManager(db: DB, manager: TransactionManagerApi) {
+    override fun registerDatabaseManager(db: DB, manager: TransactionManagerApi) = lock.withLock {
         registeredDatabases[db] = manager
         databases.addDatabase(db)
     }
 
     override fun closeAndUnregisterDatabase(db: DB) {
-        databases.removeDatabase(db)
-        registeredDatabases.remove(db)
+        lock.withLock {
+            databases.removeDatabase(db)
+            registeredDatabases.remove(db)
+        }
     }
 }

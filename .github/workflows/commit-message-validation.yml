@@ -7,9 +7,6 @@ on:
   pull_request:
     branches:
       - kmp
-      - main
-      - develop/*
-      - release/*
     types:
       - opened
       - synchronize
@@ -25,36 +22,73 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
+          # Full history ensures pull_request.base.sha..pull_request.head.sha is always reachable
+          # for multi-commit PRs and force-pushes.
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Validate commit messages
+        shell: bash
         env:
-          BASE_REF: ${{ github.event.pull_request.base.ref || 'kmp' }}
-          HEAD_SHA: ${{ github.sha }}
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          COMMIT_REGEX='^(build|chore|ci|deprecate|docs|feat|fix|perf|refactor|revert|style|test)(!)?(\([^\)]*\))?:\s?(EXPOSED-[0-9]+\s?)?.+$'
+          set -euo pipefail
 
+          COMMIT_REGEX='^(build|chore|ci|deprecate|docs|feat|fix|perf|refactor|revert|style|test)(\([^()[:space:]]+\))?!?:[[:space:]]+(EXPOSED-[0-9]+[[:space:]]+)?[^[:space:]].*$'
+          BARE_ISSUE_REGEX='^[^:]+:[[:space:]]+EXPOSED-[0-9]+:?[[:space:]]*$'
+
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            if [[ -z "$BASE_SHA" || -z "$HEAD_SHA" ]]; then
+              echo "ERROR: pull_request base/head SHA is missing."
+              exit 1
+            fi
+            if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+              echo "ERROR: Base commit ${BASE_SHA} is not available in the checkout."
+              exit 1
+            fi
+            if ! git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null; then
+              echo "ERROR: Head commit ${HEAD_SHA} is not available in the checkout."
+              exit 1
+            fi
+            echo "Checking commit messages in ${BASE_SHA}..${HEAD_SHA} against Conventional Commits..."
+            LOG_OUTPUT="$(git log --format=%s --no-merges "${BASE_SHA}..${HEAD_SHA}")"
+          else
+            echo "Checking latest commit (workflow_dispatch) against Conventional Commits..."
+            if git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+              LOG_OUTPUT="$(git log --format=%s --no-merges HEAD~1..HEAD)"
+            else
+              LOG_OUTPUT="$(git log -1 --format=%s --no-merges HEAD)"
+            fi
+          fi
+
+          if [[ -z "$LOG_OUTPUT" ]]; then
+            echo "No non-merge commits to validate."
+            exit 0
+          fi
+
+          mapfile -t COMMITS <<< "$LOG_OUTPUT"
           INVALID_COMMITS=()
-          echo "Checking commit messages against Conventional Commits..."
 
-          while IFS= read -r COMMIT_MSG; do
+          for COMMIT_MSG in "${COMMITS[@]}"; do
             if [[ -z "$COMMIT_MSG" ]]; then
               continue
             fi
-            if [[ ! "$COMMIT_MSG" =~ $COMMIT_REGEX ]]; then
+            if [[ ! "$COMMIT_MSG" =~ $COMMIT_REGEX || "$COMMIT_MSG" =~ $BARE_ISSUE_REGEX ]]; then
               INVALID_COMMITS+=("$COMMIT_MSG")
               echo "INVALID: $COMMIT_MSG"
             else
               echo "OK: $COMMIT_MSG"
             fi
-          done < <(git log --format=%s --no-merges "origin/${BASE_REF}..${HEAD_SHA}")
+          done
 
-          if [ ${#INVALID_COMMITS[@]} -gt 0 ]; then
+          if [[ ${#INVALID_COMMITS[@]} -gt 0 ]]; then
             echo ""
             echo "Some commit messages do not follow the Conventional Commits specification."
-            echo "Valid format: <type>(<optional scope>): <subject>"
+            echo "Valid format: <type>(<optional scope>)[!]: <subject>"
             exit 1
           fi
 

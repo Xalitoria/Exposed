@@ -71,10 +71,13 @@ abstract class DataTypeProvider {
     // Character types
 
     /** Character type for storing strings of variable length up to a maximum. */
-    open fun varcharType(colLength: Int): String = "VARCHAR($colLength)"
+    open fun varcharType(colLength: Int): String {
+        require(colLength > 0) { "VARCHAR column length must be positive, but was $colLength" }
+        return "VARCHAR($colLength)"
+    }
 
     /** Character type for storing strings of variable length.
-     * Some database (postgresql) use the same data type name to provide virtually _unlimited_ length. */
+     * Some databases (such as PostgreSQL) use the same data type name to provide virtually unlimited length. */
     open fun textType(): String = "TEXT"
 
     /** Character type for storing strings of _medium_ length. */
@@ -85,11 +88,14 @@ abstract class DataTypeProvider {
 
     // Binary data types
 
-    /** Binary type for storing binary strings of variable and _unlimited_ length. */
+    /** Binary type for storing binary strings of variable and unlimited length. */
     abstract fun binaryType(): String
 
     /** Binary type for storing binary strings of a specific [length]. */
-    open fun binaryType(length: Int): String = if (length == Int.MAX_VALUE) "VARBINARY(MAX)" else "VARBINARY($length)"
+    open fun binaryType(length: Int): String {
+        require(length > 0) { "BINARY column length must be positive, but was $length" }
+        return if (length == Int.MAX_VALUE) "VARBINARY(MAX)" else "VARBINARY($length)"
+    }
 
     /** Binary type for storing BLOBs. */
     open fun blobType(): String = "BLOB"
@@ -158,6 +164,17 @@ abstract class DataTypeProvider {
         queryBuilder.append((expression as? IExpressionAlias<*>)?.aliasOnlyExpression() ?: expression, " ", sortOrder.code)
     }
 
+    /** Returns the SQL representation of the specified [expression], to be used in an ORDER BY clause. */
+    fun processOrderByClause(queryBuilder: QueryBuilder, expression: Expression<*>, sortOrder: SortOrder) =
+        precessOrderByClause(queryBuilder, expression, sortOrder)
+
+    /** Validates that [hexString] contains only hexadecimal digits (`0-9`, `a-f`, `A-F`). */
+    protected fun requireValidHexString(hexString: String) {
+        require(HEX_STRING_REGEX.matches(hexString)) { "Invalid hexadecimal string" }
+    }
+
     /** Returns the hex-encoded value to be inserted into the database. */
     abstract fun hexToDb(hexString: String): String
 }
+
+private val HEX_STRING_REGEX = Regex("^[0-9a-fA-F]*$")

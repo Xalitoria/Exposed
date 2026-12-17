@@ -6,7 +6,7 @@ import org.jetbrains.exposed.v1.core.vendors.SQLServerDialect
 import org.jetbrains.exposed.v1.core.vendors.currentDialectIfAvailable
 
 /**
- * Represents an SQL operator that checks if [expr] is equals to any element from [list].
+ * Represents an SQL operator that checks if [expr] is equal to any element from [list].
  */
 abstract class InListOrNotInListBaseOp<V>(
     /** Returns the expression compared to each element of the list. */
@@ -15,7 +15,7 @@ abstract class InListOrNotInListBaseOp<V>(
     val list: Iterable<V>,
     /** Returns `false` if the check is inverted, `true` otherwise. */
     val isInList: Boolean = true
-) : Op<Boolean>(), ComplexExpression {
+) : Op<Boolean>(), ComplexExpression, Op.OpBoolean {
 
     protected abstract val columnTypes: List<ExpressionWithColumnType<*>>
 
@@ -64,7 +64,7 @@ abstract class InListOrNotInListBaseOp<V>(
 /**
  * Represents an SQL operator that checks if a single-value [expr] is equal to any element from [list].
  *
- * To inverse the operator and check if [expr] is **not** in [list], set [isInList] to `false`.
+ * To invert the operator and check if [expr] is **not** in [list], set [isInList] to `false`.
  */
 class SingleValueInListOp<T>(
     override val expr: ExpressionWithColumnType<out T>,
@@ -81,7 +81,7 @@ class SingleValueInListOp<T>(
 /**
  * Represents an SQL operator that checks if both values of a `Pair` [expr] match any element from [list].
  *
- * To inverse the operator and check if the `Pair` is **not** in [list], set [isInList] to `false`.
+ * To invert the operator and check if the `Pair` is **not** in [list], set [isInList] to `false`.
  */
 class PairInListOp<T1, T2>(
     override val expr: Pair<ExpressionWithColumnType<T1>, ExpressionWithColumnType<T2>>,
@@ -102,7 +102,7 @@ class PairInListOp<T1, T2>(
 /**
  * Represents an SQL operator that checks if all values of a `Triple` [expr] match any element from [list].
  *
- * To inverse the operator and check if the `Triple` is **not** in [list], set [isInList] to `false`.
+ * To invert the operator and check if the `Triple` is **not** in [list], set [isInList] to `false`.
  */
 class TripleInListOp<T1, T2, T3>(
     override val expr: Triple<ExpressionWithColumnType<T1>, ExpressionWithColumnType<T2>, ExpressionWithColumnType<T3>>,
@@ -126,7 +126,7 @@ class TripleInListOp<T1, T2, T3>(
  * Represents an SQL operator that checks if all columns of a `List` [expr] match any of the lists of
  * values from [list].
  *
- * To inverse the operator and check if the `List` of columns is **not** in [list], set [isInList] to `false`.
+ * To invert the operator and check if the `List` of columns is **not** in [list], set [isInList] to `false`.
  */
 class MultipleInListOp(
     override val expr: List<Column<*>>,
@@ -135,7 +135,14 @@ class MultipleInListOp(
 ) : InListOrNotInListBaseOp<List<*>>(expr, list, isInList) {
     override val columnTypes: List<Column<*>> = expr
 
+    init {
+        require(expr.isNotEmpty()) { "MultipleInListOp requires at least one column" }
+    }
+
     override fun QueryBuilder.registerValues(values: List<*>) {
+        require(values.size == expr.size) {
+            "Expected ${expr.size} values in tuple for MultipleInListOp, got ${values.size}"
+        }
         append("(")
         expr.forEachIndexed { i, expression ->
             registerArgument(expression.columnType, values[i])
@@ -169,6 +176,9 @@ class MultipleInListOp(
                 val valueEqualityOps = mutableListOf<Op<Boolean>>()
 
                 iterator.forEach { value ->
+                    require(value.size == expr.size) {
+                        "Expected ${expr.size} values in tuple for MultipleInListOp, got ${value.size}"
+                    }
                     val valueEqualityOp = expr.zip(value).map { (column, value) ->
                         EqOp(column, column.wrap(value))
                     }.compoundAnd()

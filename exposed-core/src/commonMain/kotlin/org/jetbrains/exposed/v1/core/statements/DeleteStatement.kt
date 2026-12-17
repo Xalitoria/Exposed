@@ -3,6 +3,9 @@ package org.jetbrains.exposed.v1.core.statements
 import org.jetbrains.exposed.v1.core.*
 import org.jetbrains.exposed.v1.core.vendors.H2Dialect.H2CompatibilityMode
 import org.jetbrains.exposed.v1.core.vendors.H2FunctionProvider
+import org.jetbrains.exposed.v1.core.vendors.PostgreSQLDialect
+import org.jetbrains.exposed.v1.core.vendors.SQLServerDialect
+import org.jetbrains.exposed.v1.core.vendors.currentDialect
 import org.jetbrains.exposed.v1.core.vendors.h2Mode
 import org.jetbrains.exposed.v1.exceptions.throwUnsupportedException
 
@@ -24,6 +27,10 @@ open class DeleteStatement(
     val targetTables: List<Table> = emptyList(),
 ) : Statement<Int>(StatementType.DELETE, targetsSet.targetTables()) {
 
+    init {
+        require(limit == null || limit >= 0) { "limit must be non-negative: $limit" }
+    }
+
     override fun prepareSQL(transaction: Transaction, prepared: Boolean): String {
         val dialect = transaction.db.dialect
         return when (targetsSet) {
@@ -43,9 +50,9 @@ open class DeleteStatement(
 
     override fun arguments(): Iterable<Iterable<Pair<IColumnType<*>, Any?>>> = QueryBuilder(true).run {
         if (targetsSet is Join) {
-            targetsSet.joinParts.forEach {
-                (it.joinPart as? QueryAlias)?.query?.prepareSQL(this)
-                it.additionalConstraint?.invoke()?.toQueryBuilder(this)
+            when (currentDialect) {
+                is SQLServerDialect, is PostgreSQLDialect -> registerSplitJoinArgs(targetsSet)
+                else -> registerColumnSetArgs(targetsSet)
             }
         }
         where?.toQueryBuilder(this)

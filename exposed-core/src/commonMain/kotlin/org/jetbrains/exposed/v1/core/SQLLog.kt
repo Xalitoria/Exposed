@@ -1,5 +1,7 @@
 package org.jetbrains.exposed.v1.core
 
+import org.jetbrains.exposed.v1.core.internal.platform.PlatformLock
+import org.jetbrains.exposed.v1.core.internal.platform.withLock
 import org.jetbrains.exposed.v1.core.statements.StatementContext
 import org.jetbrains.exposed.v1.core.statements.StatementInterceptor
 import org.jetbrains.exposed.v1.core.statements.api.PreparedStatementApi
@@ -40,20 +42,32 @@ object Slf4jSqlDebugLogger : SqlLogger {
 
 /** Class representing one or more [SqlLogger]s. */
 class CompositeSqlLogger : SqlLogger, StatementInterceptor {
+    @OptIn(InternalApi::class)
+    private val lock = PlatformLock()
     private val loggers: ArrayList<SqlLogger> = ArrayList(2)
 
     /** Adds an [SqlLogger] instance. */
+    @OptIn(InternalApi::class)
     fun addLogger(logger: SqlLogger) {
-        loggers.add(logger)
+        lock.withLock {
+            loggers.add(logger)
+        }
     }
 
     /** Removes an [SqlLogger] instance. */
+    @OptIn(InternalApi::class)
     fun removeLogger(logger: SqlLogger) {
-        loggers.remove(logger)
+        lock.withLock {
+            loggers.remove(logger)
+        }
     }
 
+    @OptIn(InternalApi::class)
     override fun log(context: StatementContext, transaction: Transaction) {
-        for (logger in loggers) {
+        val snapshot = lock.withLock {
+            if (loggers.isEmpty()) emptyList() else loggers.toList()
+        }
+        for (logger in snapshot) {
             logger.log(context, transaction)
         }
     }

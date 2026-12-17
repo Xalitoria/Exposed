@@ -13,7 +13,42 @@ private fun checkDecimalDigits(digits: Long, message: String) {
 
 private fun formatFloatingPointString(raw: String, isFinite: Boolean): String {
     if (!isFinite) throw NumberFormatException("Non-finite floating-point value: $raw")
-    return if ('.' in raw || 'e' in raw || 'E' in raw) raw else "$raw.0"
+    val negative = raw.startsWith('-')
+    val start = if (negative || raw.startsWith('+')) 1 else 0
+    val expIdx = raw.indexOfAny(charArrayOf('e', 'E'), startIndex = start)
+    val mantissa = if (expIdx >= 0) raw.substring(start, expIdx) else raw.substring(start)
+    val exp = if (expIdx >= 0) {
+        val expStr = raw.substring(expIdx + 1)
+        if (expStr.startsWith('+')) expStr.substring(1).toInt() else expStr.toInt()
+    } else {
+        0
+    }
+    val dotIdx = mantissa.indexOf('.')
+    val intPart = if (dotIdx >= 0) mantissa.substring(0, dotIdx) else mantissa
+    val fracPart = if (dotIdx >= 0) mantissa.substring(dotIdx + 1) else ""
+    val allDigits = intPart + fracPart
+    val firstNonZero = allDigits.indexOfFirst { it != '0' }
+    if (firstNonZero < 0) return if (negative) "-0.0" else "0.0"
+    val lastNonZero = allDigits.indexOfLast { it != '0' }
+    val sig = allDigits.substring(firstNonZero, lastNonZero + 1)
+    val sciExp = intPart.length - 1 - firstNonZero + exp
+    val sign = if (negative) "-" else ""
+    return if (sciExp in -3..6) {
+        if (sciExp < 0) {
+            "${sign}0.${"0".repeat(-sciExp - 1)}$sig"
+        } else {
+            val intDigits = sciExp + 1
+            if (intDigits >= sig.length) {
+                "$sign$sig${"0".repeat(intDigits - sig.length)}.0"
+            } else {
+                "$sign${sig.substring(0, intDigits)}.${sig.substring(intDigits)}"
+            }
+        }
+    } else if (sig.length == 1) {
+        "$sign$sig.0E$sciExp"
+    } else {
+        "$sign${sig[0]}.${sig.substring(1)}E$sciExp"
+    }
 }
 
 /**
@@ -86,8 +121,14 @@ class BigInteger private constructor(
 
     operator fun times(other: BigInteger): BigInteger {
         if (this.sign == 0 || other.sign == 0) return ZERO
+        if (this.limbs.size == 1 && this.limbs[0] == 1) return if (this.sign > 0) other else -other
+        if (other.limbs.size == 1 && other.limbs[0] == 1) return if (other.sign > 0) this else -this
+        val minDigits = this.decimalDigitCount().toLong() + other.decimalDigitCount().toLong() - 1L
+        checkDecimalDigits(minDigits, "BigInteger multiplication result too large")
         val resSign = if (this.sign == other.sign) 1 else -1
-        return BigInteger(resSign, mulMag(this.limbs, other.limbs))
+        val result = BigInteger(resSign, mulMag(this.limbs, other.limbs))
+        checkDecimalDigits(result.decimalDigitCount().toLong(), "BigInteger multiplication result too large")
+        return result
     }
 
     operator fun div(other: BigInteger): BigInteger = divideAndRemainder(other).first
@@ -206,12 +247,101 @@ class BigInteger private constructor(
         return (limbs.size - 1) * BASE_DIGITS + topDigits
     }
 
-    internal fun stripTrailingZeroLimbs(): Pair<BigInteger, Int> {
-        if (sign == 0) return ZERO to 0
+    internal fun isEven(): Boolean = sign == 0 || (limbs[0] and 1) == 0
+
+    internal fun isUnitMagnitude(): Boolean = limbs.size == 1 && limbs[0] == 1
+
+    internal fun compareDoubleMagTo(other: BigInteger): Int =
+        compareMag(mulByInt(this.limbs, 2), other.limbs)
+
+    internal fun doubleMagUnchecked(): BigInteger =
+        if (sign == 0) ZERO else BigInteger(1, mulByInt(this.limbs, 2))
+
+    internal fun compareMagAlignedMsb(other: BigInteger): Int {
+        if (this.sign == 0 && other.sign == 0) return 0
+        if (this.sign == 0) return -1
+        if (other.sign == 0) return 1
+        val da = this.decimalDigitCount()
+        val db = other.decimalDigitCount()
+        if (da < db) return -other.compareMagAlignedMsb(this)
+        val shift = da - db
+        val limbShift = shift / BASE_DIGITS
+        val digitShift = shift % BASE_DIGITS
+        if (digitShift == 0) {
+            for (i in limbs.lastIndex downTo 0) {
+                val j = i - limbShift
+                val bLimb = if (j in other.limbs.indices) other.limbs[j] else 0
+                if (limbs[i] != bLimb) return limbs[i].compareTo(bLimb)
+            }
+            return 0
+        }
+        val pow10 = SMALL_POW10[digitShift].toLong()
+        for (i in limbs.lastIndex downTo 0) {
+            val j = i - limbShift
+            val cur = if (j in other.limbs.indices) other.limbs[j].toLong() else 0L
+            val prev = if (j - 1 in other.limbs.indices) other.limbs[j - 1].toLong() else 0L
+            val bLimb = ((cur * pow10) % BASE_LONG + (prev * pow10) / BASE_LONG).toInt()
+            if (limbs[i] != bLimb) return limbs[i].compareTo(bLimb)
+        }
+        return 0
+    }
+
+    internal fun stripTrailingZeroLimbs(maxLimbs: Int = Int.MAX_VALUE): Pair<BigInteger, Int> {
+        if (sign == 0 || maxLimbs <= 0) return this to 0
+        val limit = minOf(limbs.size, maxLimbs)
         var zeroLimbs = 0
-        while (zeroLimbs < limbs.size && limbs[zeroLimbs] == 0) zeroLimbs++
+        while (zeroLimbs < limit && limbs[zeroLimbs] == 0) zeroLimbs++
         if (zeroLimbs == 0) return this to 0
+        if (zeroLimbs == limbs.size) return ZERO to (zeroLimbs * BASE_DIGITS)
         return BigInteger(sign, limbs.copyOfRange(zeroLimbs, limbs.size)) to (zeroLimbs * BASE_DIGITS)
+    }
+
+    internal fun splitByTenPow(drop: Int): Triple<BigInteger, Boolean, Int> {
+        // Requires 0 < drop < decimalDigitCount() and sign != 0.
+        // Returns (quotient with this.sign, hasRemainder, cmpRemainderToHalf in -1..1).
+        val fullLimbs = drop / BASE_DIGITS
+        val remDigits = drop % BASE_DIGITS
+        val highLimbs = limbs.copyOfRange(fullLimbs, limbs.size)
+        return if (remDigits == 0) {
+            val topDropped = limbs[fullLimbs - 1]
+            var tailNonZero = false
+            for (i in 0 until fullLimbs - 1) {
+                if (limbs[i] != 0) {
+                    tailNonZero = true
+                    break
+                }
+            }
+            val hasRem = topDropped != 0 || tailNonZero
+            val cmpHalf = when {
+                topDropped > HALF_BASE -> 1
+                topDropped < HALF_BASE -> -1
+                tailNonZero -> 1
+                else -> 0
+            }
+            val q = if (highLimbs.isEmpty()) ZERO else BigInteger(sign, highLimbs)
+            Triple(q, hasRem, cmpHalf)
+        } else {
+            val d = SMALL_POW10[remDigits]
+            val (qArr, rArr) = divRemByInt(highLimbs, d)
+            val remVal = if (rArr.isEmpty()) 0 else rArr[0]
+            var tailNonZero = false
+            for (i in 0 until fullLimbs) {
+                if (limbs[i] != 0) {
+                    tailNonZero = true
+                    break
+                }
+            }
+            val hasRem = remVal != 0 || tailNonZero
+            val halfD = d / 2
+            val cmpHalf = when {
+                remVal > halfD -> 1
+                remVal < halfD -> -1
+                tailNonZero -> 1
+                else -> 0
+            }
+            val q = if (qArr.isEmpty()) ZERO else BigInteger(sign, qArr)
+            Triple(q, hasRem, cmpHalf)
+        }
     }
 
     override fun compareTo(other: BigInteger): Int {
@@ -243,8 +373,10 @@ class BigInteger private constructor(
 
     companion object {
         private const val BASE = 1_000_000_000
+        private const val HALF_BASE = 500_000_000
         private const val BASE_LONG = 1_000_000_000L
-        private const val BASE_DIGITS = 9
+        internal const val BASE_DIGITS = 9
+        private val SMALL_POW10 = intArrayOf(1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000)
 
         val ZERO = BigInteger(0, IntArray(0))
         val ONE = BigInteger(1, intArrayOf(1))
@@ -273,7 +405,7 @@ class BigInteger private constructor(
         fun tenPow(n: Int): BigInteger {
             require(n >= 0) { "Negative power of 10: $n" }
             if (n == 0) return ONE
-            checkDecimalDigits(n.toLong(), "Power of 10 exponent too large")
+            checkDecimalDigits(n.toLong() + 1L, "Power of 10 exponent too large")
             val fullLimbs = n / BASE_DIGITS
             val remDigits = n % BASE_DIGITS
             var top = 1
@@ -518,9 +650,7 @@ class BigDecimal(
             val factor = BigInteger.tenPow(shift)
             BigDecimal(unscaledVal * factor, newScale)
         } else {
-            val drop = checkedInt(-delta, "Scale overflow")
-            val factor = BigInteger.tenPow(drop)
-            val rounded = divideAndRound(unscaledVal, factor, roundingMode)
+            val rounded = divideByTenPowAndRoundWithExact(unscaledVal, -delta, roundingMode).first
             BigDecimal(rounded, newScale)
         }
     }
@@ -570,16 +700,14 @@ class BigDecimal(
         if (divisor.unscaledVal.isZero()) throw ArithmeticException("Division by zero")
         if (this.unscaledVal.isZero()) return BigDecimal(BigInteger.ZERO, scale)
         val shiftLong = scale.toLong() - this.scaleVal.toLong() + divisor.scaleVal.toLong()
-        val (num, den) = if (shiftLong >= 0L) {
+        val q = if (shiftLong >= 0L) {
             val shift = checkedInt(shiftLong, "Division scale overflow")
             checkDecimalDigits(this.precision().toLong() + shift.toLong(), "Division scale overflow")
-            (this.unscaledVal * BigInteger.tenPow(shift)) to divisor.unscaledVal
+            val num = this.unscaledVal * BigInteger.tenPow(shift)
+            divideAndRound(num, divisor.unscaledVal, roundingMode)
         } else {
-            val shift = checkedInt(-shiftLong, "Division scale overflow")
-            checkDecimalDigits(divisor.precision().toLong() + shift.toLong(), "Division scale overflow")
-            this.unscaledVal to (divisor.unscaledVal * BigInteger.tenPow(shift))
+            divideAndRoundScaledDenWithExact(this.unscaledVal, divisor.unscaledVal, -shiftLong, roundingMode).first
         }
-        val q = divideAndRound(num, den, roundingMode)
         return BigDecimal(q, scale)
     }
 
@@ -595,30 +723,26 @@ class BigDecimal(
         checkDecimalDigits(mc.precision.toLong(), "Division precision overflow")
 
         // Single-rounding precision-guided division (no double rounding).
-        val aAbs = this.unscaledVal.abs()
-        val bAbs = divisor.unscaledVal.abs()
-        val diff = aAbs.decimalDigitCount() - bAbs.decimalDigitCount()
-        val aScaledForCmp = if (diff < 0) aAbs * BigInteger.tenPow(-diff) else aAbs
-        val bScaledForCmp = if (diff > 0) bAbs * BigInteger.tenPow(diff) else bAbs
-        val shiftLong = if (aScaledForCmp >= bScaledForCmp) {
+        val (aWork, aTrimmed) = this.unscaledVal.stripTrailingZeroLimbs()
+        val (bWork, bTrimmed) = divisor.unscaledVal.stripTrailingZeroLimbs()
+        val effectiveScaleDiff = preferredScaleLong + bTrimmed.toLong() - aTrimmed.toLong()
+        val diff = aWork.decimalDigitCount() - bWork.decimalDigitCount()
+        val shiftLong = if (aWork.compareMagAlignedMsb(bWork) >= 0) {
             mc.precision.toLong() - 1L - diff.toLong()
         } else {
             mc.precision.toLong() - diff.toLong()
         }
 
-        val (num, den) = if (shiftLong >= 0L) {
+        val (roundedQ, isExact) = if (shiftLong >= 0L) {
             val shift = checkedInt(shiftLong, "Division precision overflow")
-            checkDecimalDigits(this.precision().toLong() + shift.toLong(), "Division precision overflow")
-            (this.unscaledVal * BigInteger.tenPow(shift)) to divisor.unscaledVal
+            checkDecimalDigits(aWork.decimalDigitCount().toLong() + shift.toLong(), "Division precision overflow")
+            val num = aWork * BigInteger.tenPow(shift)
+            divideAndRoundWithExact(num, bWork, mc.roundingMode)
         } else {
-            val shift = checkedInt(-shiftLong, "Division precision overflow")
-            checkDecimalDigits(divisor.precision().toLong() + shift.toLong(), "Division precision overflow")
-            this.unscaledVal to (divisor.unscaledVal * BigInteger.tenPow(shift))
+            divideAndRoundScaledDenWithExact(aWork, bWork, -shiftLong, mc.roundingMode)
         }
-
-        val (roundedQ, isExact) = divideAndRoundWithExact(num, den, mc.roundingMode)
         var q = roundedQ
-        var resScaleLong = preferredScaleLong + shiftLong
+        var resScaleLong = effectiveScaleDiff + shiftLong
 
         // Normalize carry overflow (e.g., 9.99 rounded to precision 2 -> 100 -> 10 with scale - 1).
         if (!q.isZero() && q.decimalDigitCount() > mc.precision) {
@@ -627,7 +751,13 @@ class BigDecimal(
         }
 
         // Strip trailing zeros down to preferredScale if division was exact.
-        if (isExact && resScaleLong > preferredScaleLong) {
+        if (isExact && resScaleLong > preferredScaleLong && !q.isZero()) {
+            val maxLimbs = ((resScaleLong - preferredScaleLong) / BigInteger.BASE_DIGITS.toLong())
+                .coerceAtMost(Int.MAX_VALUE.toLong())
+                .toInt()
+            val (trimmedQ, skippedDigits) = q.stripTrailingZeroLimbs(maxLimbs)
+            q = trimmedQ
+            resScaleLong -= skippedDigits.toLong()
             while (resScaleLong > preferredScaleLong && !q.isZero()) {
                 val (qDiv, r) = q.divideAndRemainder(BigInteger.TEN)
                 if (r.isZero()) {
@@ -674,7 +804,7 @@ class BigDecimal(
         }
 
         val extraScale = max(p2, p5)
-        checkDecimalDigits(extraScale.toLong(), "Exact division scale overflow")
+        checkDecimalDigits(num.decimalDigitCount().toLong() + extraScale.toLong(), "Exact division scale overflow")
         if (p2 < extraScale) {
             num *= BigInteger.TWO.pow(extraScale - p2)
         } else if (p5 < extraScale) {
@@ -691,7 +821,7 @@ class BigDecimal(
         val digits = precision()
         if (digits <= mc.precision) return this
         val drop = digits - mc.precision
-        var rounded = divideAndRound(unscaledVal, BigInteger.tenPow(drop), mc.roundingMode)
+        var rounded = divideByTenPowAndRoundWithExact(unscaledVal, drop.toLong(), mc.roundingMode).first
         var newScaleLong = scaleVal.toLong() - drop.toLong()
         if (!rounded.isZero() && rounded.decimalDigitCount() > mc.precision) {
             rounded /= BigInteger.TEN
@@ -801,8 +931,7 @@ class BigDecimal(
         if (this.signum() == 0) return 0
         val adjDiff = this.adjustedExponent().compareTo(other.adjustedExponent())
         if (adjDiff != 0) return this.signum() * adjDiff
-        val targetScale = max(this.scaleVal, other.scaleVal)
-        return this.rescaleUp(targetScale).compareTo(other.rescaleUp(targetScale))
+        return this.signum() * this.unscaledVal.compareMagAlignedMsb(other.unscaledVal)
     }
 
     override fun equals(other: Any?): Boolean {
@@ -897,6 +1026,95 @@ class BigDecimal(
             return unscaled to scaleLong.toInt()
         }
 
+        private fun applyRounding(
+            q: BigInteger,
+            positiveResult: Boolean,
+            cmpHalf: Int,
+            mode: RoundingMode
+        ): BigInteger {
+            val increment = when (mode) {
+                RoundingMode.UNNECESSARY -> throw ArithmeticException("Rounding necessary")
+                RoundingMode.DOWN -> false
+                RoundingMode.UP -> true
+                RoundingMode.CEILING -> positiveResult
+                RoundingMode.FLOOR -> !positiveResult
+                RoundingMode.HALF_UP -> cmpHalf >= 0
+                RoundingMode.HALF_DOWN -> cmpHalf > 0
+                RoundingMode.HALF_EVEN -> cmpHalf > 0 || (cmpHalf == 0 && !q.isEven())
+            }
+            if (!increment) return q
+            return if (positiveResult) q + BigInteger.ONE else q - BigInteger.ONE
+        }
+
+        private fun divideByTenPowAndRoundWithExact(
+            value: BigInteger,
+            drop: Long,
+            mode: RoundingMode
+        ): Pair<BigInteger, Boolean> {
+            if (value.isZero() || drop <= 0L) return value to true
+            val positive = value.signum() > 0
+            val digits = value.decimalDigitCount().toLong()
+            if (drop > digits) {
+                return applyRounding(BigInteger.ZERO, positive, -1, mode) to false
+            }
+            if (drop == digits) {
+                val cmpHalf = value.compareMagAlignedMsb(BigInteger.FIVE)
+                return applyRounding(BigInteger.ZERO, positive, cmpHalf, mode) to false
+            }
+            val (q, hasRem, cmpHalf) = value.splitByTenPow(drop.toInt())
+            if (!hasRem) return q to true
+            return applyRounding(q, positive, cmpHalf, mode) to false
+        }
+
+        private fun divideAndRoundScaledDenWithExact(
+            dividend: BigInteger,
+            divisor: BigInteger,
+            drop: Long,
+            mode: RoundingMode
+        ): Pair<BigInteger, Boolean> {
+            if (dividend.isZero()) return BigInteger.ZERO to true
+            val maxLimbs = (drop / BigInteger.BASE_DIGITS.toLong())
+                .coerceAtMost(Int.MAX_VALUE.toLong())
+                .toInt()
+            val (trimmedA, skipped) = dividend.stripTrailingZeroLimbs(maxLimbs)
+            val remDrop = drop - skipped.toLong()
+            if (remDrop == 0L) return divideAndRoundWithExact(trimmedA, divisor, mode)
+            if (divisor.isUnitMagnitude()) {
+                val signedA = if (divisor.signum() < 0) -trimmedA else trimmedA
+                return divideByTenPowAndRoundWithExact(signedA, remDrop, mode)
+            }
+            val positiveResult = (trimmedA.signum() >= 0) == (divisor.signum() >= 0)
+            val pa = trimmedA.decimalDigitCount().toLong()
+            val pb = divisor.decimalDigitCount().toLong()
+            if (remDrop >= pa - pb + 1L) {
+                // Exact quotient magnitude is strictly in (0, 1).
+                val twoA = trimmedA.doubleMagUnchecked()
+                val pa2 = twoA.decimalDigitCount().toLong()
+                val denDigits = pb + remDrop
+                val cmpHalf = if (pa2 != denDigits) pa2.compareTo(denDigits) else twoA.compareMagAlignedMsb(divisor)
+                return applyRounding(BigInteger.ZERO, positiveResult, cmpHalf, mode) to false
+            }
+            if (pb + remDrop <= MAX_DECIMAL_DIGITS.toLong()) {
+                val den = divisor * BigInteger.tenPow(remDrop.toInt())
+                return divideAndRoundWithExact(trimmedA, den, mode)
+            }
+            // Here 0 < remDrop <= pa - pb < pa, so remDrop fits in Int and we can split trimmedA at 10^remDrop.
+            val (q0, r0NonZero, r0CmpHalf) = trimmedA.abs().splitByTenPow(remDrop.toInt())
+            val dAbs = divisor.abs()
+            val (qAbs, r1) = q0.divideAndRemainder(dAbs)
+            val q = if (qAbs.isZero() || positiveResult) qAbs else -qAbs
+            if (r1.isZero() && !r0NonZero) return q to true
+            val twoR1 = r1.doubleMagUnchecked()
+            val cmp = twoR1.compareTo(dAbs)
+            val cmpHalf = when {
+                cmp > 0 -> 1
+                cmp == 0 -> if (r0NonZero) 1 else 0
+                twoR1 + BigInteger.ONE == dAbs -> r0CmpHalf
+                else -> -1
+            }
+            return applyRounding(q, positiveResult, cmpHalf, mode) to false
+        }
+
         private fun divideAndRound(dividend: BigInteger, divisor: BigInteger, mode: RoundingMode): BigInteger =
             divideAndRoundWithExact(dividend, divisor, mode).first
 
@@ -904,25 +1122,8 @@ class BigDecimal(
             val (q, r) = dividend.divideAndRemainder(divisor)
             if (r.isZero()) return q to true
             val positiveResult = (dividend.signum() >= 0) == (divisor.signum() >= 0)
-            val increment = when (mode) {
-                RoundingMode.UNNECESSARY -> throw ArithmeticException("Rounding necessary")
-                RoundingMode.DOWN -> false
-                RoundingMode.UP -> true
-                RoundingMode.CEILING -> positiveResult
-                RoundingMode.FLOOR -> !positiveResult
-                RoundingMode.HALF_UP, RoundingMode.HALF_DOWN, RoundingMode.HALF_EVEN -> {
-                    val cmp = (r.abs() * BigInteger.TWO).compareTo(divisor.abs())
-                    when {
-                        cmp > 0 -> true
-                        cmp < 0 -> false
-                        mode == RoundingMode.HALF_UP -> true
-                        mode == RoundingMode.HALF_DOWN -> false
-                        else -> (q.abs() % BigInteger.TWO) != BigInteger.ZERO
-                    }
-                }
-            }
-            if (!increment) return q to false
-            return (if (positiveResult) q + BigInteger.ONE else q - BigInteger.ONE) to false
+            val cmpHalf = r.compareDoubleMagTo(divisor)
+            return applyRounding(q, positiveResult, cmpHalf, mode) to false
         }
     }
 }

@@ -524,6 +524,40 @@ abstract class FunctionProvider {
         valuesSize: Int,
         transaction: Transaction
     ): String {
+        if (valuesSize <= 1) {
+            return insert(ignore, table, columns, expr, transaction)
+        }
+        val autoIncColumn = table.autoIncColumn
+        val nextValExpression = autoIncColumn?.autoIncColumnType?.nextValExpression?.takeIf { autoIncColumn !in columns }
+        if (columns.isEmpty()) {
+            if (nextValExpression != null) {
+                val rows = List(valuesSize) { "($nextValExpression)" }.joinToString(", ")
+                return insert(ignore, table, listOf(autoIncColumn), "VALUES $rows", transaction)
+            }
+            if (currentDialect is SQLiteDialect) {
+                transaction.throwUnsupportedException(
+                    "SQLite does not support inserting multiple empty rows in a single INSERT statement."
+                )
+            }
+            val targetCol = table.columns.firstOrNull { !it.columnType.isAutoInc }
+                ?: table.columns.firstOrNull()?.takeIf { currentDialect !is SQLServerDialect && currentDialect !is MysqlDialect }
+            if (targetCol != null) {
+                val rows = List(valuesSize) { "(DEFAULT)" }.joinToString(", ")
+                return insert(ignore, table, listOf(targetCol), "VALUES $rows", transaction)
+            }
+            if (currentDialect is MysqlDialect) {
+                val prefix = if (ignore) "INSERT IGNORE" else "INSERT"
+                val rows = List(valuesSize) { "()" }.joinToString(", ")
+                return "$prefix INTO ${transaction.identity(table)} () VALUES $rows"
+            }
+            transaction.throwUnsupportedException(
+                "${currentDialect.name} does not support inserting multiple empty rows in a single INSERT statement."
+            )
+        }
+        if (nextValExpression != null && expr.startsWith("VALUES")) {
+            val expandedExpr = appendValueToEachValuesTuple(expr, nextValExpression.toString())
+            return insert(ignore, table, columns + autoIncColumn, expandedExpr, transaction)
+        }
         return insert(ignore, table, columns, expr, transaction)
     }
 
@@ -603,7 +637,7 @@ abstract class FunctionProvider {
     }
 
     private fun validateMergeStatement(transaction: Transaction, clauses: List<MergeStatement.Clause>) {
-        if (currentDialect !is OracleDialect) {
+        if (currentDialect !is OracleDialect && currentDialect.h2Mode != H2Dialect.H2CompatibilityMode.Oracle) {
             if (clauses.any { it.deleteWhere != null }) {
                 transaction.throwUnsupportedException("'deleteWhere' parameter can be used only as a part of Oracle SQL update clause statement.")
             }
@@ -679,6 +713,16 @@ abstract class FunctionProvider {
         transaction: Transaction,
         filterTargetTable: Boolean = true
     ) {
+        appendJoinPartWithWhere(targetTable, targets, transaction, filterTargetTable, where = null)
+    }
+
+    internal fun QueryBuilder.appendJoinPartWithWhere(
+        targetTable: Table,
+        targets: Join,
+        transaction: Transaction,
+        filterTargetTable: Boolean = true,
+        where: Op<Boolean>? = null
+    ) {
         val joinPartsToAppend = if (filterTargetTable) {
             targets.joinParts.filter { it.joinPart != targetTable }
         } else {
@@ -695,9 +739,22 @@ abstract class FunctionProvider {
             it.joinPart.describe(transaction, this)
         }
 
-        +" WHERE "
-        targets.joinParts.appendTo(this, " AND ") {
-            it.appendConditions(this)
+        val partsWithConditions = targets.joinParts.filter {
+            it.joinType != JoinType.CROSS && (it.conditions.isNotEmpty() || it.additionalConstraint != null)
+        }
+        if (partsWithConditions.isNotEmpty()) {
+            +" WHERE "
+            partsWithConditions.appendTo(this, " AND ") {
+                it.appendConditions(this)
+            }
+            where?.let {
+                +" AND ("
+                +it
+                +")"
+            }
+        } else if (where != null) {
+            +" WHERE "
+            +where
         }
     }
 
@@ -770,12 +827,7 @@ abstract class FunctionProvider {
             +"MERGE INTO "
             table.describe(transaction, this)
             +" T USING "
-            data.appendTo(prefix = "(VALUES (", postfix = ")") { (column, value) ->
-                registerArgument(column, value)
-            }
-            dataColumns.appendTo(prefix = ") S(", postfix = ")") { column ->
-                append(transaction.identity(column))
-            }
+            appendUpsertSource(data, dataColumns, transaction)
 
             +" ON "
             keyColumns.appendTo(separator = " AND ", prefix = "(", postfix = ")") { column ->
@@ -788,27 +840,51 @@ abstract class FunctionProvider {
                 onUpdate.appendTo { (columnToUpdate, updateExpression) ->
                     append("T.${transaction.identity(columnToUpdate)}=")
                     when (updateExpression) {
-                        !is Expression<*> -> registerArgument(columnToUpdate.columnType, updateExpression)
-                        else -> append(updateExpression.toString().replace("$tableIdentifier.", "T."))
+                        is QueryParameter<*>, !is Expression<*> -> registerArgument(columnToUpdate, updateExpression)
+                        else -> append(replaceQualifiedPrefixOutsideLiterals(updateExpression.toString(), tableIdentifier, "T."))
                     }
                 }
             }
 
             +" WHEN NOT MATCHED THEN INSERT "
-            dataColumnsWithoutAutoInc.appendTo(prefix = "(") { column ->
-                append(transaction.identity(column))
+            if (dataColumnsWithoutAutoInc.isEmpty() && nextValExpression == null) {
+                +if (currentDialect is OracleDialect) {
+                    table.columns.joinToString(prefix = "VALUES(", postfix = ")") { "DEFAULT" }
+                } else {
+                    "DEFAULT VALUES"
+                }
+            } else {
+                dataColumnsWithoutAutoInc.appendTo(prefix = "(") { column ->
+                    append(transaction.identity(column))
+                }
+                nextValExpression?.let {
+                    if (dataColumnsWithoutAutoInc.isNotEmpty()) append(", ")
+                    append(transaction.identity(autoIncColumn))
+                }
+                dataColumnsWithoutAutoInc.appendTo(prefix = ") VALUES(") { column ->
+                    append("S.${transaction.identity(column)}")
+                }
+                nextValExpression?.let {
+                    if (dataColumnsWithoutAutoInc.isNotEmpty()) append(", ")
+                    append(it)
+                }
+                +")"
             }
-            nextValExpression?.let {
-                append(", ${transaction.identity(autoIncColumn)}")
-            }
-            dataColumnsWithoutAutoInc.appendTo(prefix = ") VALUES(") { column ->
-                append("S.${transaction.identity(column)}")
-            }
-            nextValExpression?.let {
-                append(", $it")
-            }
-            +")"
             toString()
+        }
+    }
+
+    /** Appends the `USING` source clause of a `MERGE`-based [upsert] statement. */
+    protected open fun QueryBuilder.appendUpsertSource(
+        data: List<Pair<Column<*>, Any?>>,
+        dataColumns: List<Column<*>>,
+        transaction: Transaction
+    ) {
+        data.appendTo(prefix = "(VALUES (", postfix = ")") { (column, value) ->
+            registerArgument(column, value)
+        }
+        dataColumns.appendTo(prefix = ") S(", postfix = ")") { column ->
+            append(transaction.identity(column))
         }
     }
 
@@ -879,6 +955,14 @@ abstract class FunctionProvider {
         transaction: Transaction
     ): String = transaction.throwUnsupportedException("DELETE from a join relation is unsupported")
 
+    /** Validates that [size] (when non-null) and [offset] are non-negative. */
+    protected fun validateLimitAndOffset(size: Int?, offset: Long) {
+        if (size != null) {
+            require(size >= 0) { "LIMIT must be non-negative, but was $size" }
+        }
+        require(offset >= 0L) { "OFFSET must be non-negative, but was $offset" }
+    }
+
     /**
      * Returns the SQL command that limits and offsets the result of a query.
      *
@@ -887,6 +971,7 @@ abstract class FunctionProvider {
      * @param alreadyOrdered Whether the query is already ordered or not.
      */
     open fun queryLimitAndOffset(size: Int?, offset: Long, alreadyOrdered: Boolean): String = buildString {
+        validateLimitAndOffset(size, offset)
         size?.let {
             append("LIMIT $size")
         }
@@ -924,8 +1009,8 @@ abstract class FunctionProvider {
 
     /** Appends optional parameters to an EXPLAIN query. */
     protected open fun StringBuilder.appendOptionsToExplain(options: String) {
-        validateExplainOptions(options)
-        append("$options ")
+        validateExplainOptions(options, allowAnalyze = false)
+        append("${options.trim()} ")
     }
 
     /**
@@ -970,7 +1055,6 @@ private fun QueryBuilder.addClausesToMergeStatement(transaction: Transaction, ta
 
     clauses.forEach { clause ->
         val whenMatchedOrNotPrefix = if (clause.type == MergeStatement.ClauseCondition.MATCHED) "WHEN MATCHED " else "WHEN NOT MATCHED "
-        val defaultValuesStatementSupported = currentDialect !is H2Dialect
         when (clause.action) {
             MergeStatement.ClauseAction.INSERT -> {
                 val nextValExpression = autoIncColumn?.autoIncColumnType?.nextValExpression?.takeIf { autoIncColumn !in clause.arguments.map { (key, _) -> key } }
@@ -983,7 +1067,7 @@ private fun QueryBuilder.addClausesToMergeStatement(transaction: Transaction, ta
                     clause.and?.let { append("AND ($it) ") }
                 }
                 +"THEN INSERT "
-                if (allArguments.isNotEmpty() || !defaultValuesStatementSupported) {
+                if (allArguments.isNotEmpty()) {
                     +allArguments.map { it.first }.joinToString(prefix = "(", postfix = ") ") {
                         transaction.identity(it)
                     }
@@ -994,7 +1078,7 @@ private fun QueryBuilder.addClausesToMergeStatement(transaction: Transaction, ta
                 if (clause.overridingUserValue) {
                     +"OVERRIDING USER VALUE"
                 }
-                if (allArguments.isNotEmpty() || !defaultValuesStatementSupported) {
+                if (allArguments.isNotEmpty()) {
                     allArguments.appendTo(prefix = " VALUES (", postfix = ") ") { (column, value) ->
                         appendValueAlias(column, value)
                     }
@@ -1002,7 +1086,7 @@ private fun QueryBuilder.addClausesToMergeStatement(transaction: Transaction, ta
                     if (clause.overridingSystemValue || clause.overridingUserValue) {
                         +" "
                     }
-                    +"DEFAULT VALUES"
+                    +"DEFAULT VALUES "
                 }
                 if (currentDialect is OracleDialect) {
                     clause.and?.let { append("WHERE ($it) ") }
@@ -1023,7 +1107,7 @@ private fun QueryBuilder.addClausesToMergeStatement(transaction: Transaction, ta
                     clause.and?.let { append("WHERE ($it) ") }
                 }
                 clause.deleteWhere?.let {
-                    append("DELETE WHERE $it")
+                    append("DELETE WHERE $it ")
                 }
             }
 
@@ -1042,8 +1126,84 @@ private fun QueryBuilder.addClausesToMergeStatement(transaction: Transaction, ta
     }
 }
 
-private val EXPLAIN_OPTIONS_REGEX = Regex("^[A-Za-z0-9_,=\\s]+$")
+private fun appendValueToEachValuesTuple(expr: String, extraValue: String): String {
+    val isMysql = currentDialect is MysqlDialect
+    val result = StringBuilder(expr.length + extraValue.length * 4)
+    var i = 0
+    var depth = 0
+    while (i < expr.length) {
+        val c = expr[i]
+        when {
+            c == '\'' || c == '"' || (isMysql && c == '`') -> {
+                val quote = c
+                result.append(c)
+                i++
+                while (i < expr.length) {
+                    val ch = expr[i]
+                    result.append(ch)
+                    i++
+                    if (isMysql && quote == '\'' && ch == '\\' && i < expr.length) {
+                        result.append(expr[i])
+                        i++
+                    } else if (ch == quote) {
+                        if (i < expr.length && expr[i] == quote) {
+                            result.append(expr[i])
+                            i++
+                        } else {
+                            break
+                        }
+                    }
+                }
+            }
+            c == '-' && i + 1 < expr.length && expr[i + 1] == '-' -> {
+                while (i < expr.length && expr[i] != '\n') {
+                    result.append(expr[i])
+                    i++
+                }
+            }
+            c == '/' && i + 1 < expr.length && expr[i + 1] == '*' -> {
+                result.append("/*")
+                i += 2
+                while (i < expr.length) {
+                    if (expr[i] == '*' && i + 1 < expr.length && expr[i + 1] == '/') {
+                        result.append("*/")
+                        i += 2
+                        break
+                    }
+                    result.append(expr[i])
+                    i++
+                }
+            }
+            c == '(' -> {
+                depth++
+                result.append(c)
+                i++
+            }
+            c == ')' -> {
+                if (depth == 1) {
+                    result.append(", ").append(extraValue)
+                }
+                if (depth > 0) depth--
+                result.append(c)
+                i++
+            }
+            else -> {
+                result.append(c)
+                i++
+            }
+        }
+    }
+    return result.toString()
+}
 
-internal fun validateExplainOptions(options: String) {
-    require(EXPLAIN_OPTIONS_REGEX.matches(options)) { "Invalid EXPLAIN options: $options" }
+private val EXPLAIN_OPTIONS_REGEX = Regex("^[A-Za-z0-9_,= \t]+$")
+private val EXPLAIN_ANALYZE_TOKEN_REGEX = Regex("\\bANALY[ZS]E\\b", RegexOption.IGNORE_CASE)
+
+internal fun validateExplainOptions(options: String, allowAnalyze: Boolean = true) {
+    require(options.isNotBlank() && EXPLAIN_OPTIONS_REGEX.matches(options)) { "Invalid EXPLAIN options: $options" }
+    if (!allowAnalyze) {
+        require(!EXPLAIN_ANALYZE_TOKEN_REGEX.containsMatchIn(options)) {
+            "EXPLAIN options must not contain ANALYZE; use the analyze parameter instead"
+        }
+    }
 }

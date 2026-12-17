@@ -12,17 +12,37 @@ import org.jetbrains.exposed.v1.core.Sequence
 import org.jetbrains.exposed.v1.core.Table
 import org.jetbrains.exposed.v1.core.transactions.currentTransaction
 import org.jetbrains.exposed.v1.core.vendors.ColumnMetadata
-import org.jetbrains.exposed.v1.core.vendors.inProperCase
+
+private fun String.isWrappedInQuotePair(open: Char, close: Char): Boolean {
+    if (length < 2 || first() != open || last() != close) return false
+    val end = length - 1
+    var i = 1
+    while (i < end) {
+        if (this[i] == close) {
+            if (i + 1 >= end || this[i + 1] != close) return false
+            i += 2
+        } else {
+            i++
+        }
+    }
+    return true
+}
+
+internal fun String.isQuotedIdentifier(): Boolean {
+    val trimmed = trim()
+    return trimmed.isWrappedInQuotePair('"', '"') ||
+        trimmed.isWrappedInQuotePair('`', '`') ||
+        trimmed.isWrappedInQuotePair('[', ']')
+}
 
 internal fun String.unquoteSingleOuter(): String {
     val trimmed = trim()
-    if (trimmed.length < 2) return trimmed
     return when {
-        trimmed.startsWith('"') && trimmed.endsWith('"') ->
+        trimmed.isWrappedInQuotePair('"', '"') ->
             trimmed.substring(1, trimmed.length - 1).replace("\"\"", "\"")
-        trimmed.startsWith('`') && trimmed.endsWith('`') ->
+        trimmed.isWrappedInQuotePair('`', '`') ->
             trimmed.substring(1, trimmed.length - 1).replace("``", "`")
-        trimmed.startsWith('[') && trimmed.endsWith(']') ->
+        trimmed.isWrappedInQuotePair('[', ']') ->
             trimmed.substring(1, trimmed.length - 1).replace("]]", "]")
         else -> trimmed
     }
@@ -123,12 +143,16 @@ abstract class MigrationUtilityApi : SchemaUtilityApi() {
      *
      * Rejects blank names, NUL/control characters, path separators, colons (Windows drive letters / NTFS ADS),
      * `.`, `..`, embedded `..`, leading or trailing dots, and Windows reserved device names (`CON`, `PRN`, `AUX`,
-     * `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, including before a dot such as `CON.sql`). Appends `.sql` when absent.
+     * `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, including before a dot such as `CON.sql`). Appends `.sql` when absent and
+     * enforces a maximum normalized length of [MAX_SCRIPT_NAME_LENGTH] ASCII characters (255 bytes `NAME_MAX`).
      * @suppress
      */
     @InternalApi
     protected fun validateScriptName(scriptName: String): String {
         require(scriptName.isNotBlank()) { "Migration scriptName must not be blank" }
+        require(scriptName.length <= MAX_SCRIPT_NAME_LENGTH) {
+            "Migration scriptName exceeds maximum length of $MAX_SCRIPT_NAME_LENGTH characters"
+        }
         require('\u0000' !in scriptName && '\n' !in scriptName && '\r' !in scriptName) {
             "Migration scriptName must not contain NUL or newline characters"
         }
@@ -145,12 +169,16 @@ abstract class MigrationUtilityApi : SchemaUtilityApi() {
         require(stem !in WINDOWS_RESERVED_NAMES) {
             "Migration scriptName must not use a reserved Windows device name"
         }
-        return if (scriptName.endsWith(".sql", ignoreCase = true)) scriptName else "$scriptName.sql"
+        val normalized = if (scriptName.endsWith(".sql", ignoreCase = true)) scriptName else "$scriptName.sql"
+        require(normalized.length <= MAX_SCRIPT_NAME_LENGTH) {
+            "Migration scriptName exceeds maximum length of $MAX_SCRIPT_NAME_LENGTH characters (got ${normalized.length})"
+        }
+        return normalized
     }
 
     /**
      * Adds `ALTER TABLE ... DROP COLUMN` statements for columns present in [existingColumns] that are not
-     * mapped on this [Table], respecting `DatabaseConfig.preserveIdentifierCasing`.
+     * mapped on this [Table], respecting `DatabaseConfig.preserveIdentifierCasing` and explicitly quoted column names.
      *
      * Must be called within an active thread-local transaction context.
      * @suppress
@@ -163,14 +191,20 @@ abstract class MigrationUtilityApi : SchemaUtilityApi() {
         val tr = currentTransaction()
         if (!tr.db.supportsAlterTableWithDropColumn) return destination
         val preserveCasing = tr.db.config.preserveIdentifierCasing
-        val mappedNames = HashSet<String>(columns.size)
+        val exactMappedNames = HashSet<String>(columns.size)
+        val lowerMappedNames = if (preserveCasing) null else HashSet<String>(columns.size)
         for (column in columns) {
-            val expected = column.nameUnquoted().unquoteSingleOuter()
-            mappedNames.add(if (preserveCasing) expected else expected.lowercase())
+            val expected = column.name.unquoteSingleOuter()
+            if (preserveCasing || column.name.isQuotedIdentifier()) {
+                exactMappedNames.add(expected)
+            } else {
+                lowerMappedNames!!.add(expected.lowercase())
+            }
         }
         for (columnMetadata in existingColumns) {
-            val lookup = if (preserveCasing) columnMetadata.name else columnMetadata.name.lowercase()
-            if (lookup !in mappedNames) {
+            val isMapped = columnMetadata.name in exactMappedNames ||
+                (lowerMappedNames != null && columnMetadata.name.lowercase() in lowerMappedNames)
+            if (!isMapped) {
                 destination.add(
                     "ALTER TABLE ${tr.identity(this)} DROP COLUMN " +
                         tr.db.identifierManager.quoteIdentifierWhenWrongCaseOrNecessary(columnMetadata.name)
@@ -181,34 +215,72 @@ abstract class MigrationUtilityApi : SchemaUtilityApi() {
     }
 
     /**
-     * Filters this set of sequence names and returns a [Sequence] for any missing from the database.
+     * Filters this set of sequence names and returns a [Sequence] for any missing from the database,
+     * respecting `DatabaseConfig.preserveIdentifierCasing` and explicitly quoted sequence names.
+     *
+     * Must be called within an active thread-local transaction context.
      * @suppress
      */
     @InternalApi
     protected fun Set<String>.filterMissingSequences(vararg tables: Table): List<Sequence> {
-        val existingProperCase = this.map { it.inProperCase() }.toSet()
-        val mappedSequences = tables.flatMap { table -> table.sequences }.toSet()
-        return mappedSequences.filterNot { it.identifier.inProperCase() in existingProperCase }
+        val tr = currentTransaction()
+        val preserveCasing = tr.db.config.preserveIdentifierCasing
+        val idManager = tr.db.identifierManager
+        val exactExisting = HashSet<String>(size)
+        val lowerExisting = if (preserveCasing) null else HashSet<String>(size)
+        for (existing in this) {
+            val unquoted = existing.unquoteSingleOuter()
+            exactExisting.add(unquoted)
+            lowerExisting?.add(unquoted.lowercase())
+        }
+        val mappedSequences = tables.flatMapTo(LinkedHashSet()) { table -> table.sequences }
+        return mappedSequences.filterNot { seq ->
+            val effective = seq.identifier.unquoteSingleOuter()
+            when {
+                preserveCasing -> effective in exactExisting
+                seq.name.isQuotedIdentifier() -> idManager.inProperCase(seq.identifier).unquoteSingleOuter() in exactExisting
+                else -> effective.lowercase() in lowerExisting!!
+            }
+        }
     }
 
     /**
      * Filters this set of sequence names and returns a [Sequence] for any present in the database,
-     * but not defined on a table object.
+     * but not defined on a table object, respecting `DatabaseConfig.preserveIdentifierCasing` and
+     * explicitly quoted sequence names.
+     *
+     * Must be called within an active thread-local transaction context.
      * @suppress
      */
     @InternalApi
     protected fun Set<String>.filterUnmappedSequences(vararg tables: Table): List<Sequence> {
-        val mappedSequencesNames = tables.flatMap { table ->
-            table.sequences.map { it.identifier.inProperCase() }
-        }.toSet()
-
-        return filter { it.inProperCase() !in mappedSequencesNames }
-            .map { Sequence(it) }
+        val tr = currentTransaction()
+        val preserveCasing = tr.db.config.preserveIdentifierCasing
+        val idManager = tr.db.identifierManager
+        val exactMapped = HashSet<String>()
+        val lowerMapped = if (preserveCasing) null else HashSet<String>()
+        for (table in tables) {
+            for (seq in table.sequences) {
+                val effective = seq.identifier.unquoteSingleOuter()
+                when {
+                    preserveCasing -> exactMapped.add(effective)
+                    seq.name.isQuotedIdentifier() -> exactMapped.add(idManager.inProperCase(seq.identifier).unquoteSingleOuter())
+                    else -> lowerMapped!!.add(effective.lowercase())
+                }
+            }
+        }
+        return filter { existing ->
+            val unquoted = existing.unquoteSingleOuter()
+            unquoted !in exactMapped && (lowerMapped == null || unquoted.lowercase() !in lowerMapped)
+        }.map { Sequence(it) }
     }
 
     companion object {
         /** Default maximum script size in bytes accepted by [readMigrationScript] (10 MiB). */
         const val DEFAULT_MAX_SCRIPT_BYTES: Long = 10L * 1024L * 1024L
+
+        /** Maximum normalized migration script filename length in ASCII bytes (including `.sql`). */
+        const val MAX_SCRIPT_NAME_LENGTH: Int = 255
 
         private const val READ_CHUNK_BYTES: Long = 8192L
         private val SAFE_SCRIPT_NAME_REGEX = Regex("^[A-Za-z0-9._-]+$")

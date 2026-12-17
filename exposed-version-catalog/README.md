@@ -2,6 +2,8 @@
 
 A [Gradle version catalog](https://docs.gradle.org/current/userguide/version_catalogs.html#sec:importing-published-catalog) for all published Exposed KMP modules under `com.xalitoria.exposed`.
 
+> **Snapshot status:** `2.0.0-kmp-SNAPSHOT` is not hosted on Maven Central. Add the Sonatype Central Portal snapshots repository and/or run `./gradlew publishToMavenLocal` and enable `mavenLocal()`.
+
 ## Usage
 
 Import the catalog in `settings.gradle.kts`:
@@ -10,6 +12,9 @@ Import the catalog in `settings.gradle.kts`:
 dependencyResolutionManagement {
     repositories {
         mavenCentral()
+        maven("https://central.sonatype.com/repository/maven-snapshots/")
+        // Or resolve a local build after running `./gradlew publishToMavenLocal`:
+        // mavenLocal()
     }
     versionCatalogs {
         create("exposedLibs") {
@@ -26,13 +31,14 @@ kotlin {
     sourceSets {
         commonMain.dependencies {
             implementation(exposedLibs.core)
-            implementation(exposedLibs.driver)
-            implementation(exposedLibs.driver.sqlite)
+            implementation(exposedLibs.driver.sqlite) // exposes exposed-driver transitively
             implementation(exposedLibs.kotlin.datetime)
         }
     }
 }
 ```
+
+> **Note on `exposedLibs.driver` subgroup:** Because `driver` is also the prefix for `driver-postgres` and `driver-sqlite`, Gradle generates `exposedLibs.driver` as a subgroup accessor implementing `ProviderConvertible`. You can pass `exposedLibs.driver` directly to `implementation(...)` (or call `exposedLibs.driver.asProvider()` where an explicit `Provider` is required). Concrete drivers (`exposedLibs.driver.sqlite`, `exposedLibs.driver.postgres`) already expose `exposed-driver` and `exposed-core` transitively via `api`.
 
 ## Available Accessors
 

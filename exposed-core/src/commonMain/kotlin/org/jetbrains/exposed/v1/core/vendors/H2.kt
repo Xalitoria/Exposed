@@ -21,9 +21,9 @@ internal object H2DataTypeProvider : DataTypeProvider() {
 
     override fun dateTimeType(): String {
         @OptIn(InternalApi::class)
-        val currentVersion = Version.from(
-            currentTransaction().db.fullVersion.substringBefore('(').trim()
-        )
+        val currentVersion = (currentDialect as? H2Dialect)?.fullVersion
+            ?: (currentTransaction().db.dialect as? H2Dialect)?.fullVersion
+            ?: Version.from(currentTransaction().db.fullVersion.substringBefore('(').trim())
 
         return if (currentVersion.covers(TIMESTAMP_BREAKING_VERSION)) timestampType() else "DATETIME(9)"
     }
@@ -34,24 +34,37 @@ internal object H2DataTypeProvider : DataTypeProvider() {
 
     override fun jsonBType(): String = "JSON"
 
-    override fun hexToDb(hexString: String): String = "X'$hexString'"
+    override fun hexToDb(hexString: String): String {
+        requireValidHexString(hexString)
+        return "X'$hexString'"
+    }
 }
 
 internal object H2FunctionProvider : FunctionProvider() {
     private val DatabaseDialect.isH2Oracle: Boolean
         get() = h2Mode == H2Dialect.H2CompatibilityMode.Oracle
 
-    override fun nextVal(seq: Sequence, builder: QueryBuilder) =
-        @OptIn(InternalApi::class)
-        when ((currentTransaction().db.dialect as H2Dialect).majorVersion) {
+    override fun nextVal(seq: Sequence, builder: QueryBuilder) {
+        val h2Dialect = currentDialect as? H2Dialect
+            ?: error("H2FunctionProvider.nextVal requires H2Dialect, but was ${currentDialect.name}")
+        when (h2Dialect.majorVersion) {
             H2Dialect.H2MajorVersion.Two -> builder {
                 append("NEXT VALUE FOR ${seq.identifier}")
             }
         }
+    }
 
     override fun <T> arraySlice(expression: Expression<T>, lower: Int?, upper: Int?, queryBuilder: QueryBuilder) {
         queryBuilder {
-            append("ARRAY_SLICE(", expression, ",$lower,$upper)")
+            append("ARRAY_SLICE(", expression, ",")
+            append(lower?.toString() ?: "1")
+            append(",")
+            if (upper != null) {
+                append(upper.toString())
+            } else {
+                append("CARDINALITY(", expression, ")")
+            }
+            append(")")
         }
     }
 
@@ -73,9 +86,12 @@ internal object H2FunctionProvider : FunctionProvider() {
         table.primaryKey?.columns?.let { primaryKeys ->
             uniqueCols += primaryKeys
         }
-        val h2Dialect = transaction.db.dialect as H2Dialect
+        val h2Dialect = (currentDialect as? H2Dialect)
+            ?: (transaction.db.dialect as? H2Dialect)
+            ?: error("H2FunctionProvider.insert requires H2Dialect, but was ${transaction.db.dialect.name}")
         val version = h2Dialect.version
-        val isMySQLMode = h2Dialect.h2Mode == H2Dialect.H2CompatibilityMode.MySQL
+        val isMySQLMode = h2Dialect.h2Mode == H2Dialect.H2CompatibilityMode.MySQL ||
+            h2Dialect.h2Mode == H2Dialect.H2CompatibilityMode.MariaDB
         @Suppress("MagicNumber")
         return when {
             // INSERT IGNORE support added in H2 version 1.4.197 (2018-03-18)
@@ -235,6 +251,11 @@ open class H2Dialect : VendorDialect(dialectName, H2DataTypeProvider, H2Function
         currentTransaction().db.version
     }
 
+    @OptIn(InternalApi::class)
+    internal val fullVersion: Version by lazy {
+        Version.from(currentTransaction().db.fullVersion.substringBefore('(').trim())
+    }
+
     /**
      * Returns the [H2MajorVersion] for the current H2 database being used.
      *
@@ -309,12 +330,15 @@ open class H2Dialect : VendorDialect(dialectName, H2DataTypeProvider, H2Function
         }
     }
 
-    override val name: String by lazy {
-        when (h2Mode) {
-            null -> dialectName
-            else -> "$dialectName (${h2Mode!!.name} Mode)"
+    override val name: String
+        get() {
+            @OptIn(InternalApi::class)
+            val mode = if (currentTransactionOrNull() != null) h2Mode else null
+            return when (mode) {
+                null -> dialectName
+                else -> "$dialectName (${mode.name} Mode)"
+            }
         }
-    }
 
     override val supportsMultipleGeneratedKeys: Boolean by lazy { resolveDelegatedDialect()?.supportsMultipleGeneratedKeys ?: false }
     override val supportsOnlyIdentifiersInGeneratedKeys: Boolean by lazy { resolveDelegatedDialect()?.supportsOnlyIdentifiersInGeneratedKeys ?: true }
@@ -357,9 +381,10 @@ open class H2Dialect : VendorDialect(dialectName, H2DataTypeProvider, H2Function
             )
             return ""
         }
-        if (index.functions != null) {
+        val functions = index.functions
+        if (!functions.isNullOrEmpty()) {
             exposedLogger.warn(
-                "Functional index on ${index.table.tableName} using ${index.functions.joinToString { it.toString() }} can't be created in H2"
+                "Functional index on ${index.table.tableName} using ${functions.joinToString { it.toString() }} can't be created in H2"
             )
             return ""
         }
@@ -369,7 +394,7 @@ open class H2Dialect : VendorDialect(dialectName, H2DataTypeProvider, H2Function
     override fun dropIndex(tableName: String, indexName: String, isUnique: Boolean, isPartialOrFunctional: Boolean): String {
         return if (isUnique) {
             "ALTER TABLE IF EXISTS ${identifierManager.quoteIfNecessary(tableName)} " +
-                "DROP CONSTRAINT IF EXISTS ${identifierManager.quoteIfNecessary(indexName)}"
+                "DROP CONSTRAINT IF EXISTS ${identifierManager.cutIfNecessaryAndQuote(indexName)}"
         } else {
             "DROP INDEX IF EXISTS ${identifierManager.cutIfNecessaryAndQuote(indexName)}"
         }
@@ -377,20 +402,22 @@ open class H2Dialect : VendorDialect(dialectName, H2DataTypeProvider, H2Function
 
     override fun createDatabase(name: String): String {
         @OptIn(InternalApi::class)
-        return "CREATE SCHEMA IF NOT EXISTS ${identifierManager.quoteIfNecessary(name.inProperCase())}"
+        return "CREATE SCHEMA IF NOT EXISTS ${identifierManager.quoteSingleIdentifier(name.inProperCase())}"
     }
 
     override fun listDatabases(): String = "SHOW SCHEMAS"
 
-    override fun modifyColumn(column: Column<*>, columnDiff: ColumnDiff): List<String> =
-        super.modifyColumn(column, columnDiff).map { it.replace("MODIFY COLUMN", "ALTER COLUMN") }
+    override fun modifyColumn(column: Column<*>, columnDiff: ColumnDiff): List<String> {
+        @OptIn(InternalApi::class)
+        return listOf("ALTER TABLE ${currentTransaction().identity(column.table)} ALTER COLUMN ${column.descriptionDdl(true)}")
+    }
 
     override fun dropDatabase(name: String): String {
         @OptIn(InternalApi::class)
-        return "DROP SCHEMA IF EXISTS ${identifierManager.quoteIfNecessary(name.inProperCase())}"
+        return "DROP SCHEMA IF EXISTS ${identifierManager.quoteSingleIdentifier(name.inProperCase())}"
     }
 
-    @Suppress("CyclomaticComplexMethod")
+    @Suppress("CyclomaticComplexMethod", "DEPRECATION")
     @Deprecated(
         "This method was moved to ExposedDatabaseMetadata and should not be used anymore from here.",
         ReplaceWith("currentDialectMetadata.areEquivalentColumnTypes(columnMetadataSqlType, columnMetadataJdbcType, columnType)")
@@ -473,11 +500,16 @@ open class H2Dialect : VendorDialect(dialectName, H2DataTypeProvider, H2Function
 
     override fun setColumnComment(column: Column<*>, comment: String?): List<String> {
         @OptIn(InternalApi::class)
-        val tableName = currentTransaction().identity(column.table)
-        // H2 only supports comments in MySQL/MariaDB compatibility mode
+        val tr = currentTransaction()
+        val tableName = tr.identity(column.table)
+        // H2 only supports inline comments in MySQL/MariaDB compatibility mode; clearing requires COMMENT ON COLUMN ... IS NULL
         return if (h2Mode == H2CompatibilityMode.MySQL || h2Mode == H2CompatibilityMode.MariaDB) {
-            val columnDef = column.withComment(comment).descriptionDdl(modify = true)
-            listOf("ALTER TABLE $tableName ALTER COLUMN $columnDef")
+            if (comment == null) {
+                listOf("COMMENT ON COLUMN ${tr.fullIdentity(column)} IS NULL")
+            } else {
+                val columnDef = column.withComment(comment).descriptionDdl(modify = true)
+                listOf("ALTER TABLE $tableName ALTER COLUMN $columnDef")
+            }
         } else {
             if (comment != null) {
                 exposedLogger.warn("H2 supports comments on columns only in MySQL/MariaDB mode. The comment on column of table $tableName could not be added.")

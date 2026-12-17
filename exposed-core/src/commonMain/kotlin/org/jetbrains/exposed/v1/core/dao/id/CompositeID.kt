@@ -37,7 +37,14 @@ class CompositeID private constructor() {
     }
 
     @Suppress("UNCHECKED_CAST")
-    operator fun <T : Any> get(column: Column<T>): T = values[column] as T
+    operator fun <T : Any> get(column: Column<T>): T {
+        if (column !in values) {
+            error("CompositeID does not contain a key mapping for column ${column.name}")
+        }
+        val value = values[column]
+            ?: error("CompositeID key mapping for column ${column.name} is null")
+        return value as T
+    }
 
     operator fun contains(column: Column<*>): Boolean = values.contains(column)
 
@@ -46,7 +53,7 @@ class CompositeID private constructor() {
     override fun hashCode(): Int = values.hashCode()
 
     override fun equals(other: Any?): Boolean {
-        if (other is EntityID<*>) return this == other._value
+        if (this === other) return true
         if (other !is CompositeID) return false
 
         return values == other.values

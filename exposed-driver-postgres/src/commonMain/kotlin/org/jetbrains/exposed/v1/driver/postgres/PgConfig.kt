@@ -74,6 +74,11 @@ enum class PgSslMode {
  * `bytea_output`, `standard_conforming_strings`, case-insensitive) are rejected.
  * @property allowCleartextAuth When `false` (default), [PostgresDriver] refuses `AuthenticationCleartextPassword`
  * challenges on non-TLS connections. Set to `true` (or pass `?allow_cleartext_auth=true`) only on trusted local networks.
+ * @property allowMd5Auth When `false` (default), [PostgresDriver] refuses `AuthenticationMD5Password`
+ * challenges on non-TLS connections to reduce downgrade risk. Set to `true` (or pass `?allow_md5_auth=true`)
+ * only for trusted local networks or legacy servers without TLS.
+ * @property maxScramIterations Maximum accepted SCRAM-SHA-256 PBKDF2 iteration count in
+ * `[MIN_SCRAM_ITERATIONS..MAX_SCRAM_ITERATIONS]` (default [DEFAULT_MAX_SCRAM_ITERATIONS]).
  */
 data class PgConfig(
     val host: String = "localhost",
@@ -87,7 +92,9 @@ data class PgConfig(
     val connectTimeoutMs: Long = 10_000L,
     val socketTimeoutMs: Long = 0L,
     val extraParams: Map<String, String> = emptyMap(),
-    val allowCleartextAuth: Boolean = false
+    val allowCleartextAuth: Boolean = false,
+    val allowMd5Auth: Boolean = false,
+    val maxScramIterations: Int = DEFAULT_MAX_SCRAM_ITERATIONS
 ) {
     init {
         require(host.isNotBlank()) { "PostgreSQL host must not be blank" }
@@ -102,19 +109,36 @@ data class PgConfig(
         require('\u0000' !in password) { "PostgreSQL password must not contain NUL byte" }
         require('\u0000' !in database) { "PostgreSQL database must not contain NUL byte" }
         require('\u0000' !in applicationName) { "PostgreSQL applicationName must not contain NUL byte" }
+        require(maxScramIterations in MIN_SCRAM_ITERATIONS..MAX_SCRAM_ITERATIONS) {
+            "maxScramIterations must be in $MIN_SCRAM_ITERATIONS..$MAX_SCRAM_ITERATIONS, got $maxScramIterations"
+        }
         for ((k, v) in extraParams) {
             require(k.isNotBlank()) { "PostgreSQL startup parameter key must not be blank" }
             require('\u0000' !in k && '\u0000' !in v) { "PostgreSQL startup parameter must not contain NUL byte" }
-            require(k.lowercase() !in PROTECTED_STARTUP_PARAMS) {
+            val lower = k.lowercase()
+            require(lower !in PROTECTED_STARTUP_PARAMS) {
                 "PostgreSQL startup parameter '$k' is managed by the driver and cannot be overridden via extraParams"
+            }
+            if (lower == "options") {
+                validatePgOptions(v)
             }
         }
     }
 
     val url: String
         get() {
-            val formattedHost = if (':' in host && !host.startsWith('[')) "[$host]" else host
-            return "postgresql://$formattedHost:$port/$database"
+            val formattedHost = if (':' in host) {
+                val bare = if (host.startsWith('[') && host.endsWith(']')) {
+                    host.substring(1, host.length - 1)
+                } else {
+                    host
+                }
+                "[${bare.replace("%", "%25")}]"
+            } else {
+                host
+            }
+            val encodedDb = percentEncodePathSegment(database)
+            return "postgresql://$formattedHost:$port/$encodedDb"
         }
 
     override fun toString(): String {
@@ -122,11 +146,15 @@ data class PgConfig(
         return "PgConfig(host=$host, port=$port, database=$database, user=$user, password=$redacted, " +
             "applicationName=$applicationName, maxConnections=$maxConnections, sslMode=$sslMode, " +
             "connectTimeoutMs=$connectTimeoutMs, socketTimeoutMs=$socketTimeoutMs, extraParams=$extraParams, " +
-            "allowCleartextAuth=$allowCleartextAuth)"
+            "allowCleartextAuth=$allowCleartextAuth, allowMd5Auth=$allowMd5Auth, maxScramIterations=$maxScramIterations)"
     }
 
     companion object {
         private const val MAX_TIMEOUT_SECONDS = Long.MAX_VALUE / 1000L
+
+        const val MIN_SCRAM_ITERATIONS: Int = 4096
+        const val DEFAULT_MAX_SCRAM_ITERATIONS: Int = 100_000
+        const val MAX_SCRAM_ITERATIONS: Int = 1_000_000
 
         internal val PROTECTED_STARTUP_PARAMS = setOf(
             "user",
@@ -137,6 +165,22 @@ data class PgConfig(
             "standard_conforming_strings"
         )
 
+        private val UNSUPPORTED_URL_PARAMS = setOf(
+            "hostaddr",
+            "sslnegotiation",
+            "target_session_attrs",
+            "service",
+            "passfile",
+            "krbsrvname",
+            "sslcompression",
+            "sslcrldir",
+            "require_auth",
+            "requirepeer",
+            "sslminprotocolversion",
+            "sslmaxprotocolversion",
+            "sslkeylogfile"
+        )
+
         private val CLIENT_ONLY_URL_PARAMS = setOf(
             "sslmode",
             "ssl",
@@ -145,8 +189,6 @@ data class PgConfig(
             "sslrootcert",
             "sslcrl",
             "sslpassword",
-            "sslcompression",
-            "sslnegotiation",
             "connect_timeout",
             "connecttimeout",
             "socket_timeout",
@@ -154,14 +196,11 @@ data class PgConfig(
             "application_name",
             "applicationname",
             "allow_cleartext_auth",
-            "target_session_attrs",
+            "allow_md5_auth",
+            "max_scram_iterations",
             "channel_binding",
             "gssencmode",
-            "krbsrvname",
-            "service",
-            "passfile",
             "host",
-            "hostaddr",
             "port",
             "dbname",
             "database",
@@ -173,6 +212,7 @@ data class PgConfig(
         private data class ParsedHostPort(
             val host: String,
             val port: Int,
+            val hasExplicitHost: Boolean,
             val hasExplicitPort: Boolean
         )
 
@@ -186,19 +226,23 @@ data class PgConfig(
          *   (including RFC 6874 percent-encoded zone IDs such as `[fe80::1%25eth0]`), and `#fragment` stripping.
          * - `connect_timeout` and `socket_timeout` (and camelCase aliases) are specified in **seconds** and
          *   converted to milliseconds (rejected if negative or exceeding `Long.MAX_VALUE / 1000`).
-         * - `ssl=true` upgrades [PgSslMode.DISABLE] or [PgSslMode.PREFER] to [PgSslMode.REQUIRE] and never
-         *   downgrades a stricter `sslmode`.
-         * - `allow_cleartext_auth=true` enables cleartext password auth over non-TLS connections.
-         * - **Fail-closed security parameters**: `sslrootcert`, `sslcert`, `sslkey`, `sslcrl`, `sslpassword`,
+         * - `ssl` and `sslmode` are reconciled once after parsing all query parameters (order-independent):
+         *   `ssl=true` upgrades omitted/[PgSslMode.DISABLE]/[PgSslMode.PREFER] to [PgSslMode.REQUIRE] and never
+         *   downgrades a stricter `sslmode`; `ssl=false` never downgrades an explicit `sslmode`.
+         * - `allow_cleartext_auth=true` and `allow_md5_auth=true` enable cleartext / MD5 password auth over non-TLS connections.
+         * - `max_scram_iterations` overrides [PgConfig.maxScramIterations].
+         * - **Fail-closed security/routing parameters**: `sslrootcert`, `sslcert`, `sslkey`, `sslcrl`, `sslpassword`,
+         *   `hostaddr`, `sslnegotiation`, `target_session_attrs`, `service`, `passfile`, `krbsrvname`, `sslcompression`,
+         *   `sslcrldir`, `require_auth`, `requirepeer`, `sslminprotocolversion`, `sslmaxprotocolversion`, `sslkeylogfile`,
          *   `channel_binding` (other than `disable` or `prefer`), and `gssencmode` (other than `disable` or
-         *   `prefer`) are unsupported and throw [IllegalArgumentException].
+         *   `prefer`) are unsupported and throw [IllegalArgumentException] without echoing parameter values.
          * - Other recognized `libpq` client-only parameters are stripped from [extraParams].
          * - Parse errors never echo raw URLs, credentials, or percent-encoded tokens.
          */
         fun fromUrl(url: String): PgConfig {
             val withoutScheme = when {
-                url.startsWith("postgresql://") -> url.removePrefix("postgresql://")
-                url.startsWith("postgres://") -> url.removePrefix("postgres://")
+                url.startsWith("postgresql://", ignoreCase = true) -> url.substring("postgresql://".length)
+                url.startsWith("postgres://", ignoreCase = true) -> url.substring("postgres://".length)
                 else -> {
                     val sepIdx = url.indexOf("://")
                     val schemePrefix = if (sepIdx in 1..32) url.substring(0, sepIdx) else null
@@ -226,11 +270,9 @@ data class PgConfig(
                 null to authority
             }
 
-            var user = if (userInfo != null) {
-                percentDecode(userInfo.substringBefore(':')).ifEmpty { "postgres" }
-            } else {
-                "postgres"
-            }
+            val decodedUser = userInfo?.substringBefore(':')?.let { percentDecode(it) }?.ifEmpty { null }
+            var user = decodedUser ?: "postgres"
+            val hasExplicitPassword = userInfo != null && ':' in userInfo
             var password = if (userInfo != null && ':' in userInfo) {
                 percentDecode(userInfo.substringAfter(':'))
             } else {
@@ -240,15 +282,18 @@ data class PgConfig(
             val parsedHostPort = parseHostPort(hostPort)
             var host = parsedHostPort.host
             var port = parsedHostPort.port
+            val hasExplicitHost = parsedHostPort.hasExplicitHost
             val hasExplicitPort = parsedHostPort.hasExplicitPort
             var database = rawPathPart?.let { percentDecode(it) }?.ifEmpty { null } ?: "postgres"
-            var sslMode = PgSslMode.DISABLE
-            var explicitSslMode = false
+            var parsedSslMode: PgSslMode? = null
+            var sslFlag: Boolean? = null
             var applicationName = "exposed-kmp"
             var connectTimeoutMs = 10_000L
             var socketTimeoutMs = 0L
             var maxConnections = 10
             var allowCleartextAuth = false
+            var allowMd5Auth = false
+            var maxScramIterations = DEFAULT_MAX_SCRAM_ITERATIONS
             val extra = LinkedHashMap<String, String>()
 
             if (!queryPart.isNullOrEmpty()) {
@@ -259,27 +304,17 @@ data class PgConfig(
                     val value = percentDecode(if (eqIdx >= 0) kv.substring(eqIdx + 1) else "")
                     val lowerKey = key.lowercase()
                     when (lowerKey) {
-                        "sslmode" -> {
-                            sslMode = PgSslMode.parse(value)
-                            explicitSslMode = true
-                        }
-                        "ssl" -> when (value.trim().lowercase()) {
-                            "true", "1", "yes", "on" -> {
-                                if (sslMode == PgSslMode.DISABLE || sslMode == PgSslMode.PREFER) {
-                                    sslMode = PgSslMode.REQUIRE
-                                }
-                            }
-                            "false", "0", "no", "off" -> {
-                                if (!explicitSslMode) {
-                                    sslMode = PgSslMode.DISABLE
-                                }
-                            }
-                            else -> throw IllegalArgumentException("Invalid boolean value for ssl parameter")
-                        }
+                        "sslmode" -> parsedSslMode = PgSslMode.parse(value)
+                        "ssl" -> sslFlag = parseBooleanParam(value, "ssl")
                         "sslrootcert", "sslcert", "sslkey", "sslcrl", "sslpassword" -> {
                             throw IllegalArgumentException(
                                 "Unsupported PostgreSQL security URL parameter '$lowerKey': " +
                                     "custom TLS certificate, key, and CRL configuration is not supported"
+                            )
+                        }
+                        in UNSUPPORTED_URL_PARAMS -> {
+                            throw IllegalArgumentException(
+                                "Unsupported PostgreSQL security/routing URL parameter '$lowerKey'"
                             )
                         }
                         "channel_binding" -> {
@@ -298,10 +333,11 @@ data class PgConfig(
                                 )
                             }
                         }
-                        "allow_cleartext_auth" -> allowCleartextAuth = when (value.trim().lowercase()) {
-                            "true", "1", "yes", "on" -> true
-                            "false", "0", "no", "off" -> false
-                            else -> throw IllegalArgumentException("Invalid boolean value for allow_cleartext_auth parameter")
+                        "allow_cleartext_auth" -> allowCleartextAuth = parseBooleanParam(value, "allow_cleartext_auth")
+                        "allow_md5_auth" -> allowMd5Auth = parseBooleanParam(value, "allow_md5_auth")
+                        "max_scram_iterations" -> {
+                            maxScramIterations = value.toIntOrNull()
+                                ?: throw IllegalArgumentException("Invalid max_scram_iterations parameter")
                         }
                         "connect_timeout", "connecttimeout" -> {
                             val sec = value.toLongOrNull()
@@ -320,10 +356,20 @@ data class PgConfig(
                             socketTimeoutMs = sec * 1000L
                         }
                         "application_name", "applicationname" -> if (value.isNotEmpty()) applicationName = value
-                        "user" -> if (userInfo == null && value.isNotEmpty()) user = value
-                        "password" -> if (userInfo == null || ':' !in userInfo) password = value
+                        "user" -> if (decodedUser == null && value.isNotEmpty()) user = value
+                        "password" -> if (!hasExplicitPassword) password = value
                         "dbname" -> if (rawPathPart.isNullOrEmpty() && value.isNotEmpty()) database = value
-                        "host" -> if (hostPort.isEmpty() && value.isNotEmpty()) host = value
+                        "host" -> if (!hasExplicitHost && value.isNotEmpty()) {
+                            require(',' !in value) { "Multiple hosts in PostgreSQL URL are not supported" }
+                            host = if (value.startsWith('[')) {
+                                require(value.endsWith(']') && value.length > 2) {
+                                    "Malformed IPv6 host literal in PostgreSQL URL"
+                                }
+                                value.substring(1, value.length - 1)
+                            } else {
+                                value
+                            }
+                        }
                         "port" -> if (!hasExplicitPort && value.isNotEmpty()) {
                             port = value.toIntOrNull()
                                 ?: throw IllegalArgumentException("Invalid PostgreSQL port parameter")
@@ -339,6 +385,15 @@ data class PgConfig(
                 }
             }
 
+            val sslMode = when {
+                sslFlag == true -> when (parsedSslMode) {
+                    null, PgSslMode.DISABLE, PgSslMode.PREFER -> PgSslMode.REQUIRE
+                    PgSslMode.REQUIRE, PgSslMode.VERIFY_CA, PgSslMode.VERIFY_FULL -> parsedSslMode
+                }
+                parsedSslMode != null -> parsedSslMode
+                else -> PgSslMode.DISABLE
+            }
+
             return PgConfig(
                 host = host,
                 port = port,
@@ -351,47 +406,184 @@ data class PgConfig(
                 connectTimeoutMs = connectTimeoutMs,
                 socketTimeoutMs = socketTimeoutMs,
                 extraParams = extra,
-                allowCleartextAuth = allowCleartextAuth
+                allowCleartextAuth = allowCleartextAuth,
+                allowMd5Auth = allowMd5Auth,
+                maxScramIterations = maxScramIterations
             )
         }
 
+        private fun parseBooleanParam(value: String, paramName: String): Boolean = when (value.trim().lowercase()) {
+            "true", "1", "yes", "on" -> true
+            "false", "0", "no", "off" -> false
+            else -> throw IllegalArgumentException("Invalid boolean value for $paramName parameter")
+        }
+
+        private fun validatePgOptions(raw: String) {
+            val tokens = splitPgOptions(raw)
+            var i = 0
+            while (i < tokens.size) {
+                val token = tokens[i]
+                when {
+                    token.startsWith("--") && token.length > 2 -> {
+                        checkOptionAssignment(token.substring(2))
+                    }
+                    token.startsWith("-") && !token.startsWith("--") && token.length >= 2 -> {
+                        var j = 1
+                        while (j < token.length) {
+                            val flag = token[j]
+                            if (flag == 'c') {
+                                val assignment = if (j + 1 < token.length) {
+                                    token.substring(j + 1)
+                                } else if (i + 1 < tokens.size) {
+                                    tokens[++i]
+                                } else {
+                                    break
+                                }
+                                checkOptionAssignment(assignment)
+                                break
+                            }
+                            if (flag in POSTGRES_FLAGS_WITH_ARG) {
+                                if (j + 1 == token.length && i + 1 < tokens.size) {
+                                    i++
+                                }
+                                break
+                            }
+                            j++
+                        }
+                    }
+                }
+                i++
+            }
+        }
+
+        private val POSTGRES_FLAGS_WITH_ARG = setOf(
+            'B', 'C', 'D', 'd', 'f', 'h', 'k', 'N', 'p', 'r', 'S', 'T', 't', 'W'
+        )
+
+        private fun checkOptionAssignment(assignment: String) {
+            val key = assignment.substringBefore('=').trim().lowercase()
+            require(key !in PROTECTED_STARTUP_PARAMS) {
+                "PostgreSQL startup parameter '$key' is managed by the driver and cannot be overridden via options"
+            }
+        }
+
+        private fun splitPgOptions(raw: String): List<String> {
+            val tokens = mutableListOf<String>()
+            val current = StringBuilder()
+            var inToken = false
+            var i = 0
+            while (i < raw.length) {
+                val ch = raw[i]
+                when {
+                    ch == '\\' -> {
+                        inToken = true
+                        if (i + 1 < raw.length) {
+                            current.append(raw[i + 1])
+                            i += 2
+                        } else {
+                            i++
+                        }
+                    }
+                    ch.isWhitespace() -> {
+                        if (inToken) {
+                            tokens.add(current.toString())
+                            current.setLength(0)
+                            inToken = false
+                        }
+                        i++
+                    }
+                    else -> {
+                        inToken = true
+                        current.append(ch)
+                        i++
+                    }
+                }
+            }
+            if (inToken) {
+                tokens.add(current.toString())
+            }
+            return tokens
+        }
+
         private fun parseHostPort(hostPort: String): ParsedHostPort {
-            if (hostPort.isEmpty()) return ParsedHostPort("localhost", 5432, hasExplicitPort = false)
+            if (hostPort.isEmpty()) {
+                return ParsedHostPort("localhost", 5432, hasExplicitHost = false, hasExplicitPort = false)
+            }
+            require(',' !in hostPort) { "Multiple hosts in PostgreSQL URL are not supported" }
             if (hostPort.startsWith('[')) {
                 val closeBracket = hostPort.indexOf(']')
                 require(closeBracket > 1) { "Malformed IPv6 host literal in PostgreSQL URL" }
                 val ipv6Host = percentDecode(hostPort.substring(1, closeBracket))
+                require(',' !in ipv6Host) { "Multiple hosts in PostgreSQL URL are not supported" }
                 val remainder = hostPort.substring(closeBracket + 1)
                 return when {
-                    remainder.isEmpty() -> ParsedHostPort(ipv6Host, 5432, hasExplicitPort = false)
+                    remainder.isEmpty() -> {
+                        ParsedHostPort(ipv6Host, 5432, hasExplicitHost = true, hasExplicitPort = false)
+                    }
                     remainder.startsWith(':') -> {
                         val portStr = remainder.substring(1)
                         require(portStr.isNotEmpty()) { "Empty port in PostgreSQL URL" }
                         val port = portStr.toIntOrNull()
                             ?: throw IllegalArgumentException("Invalid port in PostgreSQL URL")
-                        ParsedHostPort(ipv6Host, port, hasExplicitPort = true)
+                        ParsedHostPort(ipv6Host, port, hasExplicitHost = true, hasExplicitPort = true)
                     }
                     else -> throw IllegalArgumentException("Unexpected characters after IPv6 host in PostgreSQL URL")
                 }
             }
             val colonIdx = hostPort.indexOf(':')
             if (colonIdx < 0) {
+                val decoded = percentDecode(hostPort)
+                require(',' !in decoded) { "Multiple hosts in PostgreSQL URL are not supported" }
                 return ParsedHostPort(
-                    host = percentDecode(hostPort).ifEmpty { "localhost" },
+                    host = decoded.ifEmpty { "localhost" },
                     port = 5432,
+                    hasExplicitHost = decoded.isNotEmpty(),
                     hasExplicitPort = false
                 )
             }
             require(hostPort.indexOf(':', colonIdx + 1) < 0) {
                 "Unbracketed IPv6 address or multiple ':' in PostgreSQL URL host"
             }
-            val host = percentDecode(hostPort.substring(0, colonIdx)).ifEmpty { "localhost" }
+            val decodedHost = percentDecode(hostPort.substring(0, colonIdx))
+            require(',' !in decodedHost) { "Multiple hosts in PostgreSQL URL are not supported" }
             val portStr = hostPort.substring(colonIdx + 1)
             require(portStr.isNotEmpty()) { "Empty port in PostgreSQL URL" }
             val port = portStr.toIntOrNull()
                 ?: throw IllegalArgumentException("Invalid port in PostgreSQL URL")
-            return ParsedHostPort(host, port, hasExplicitPort = true)
+            return ParsedHostPort(
+                host = decodedHost.ifEmpty { "localhost" },
+                port = port,
+                hasExplicitHost = decodedHost.isNotEmpty(),
+                hasExplicitPort = true
+            )
         }
+
+        private fun percentEncodePathSegment(input: String): String {
+            var needsEncoding = false
+            for (ch in input) {
+                if (!isUnreservedUriChar(ch)) {
+                    needsEncoding = true
+                    break
+                }
+            }
+            if (!needsEncoding) return input
+            val bytes = input.encodeToByteArray()
+            val hex = "0123456789ABCDEF"
+            val sb = StringBuilder(bytes.size + 16)
+            for (b in bytes) {
+                val v = b.toInt() and 0xFF
+                val ch = v.toChar()
+                if (v < 0x80 && isUnreservedUriChar(ch)) {
+                    sb.append(ch)
+                } else {
+                    sb.append('%').append(hex[v ushr 4]).append(hex[v and 0x0F])
+                }
+            }
+            return sb.toString()
+        }
+
+        private fun isUnreservedUriChar(ch: Char): Boolean =
+            ch in 'A'..'Z' || ch in 'a'..'z' || ch in '0'..'9' || ch == '-' || ch == '.' || ch == '_' || ch == '~'
 
         internal fun percentDecode(input: String): String {
             if ('%' !in input) return input

@@ -51,7 +51,7 @@ internal class TableDepthGraph(val tables: Iterable<Table>) {
             if (table in visited) return false
             recursion += table
             visited += table
-            return if (graph[table]!!.any { traverse(it) }) {
+            return if (graph[table].orEmpty().any { traverse(it) }) {
                 true
             } else {
                 recursion -= table

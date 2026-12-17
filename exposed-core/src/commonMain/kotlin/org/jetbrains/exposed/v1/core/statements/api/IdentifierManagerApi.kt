@@ -90,7 +90,7 @@ abstract class IdentifierManagerApi {
     /** Returns whether an SQL token should be wrapped in quotations and caches the returned value. */
     fun needQuotes(identity: String): Boolean {
         rejectNulByte(identity)
-        return checkedIdentitiesCache.getOrPut(identity.lowercase()) {
+        return checkedIdentitiesCache.getOrPut(identity) {
             !identity.isAlreadyQuoted() && (identity.isAKeyword() || !identity.isIdentifier())
         }
     }
@@ -119,20 +119,29 @@ abstract class IdentifierManagerApi {
             return !identity.isAlreadyQuoted()
         }
 
+        val preserveKeywordCasing = shouldPreserveKeywordCasing
+        if (!preserveKeywordCasing) {
+            return computeShouldQuoteIdentifier(identity, preserveKeywordCasing = false)
+        }
+
         return shouldQuoteIdentifiersCache.getOrPut(identity) {
-            val alreadyQuoted = identity.isAlreadyQuoted()
-            val alreadyLower = identity == identity.lowercase()
-            val alreadyUpper = identity == identity.uppercase()
-            when {
-                alreadyQuoted -> false
-                identity.isAKeyword() && shouldPreserveKeywordCasing -> true
-                supportsMixedIdentifiers -> false
-                alreadyLower && isLowerCaseIdentifiers -> false
-                alreadyUpper && isUpperCaseIdentifiers -> false
-                oracleVersion != OracleVersion.NonOracle -> false
-                supportsMixedQuotedIdentifiers && (!alreadyLower && !alreadyUpper) -> true
-                else -> false
-            }
+            computeShouldQuoteIdentifier(identity, preserveKeywordCasing = true)
+        }
+    }
+
+    private fun computeShouldQuoteIdentifier(identity: String, preserveKeywordCasing: Boolean): Boolean {
+        val alreadyQuoted = identity.isAlreadyQuoted()
+        val alreadyLower = identity == identity.lowercase()
+        val alreadyUpper = identity == identity.uppercase()
+        return when {
+            alreadyQuoted -> false
+            identity.isAKeyword() && preserveKeywordCasing -> true
+            supportsMixedIdentifiers -> false
+            alreadyLower && isLowerCaseIdentifiers -> false
+            alreadyUpper && isUpperCaseIdentifiers -> false
+            oracleVersion != OracleVersion.NonOracle -> false
+            supportsMixedQuotedIdentifiers && (!alreadyLower && !alreadyUpper) -> true
+            else -> false
         }
     }
 
@@ -147,19 +156,28 @@ abstract class IdentifierManagerApi {
             return identity
         }
 
+        val preserveKeywordCasing = shouldPreserveKeywordCasing
+        if (!preserveKeywordCasing) {
+            return computeInProperCase(identity, preserveKeywordCasing = false)
+        }
+
         return identifiersInProperCaseCache.getOrPut(identity) {
-            val alreadyQuoted = identity.isAlreadyQuoted()
-            when {
-                alreadyQuoted && supportsMixedQuotedIdentifiers -> identity
-                alreadyQuoted && isUpperCaseQuotedIdentifiers -> identity.uppercase()
-                alreadyQuoted && isLowerCaseQuotedIdentifiers -> identity.lowercase()
-                supportsMixedIdentifiers -> identity
-                identity.isAKeyword() && shouldPreserveKeywordCasing -> identity
-                oracleVersion != OracleVersion.NonOracle -> identity.uppercase()
-                isUpperCaseIdentifiers -> identity.uppercase()
-                isLowerCaseIdentifiers -> identity.lowercase()
-                else -> identity
-            }
+            computeInProperCase(identity, preserveKeywordCasing = true)
+        }
+    }
+
+    private fun computeInProperCase(identity: String, preserveKeywordCasing: Boolean): String {
+        val alreadyQuoted = identity.isAlreadyQuoted()
+        return when {
+            alreadyQuoted && supportsMixedQuotedIdentifiers -> identity
+            alreadyQuoted && isUpperCaseQuotedIdentifiers -> identity.uppercase()
+            alreadyQuoted && isLowerCaseQuotedIdentifiers -> identity.lowercase()
+            supportsMixedIdentifiers -> identity
+            identity.isAKeyword() && preserveKeywordCasing -> identity
+            oracleVersion != OracleVersion.NonOracle -> identity.uppercase()
+            isUpperCaseIdentifiers -> identity.uppercase()
+            isLowerCaseIdentifiers -> identity.lowercase()
+            else -> identity
         }
     }
 
@@ -227,14 +245,21 @@ abstract class IdentifierManagerApi {
         }
     }
 
+    private fun String.truncateSafely(limit: Int): String {
+        if (length <= limit) return this
+        if (limit <= 0) return ""
+        val end = if (this[limit - 1].isHighSurrogate()) limit - 1 else limit
+        return substring(0, end)
+    }
+
     private fun cutTokenIfNecessaryAndQuote(token: String, limit: Int): String {
         return if (token.isAlreadyQuoted()) {
             val q = quoteString
             val unquoted = token.substring(q.length, token.length - q.length).replace("$q$q", q)
-            val truncated = if (unquoted.length > limit) unquoted.take(limit) else unquoted
-            quote(truncated)
+            quote(unquoted.truncateSafely(limit))
         } else {
-            quoteTokenIfNecessary(if (token.length > limit) token.take(limit) else token)
+            val truncated = token.truncateSafely(limit)
+            if (truncated.isAlreadyQuoted()) quote(truncated) else quoteTokenIfNecessary(truncated)
         }
     }
 
@@ -261,20 +286,28 @@ private class IdentifiersCache<V : Any>(initialCapacity: Int = 100, private val 
     private val lock = PlatformLock()
     private val delegate = LinkedHashMap<String, V>(initialCapacity)
 
-    inline fun getOrPut(key: String, defaultValue: () -> V): V = lock.withLock {
-        val existing = delegate.remove(key)
-        if (existing != null) {
-            delegate[key] = existing
-            return existing
+    inline fun getOrPut(key: String, defaultValue: () -> V): V {
+        val cached = lock.withLock {
+            delegate.remove(key)?.also { delegate[key] = it }
         }
-        val value = defaultValue()
-        if (delegate.size >= cacheSize) {
-            val eldestKey = delegate.keys.firstOrNull()
-            if (eldestKey != null) {
-                delegate.remove(eldestKey)
+        if (cached != null) return cached
+
+        val computed = defaultValue()
+        return lock.withLock {
+            val existing = delegate.remove(key)
+            if (existing != null) {
+                delegate[key] = existing
+                existing
+            } else {
+                if (delegate.size >= cacheSize) {
+                    val eldestKey = delegate.keys.firstOrNull()
+                    if (eldestKey != null) {
+                        delegate.remove(eldestKey)
+                    }
+                }
+                delegate[key] = computed
+                computed
             }
         }
-        delegate[key] = value
-        value
     }
 }

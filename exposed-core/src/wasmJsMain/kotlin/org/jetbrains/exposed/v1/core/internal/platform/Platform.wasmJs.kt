@@ -11,10 +11,14 @@ import kotlin.coroutines.CoroutineContext
 import kotlin.js.JsAny
 import kotlin.js.js
 
-private fun wasmJsCryptoRandomBytes(len: Int): JsAny =
-    js("(() => { const c = globalThis.crypto; if (!c || typeof c.getRandomValues !== 'function') { throw new Error('Web Crypto API (globalThis.crypto.getRandomValues) is not available'); } const a = new Uint8Array(len); c.getRandomValues(a); return a; })()")
+private fun wasmJsAllocUint8Array(len: Int): JsAny = js("new Uint8Array(len)")
+
+private fun wasmJsFillRandomBytes(buf: JsAny, len: Int): Boolean =
+    js("(() => { const c = typeof globalThis !== 'undefined' ? globalThis.crypto : undefined; if (!c || typeof c.getRandomValues !== 'function') { return false; } const view = len === buf.length ? buf : buf.subarray(0, len); c.getRandomValues(view); return true; })()")
 
 private fun wasmJsUint8Get(arr: JsAny, i: Int): Int = js("arr[i]")
+
+private fun wasmJsUint8Zero(arr: JsAny): Unit = js("(() => { arr.fill(0); })()")
 
 @InternalApi
 actual val PlatformIoDispatcher: CoroutineDispatcher = Dispatchers.Default
@@ -24,14 +28,25 @@ actual fun secureRandomBytes(size: Int): ByteArray {
     require(size >= 0) { "size must be non-negative: $size" }
     if (size == 0) return ByteArray(0)
     val out = ByteArray(size)
-    var offset = 0
-    while (offset < size) {
-        val chunkLen = minOf(65536, size - offset)
-        val arr = wasmJsCryptoRandomBytes(chunkLen)
-        for (i in 0 until chunkLen) {
-            out[offset + i] = wasmJsUint8Get(arr, i).toByte()
+    val bufSize = minOf(65536, size)
+    val buf = wasmJsAllocUint8Array(bufSize)
+    try {
+        var offset = 0
+        while (offset < size) {
+            val chunkLen = minOf(bufSize, size - offset)
+            val filled = try {
+                wasmJsFillRandomBytes(buf, chunkLen)
+            } catch (e: Throwable) {
+                throw IllegalStateException("Web Crypto API (globalThis.crypto.getRandomValues) failed: ${e.message}", e)
+            }
+            check(filled) { "Web Crypto API (globalThis.crypto.getRandomValues) is not available" }
+            for (i in 0 until chunkLen) {
+                out[offset + i] = wasmJsUint8Get(buf, i).toByte()
+            }
+            offset += chunkLen
         }
-        offset += chunkLen
+    } finally {
+        wasmJsUint8Zero(buf)
     }
     return out
 }
@@ -44,18 +59,14 @@ actual class PlatformLock actual constructor() {
 
 @InternalApi
 actual class ConcurrentMap<K : Any, V : Any> private constructor(
-    private val delegate: HashMap<K, V>
+    private val delegate: SnapshotMutableMap<K, V>
 ) : MutableMap<K, V> by delegate {
-    actual constructor() : this(HashMap())
+    actual constructor() : this(SnapshotMutableMap())
 
-    actual fun putIfAbsent(key: K, value: V): V? {
-        val existing = delegate[key]
-        if (existing == null) {
-            delegate[key] = value
-            return null
-        }
-        return existing
-    }
+    actual fun putIfAbsent(key: K, value: V): V? = delegate.putIfAbsent(key, value)
+    override fun equals(other: Any?): Boolean = this === other || (other is Map<*, *> && delegate == other)
+    override fun hashCode(): Int = delegate.hashCode()
+    override fun toString(): String = delegate.toString()
 }
 
 @InternalApi

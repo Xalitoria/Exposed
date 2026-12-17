@@ -8,7 +8,6 @@ import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.withContext
 import org.jetbrains.exposed.v1.core.Column
 import org.jetbrains.exposed.v1.core.ColumnSet
-import org.jetbrains.exposed.v1.core.CompositeColumn
 import org.jetbrains.exposed.v1.core.Expression
 import org.jetbrains.exposed.v1.core.IColumnType
 import org.jetbrains.exposed.v1.core.InternalApi
@@ -86,7 +85,8 @@ suspend fun <ID : Any, T : IdTable<ID>> T.insertIgnoreAndGetId(
 }
 
 private fun dialectSupportsReturning(tx: KmpTransaction): Boolean = when (tx.db.dialect) {
-    is PostgreSQLDialect, is MariaDBDialect -> true
+    is PostgreSQLDialect -> true
+    is MariaDBDialect -> tx.db.version.covers(10, 5, 0)
     is SQLiteDialect -> tx.db.version.covers(3, 35, 0)
     else -> false
 }
@@ -128,23 +128,33 @@ private suspend fun <Key : Any> executeInsert(
         val returningCols = if (!fetchGeneratedValues) {
             emptyList()
         } else if (useReturningDialect) {
-            table.columns.filter { col ->
-                col.columnType.isAutoInc ||
-                    col.isDatabaseGenerated() ||
-                    (col.defaultValueInDb() != null && col !in suppliedCols) ||
-                    (col in suppliedCols && supplied.firstOrNull { it.first == col }?.second is Expression<*>)
+            if (statement is UpsertStatement<*>) {
+                table.columns
+            } else {
+                table.columns.filter { col ->
+                    col.columnType.isAutoInc ||
+                        col.isDatabaseGenerated() ||
+                        (col.defaultValueInDb() != null && col !in suppliedCols) ||
+                        (col in suppliedCols && supplied.firstOrNull { it.first == col }?.second is Expression<*>)
+                }
             }
         } else {
             autoIncCols
         }
 
         val useRet = fetchGeneratedValues && returningCols.isNotEmpty() && useReturningDialect
+        val returningColSet = if (useRet) returningCols.toSet() else emptySet()
+        val effectiveArgMap = if (useRet && returningColSet.isNotEmpty()) {
+            argMap.filterValues { it !in returningColSet }
+        } else {
+            argMap
+        }
         val sql = if (useRet) {
             tx.db.dialect.functionProvider.returning(baseSql, returningCols, tx)
         } else {
             baseSql
         }
-        InsertPlan(sql, preparedArgs, returningCols, useRet, argMap)
+        InsertPlan(sql, preparedArgs, returningCols, useRet, effectiveArgMap)
     }
 
     val ctx = StatementContext(statement, argsList)
@@ -188,8 +198,8 @@ private suspend fun <Key : Any> executeInsert(
         if (useReturning) {
             val res = stmt.executeQuery()
             var rowCount = 0
-            try {
-                res.mapRows { row ->
+            res.use { r ->
+                r.mapRows { row ->
                     rowCount++
                     withThreadLocalTransaction(tx) {
                         keyColumns.forEachIndexed { idx, col ->
@@ -197,8 +207,6 @@ private suspend fun <Key : Any> executeInsert(
                         }
                     }
                 }.toList()
-            } finally {
-                res.close()
             }
             count = rowCount
         } else {
@@ -249,6 +257,18 @@ private data class InsertPlan(
     val argIndexToColumn: Map<Int, Column<*>>
 )
 
+private class BatchReturnPlan(
+    val returningCols: List<Column<*>>,
+    val projectedReturningCols: List<Column<*>>,
+    val projectedReturningSlots: IntArray,
+    val useRet: Boolean,
+    val hasNextVal: Boolean,
+    val fieldIndex: Map<Expression<*>, Int>,
+    val firstColSlots: IntArray,
+    val returningColSlots: IntArray,
+    val columnTypes: Array<IColumnType<*>?>
+)
+
 private class BatchChunkStatement(
     table: Table,
     private val sql: String,
@@ -285,7 +305,7 @@ suspend fun <T : Table, E> T.batchInsert(
         }
     }
 
-    val allRowData = batchStmt.arguments.orEmpty()
+    val allRowData = withThreadLocalTransaction(tx) { batchStmt.arguments.orEmpty() }
     if (allRowData.isEmpty()) return emptyList()
 
     // Fast paths when all rows share identical column/non-expression shapes.
@@ -347,32 +367,58 @@ suspend fun <T : Table, E> T.batchInsert(
     }
 
     if (uniformSimple && shouldReturnGeneratedValues && !ignore) {
-        val suppliedCols = firstCols.toSet()
         val useReturningDialect = dialectSupportsReturning(tx)
-        val returningCols = if (useReturningDialect) {
-            columns.filter { col ->
-                col.columnType.isAutoInc ||
-                    col.isDatabaseGenerated() ||
-                    (col.defaultValueInDb() != null && col !in suppliedCols)
+        val batchPlan = withThreadLocalTransaction(tx) {
+            val suppliedCols = firstCols.toSet()
+            val returningCols = if (useReturningDialect) {
+                columns.filter { col ->
+                    col.columnType.isAutoInc ||
+                        col.isDatabaseGenerated() ||
+                        (col.defaultValueInDb() != null && col !in suppliedCols)
+                }
+            } else {
+                columns.filter { it.columnType.isAutoInc }
             }
-        } else {
-            columns.filter { it.columnType.isAutoInc }
-        }
-        val useRet = returningCols.isNotEmpty() && useReturningDialect
-        val hasNextVal = autoIncColumn?.let { autoCol ->
-            autoCol !in suppliedCols && autoCol.autoIncColumnType?.nextValExpression != null
-        } == true
+            val useRet = returningCols.isNotEmpty() && useReturningDialect
+            val hasNextVal = autoIncColumn?.let { autoCol ->
+                autoCol !in suppliedCols && autoCol.autoIncColumnType?.nextValExpression != null
+            } == true
 
-        val fieldIndex = LinkedHashMap<Expression<*>, Int>(firstCols.size + returningCols.size)
-        val firstColSlots = IntArray(firstCols.size) { i ->
-            val col = firstCols[i]
-            fieldIndex[col] ?: fieldIndex.size.also { fieldIndex[col] = it }
+            val fieldIndex = LinkedHashMap<Expression<*>, Int>(firstCols.size + returningCols.size)
+            val firstColSlots = IntArray(firstCols.size) { i ->
+                val col = firstCols[i]
+                fieldIndex[col] ?: fieldIndex.size.also { fieldIndex[col] = it }
+            }
+            val returningColSlots = IntArray(returningCols.size) { i ->
+                val col = returningCols[i]
+                fieldIndex[col] ?: fieldIndex.size.also { fieldIndex[col] = it }
+            }
+            val projectedReturningCols = if (useRet) (firstCols + returningCols).distinct() else emptyList()
+            val projectedReturningSlots = IntArray(projectedReturningCols.size) { i ->
+                fieldIndex.getValue(projectedReturningCols[i])
+            }
+            val columnTypes = ResultRow.columnTypesOf(fieldIndex)
+            BatchReturnPlan(
+                returningCols = returningCols,
+                projectedReturningCols = projectedReturningCols,
+                projectedReturningSlots = projectedReturningSlots,
+                useRet = useRet,
+                hasNextVal = hasNextVal,
+                fieldIndex = fieldIndex,
+                firstColSlots = firstColSlots,
+                returningColSlots = returningColSlots,
+                columnTypes = columnTypes
+            )
         }
-        val returningColSlots = IntArray(returningCols.size) { i ->
-            val col = returningCols[i]
-            fieldIndex[col] ?: fieldIndex.size.also { fieldIndex[col] = it }
-        }
-        val columnTypes = ResultRow.columnTypesOf(fieldIndex)
+        val returningCols = batchPlan.returningCols
+        val projectedReturningCols = batchPlan.projectedReturningCols
+        val projectedReturningSlots = batchPlan.projectedReturningSlots
+        val useRet = batchPlan.useRet
+        val hasNextVal = batchPlan.hasNextVal
+        val fieldIndex = batchPlan.fieldIndex
+        val firstColSlots = batchPlan.firstColSlots
+        val returningColSlots = batchPlan.returningColSlots
+        val columnTypes = batchPlan.columnTypes
         val rowWidth = fieldIndex.size
 
         if (useRet && firstCols.isNotEmpty() && !hasNextVal) {
@@ -403,7 +449,7 @@ suspend fun <T : Table, E> T.batchInsert(
                         valuesSize = chunk.size,
                         transaction = tx
                     )
-                    tx.db.dialect.functionProvider.returning(baseSql, returningCols, tx) to qb.args
+                    tx.db.dialect.functionProvider.returning(baseSql, projectedReturningCols, tx) to qb.args
                 }
                 val ctx = StatementContext(BatchChunkStatement(this@batchInsert, sql, chunkArgs), chunkArgs)
                 tx.logAndNotifyBefore(ctx)
@@ -420,48 +466,40 @@ suspend fun <T : Table, E> T.batchInsert(
                 val start = TimeSource.Monotonic.markNow()
                 try {
                     tx.queryTimeout?.let { stmt.queryTimeoutSeconds = it }
-                    val chunkData = Array(chunk.size) { arrayOfNulls<Any?>(rowWidth) }
                     withThreadLocalTransaction(tx) {
                         var paramIndex = 0
                         for (rIdx in chunk.indices) {
                             val row = chunk[rIdx]
-                            val rowData = chunkData[rIdx]
                             for (cIdx in row.indices) {
                                 val (col, value) = row[cIdx]
                                 @Suppress("UNCHECKED_CAST")
                                 val typed = col.columnType as IColumnType<Any>
                                 val dbValue = typed.valueToDB(value)
                                 typed.setParameter(stmt, paramIndex + 1, dbValue)
-                                rowData[firstColSlots[cIdx]] = dbValue
                                 paramIndex++
                             }
                         }
                     }
                     tx.notifyStatementPrepared(stmt)
                     val res = stmt.executeQuery()
-                    var returnedCount = 0
-                    try {
-                        res.mapRows { row ->
-                            val rIdx = returnedCount++
-                            if (rIdx < chunkData.size) {
-                                val target = chunkData[rIdx]
-                                withThreadLocalTransaction(tx) {
-                                    for (kIdx in returningCols.indices) {
-                                        target[returningColSlots[kIdx]] =
-                                            returningCols[kIdx].columnType.readObject(row, kIdx + 1)
-                                    }
+                    val chunkRows = ArrayList<Array<Any?>>(chunk.size)
+                    res.use { r ->
+                        r.mapRows { row ->
+                            val rowData = arrayOfNulls<Any?>(rowWidth)
+                            withThreadLocalTransaction(tx) {
+                                for (kIdx in projectedReturningCols.indices) {
+                                    rowData[projectedReturningSlots[kIdx]] =
+                                        projectedReturningCols[kIdx].columnType.readObject(row, kIdx + 1)
                                 }
                             }
+                            chunkRows.add(rowData)
                         }.toList()
-                    } finally {
-                        res.close()
                     }
                     val elapsed = start.elapsedNow().inWholeMilliseconds
                     tx.logAndNotifyAfter(listOf(ctx), stmt, elapsed)
-                    val emitted = minOf(returnedCount, chunkData.size)
                     withThreadLocalTransaction(tx) {
-                        for (rIdx in 0 until emitted) {
-                            results.add(ResultRow.createFromValues(fieldIndex, chunkData[rIdx], columnTypes))
+                        for (rowData in chunkRows) {
+                            results.add(ResultRow.createFromValues(fieldIndex, rowData, columnTypes))
                         }
                     }
                 } catch (e: CancellationException) {
@@ -525,13 +563,19 @@ suspend fun <T : Table, E> T.batchInsert(
                 }
                 tx.notifyStatementPrepared(stmt)
                 val counts = stmt.executeBatch()
+                // Skip rows reported as unaffected (0) or EXECUTE_FAILED (-3, or any < -2);
+                // keep positive counts and SUCCESS_NO_INFO (-2).
+                fun isSkippedOrFailed(rIdx: Int): Boolean =
+                    rIdx < counts.size && (counts[rIdx] == 0 || counts[rIdx] < -2)
                 if (shouldRequestKeys) {
                     stmt.generatedKeys()?.use { keysRes ->
-                        var kRow = 0
+                        var rIdx = 0
                         keysRes.mapRows { row ->
-                            val rIdx = kRow++
+                            while (rIdx < allData.size && isSkippedOrFailed(rIdx)) {
+                                rIdx++
+                            }
                             if (rIdx < allData.size) {
-                                val target = allData[rIdx]
+                                val target = allData[rIdx++]
                                 withThreadLocalTransaction(tx) {
                                     for (kIdx in returningCols.indices) {
                                         target[returningColSlots[kIdx]] =
@@ -547,7 +591,7 @@ suspend fun <T : Table, E> T.batchInsert(
                 return withThreadLocalTransaction(tx) {
                     buildList(allData.size) {
                         for (rIdx in allData.indices) {
-                            if (rIdx >= counts.size || counts[rIdx] != 0) {
+                            if (!isSkippedOrFailed(rIdx)) {
                                 add(ResultRow.createFromValues(fieldIndex, allData[rIdx], columnTypes))
                             }
                         }
@@ -782,9 +826,14 @@ fun <T : Table> T.insertReturning(
     returning: List<Expression<*>> = columns,
     ignoreErrors: Boolean = false,
     body: T.(InsertStatement<Number>) -> Unit
-): Flow<ResultRow> = executeReturning {
-    val insertStmt = InsertStatement<Number>(this, isIgnore = ignoreErrors).apply { this@insertReturning.body(this) }
-    ReturningStatement(this, unrollExpressions(returning), insertStmt)
+): Flow<ResultRow> {
+    require(returning.isNotEmpty()) { "RETURNING clause requires at least one expression" }
+    return executeReturning {
+        val insertStmt = InsertStatement<Number>(this, isIgnore = ignoreErrors).apply { this@insertReturning.body(this) }
+        val unrolled = unrollExpressions(this, returning)
+        require(unrolled.isNotEmpty()) { "RETURNING clause requires at least one expression" }
+        ReturningStatement(this, unrolled, insertStmt)
+    }
 }
 
 /**
@@ -796,12 +845,17 @@ fun <T : Table> T.updateReturning(
     returning: List<Expression<*>> = columns,
     where: (() -> Op<Boolean>)? = null,
     body: T.(UpdateStatement) -> Unit
-): Flow<ResultRow> = executeReturning {
-    val updateStmt = UpdateStatement(this, null, where?.invoke()).apply {
-        this@updateReturning.body(this)
+): Flow<ResultRow> {
+    require(returning.isNotEmpty()) { "RETURNING clause requires at least one expression" }
+    return executeReturning {
+        val updateStmt = UpdateStatement(this, null, where?.invoke()).apply {
+            this@updateReturning.body(this)
+        }
+        if (updateStmt.firstDataSet.isEmpty()) return@executeReturning null
+        val unrolled = unrollExpressions(this, returning)
+        require(unrolled.isNotEmpty()) { "RETURNING clause requires at least one expression" }
+        ReturningStatement(this, unrolled, updateStmt)
     }
-    if (updateStmt.firstDataSet.isEmpty()) return@executeReturning null
-    ReturningStatement(this, unrollExpressions(returning), updateStmt)
 }
 
 /**
@@ -811,25 +865,26 @@ fun <T : Table> T.updateReturning(
 fun <T : Table> T.deleteReturning(
     returning: List<Expression<*>> = columns,
     where: (() -> Op<Boolean>)? = null
-): Flow<ResultRow> = executeReturning {
-    val deleteStmt = DeleteStatement(this, where?.invoke())
-    ReturningStatement(this, unrollExpressions(returning), deleteStmt)
-}
-
-private fun unrollExpressions(expressions: List<Expression<*>>): List<Expression<*>> = buildList {
-    for (expr in expressions) {
-        if (expr is CompositeColumn<*>) {
-            addAll(expr.getRealColumns())
-        } else {
-            add(expr)
-        }
+): Flow<ResultRow> {
+    require(returning.isNotEmpty()) { "RETURNING clause requires at least one expression" }
+    return executeReturning {
+        val deleteStmt = DeleteStatement(this, where?.invoke())
+        val unrolled = unrollExpressions(this, returning)
+        require(unrolled.isNotEmpty()) { "RETURNING clause requires at least one expression" }
+        ReturningStatement(this, unrolled, deleteStmt)
     }
 }
+
+private fun unrollExpressions(table: Table, expressions: List<Expression<*>>): List<Expression<*>> =
+    Slice(table, expressions).realFields
 
 @OptIn(InternalApi::class)
 private fun executeReturning(buildStatement: () -> ReturningStatement?): Flow<ResultRow> = flow {
     val tx = currentCoroutineKmpTransaction()
     val returningStatement = withThreadLocalTransaction(tx) { buildStatement() } ?: return@flow
+    require(returningStatement.returningExpressions.isNotEmpty()) {
+        "RETURNING clause requires at least one expression"
+    }
     val (sql, argsList) = withThreadLocalTransaction(tx) {
         val mainSql = returningStatement.mainStatement.prepareSQL(tx, prepared = true)
         val mainArgs = returningStatement.mainStatement.arguments().firstOrNull()?.toList() ?: emptyList()
@@ -845,7 +900,9 @@ private fun executeReturning(buildStatement: () -> ReturningStatement?): Flow<Re
     val ctx = StatementContext(returningStatement, argsList)
     tx.logAndNotifyBefore(ctx)
 
-    val mapping = buildExpressionColumnMapping(returningStatement.returningExpressions)
+    val mapping = withThreadLocalTransaction(tx) {
+        buildExpressionColumnMapping(returningStatement.returningExpressions)
+    }
     val conn = tx.connection()
     val stmt = try {
         conn.prepareStatement(sql, returnKeys = false)
@@ -874,26 +931,31 @@ private fun executeReturning(buildStatement: () -> ReturningStatement?): Flow<Re
         }
         val elapsed = start.elapsedNow().inWholeMilliseconds
         tx.logAndNotifyAfter(listOf(ctx), stmt, elapsed)
+        var inEmit = false
         try {
-            // Keep emit() outside SQL exception wrapping so AbortFlowException (first/firstOrNull/take) propagates intact.
-            val mappedFlow = result.mapRows { row ->
-                try {
+            result.use { res ->
+                // Track inEmit so emit() exceptions (including AbortFlowException from
+                // first/firstOrNull/take and user exceptions) propagate intact, while streaming
+                // cursor fetch SqlExceptions are wrapped in ExposedSQLException.
+                res.mapRows { row ->
                     withThreadLocalTransaction(tx) {
                         mapping.createResultRow(row)
                     }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: ExposedSQLException) {
-                    throw e
-                } catch (e: SqlException) {
-                    throw ExposedSQLException(e, listOf(ctx), tx)
+                }.collect { r ->
+                    if (r != null) {
+                        inEmit = true
+                        emit(r)
+                        inEmit = false
+                    }
                 }
             }
-            mappedFlow.collect { r ->
-                if (r != null) emit(r)
-            }
-        } finally {
-            result.close()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: ExposedSQLException) {
+            throw e
+        } catch (e: SqlException) {
+            if (inEmit) throw e
+            throw ExposedSQLException(e, listOf(ctx), tx)
         }
     } finally {
         withContext(NonCancellable) {

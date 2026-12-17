@@ -46,8 +46,10 @@ abstract class LocalDateColumnType<T> : ColumnType<T>(), IDateColumnType {
         is LocalDateTime -> value.date
         is OffsetDateTime -> value.date
         is Instant -> value.toLocalDateTime(TimeZone.UTC).date
-        is Int -> longToLocalDate(value.toLong())
         is Long -> longToLocalDate(value)
+        // Keep Double before Int: Kotlin/JS compiles both to `typeof === 'number'`.
+        is Double -> longToLocalDate(doubleToExactLong(value, "LocalDate"))
+        is Int -> longToLocalDate(value.toLong())
         is String -> LocalDate.parse(value.trim().substringBefore(' ').substringBefore('T').substringBefore('t'))
         else -> LocalDate.parse(value.toString().trim().substringBefore(' ').substringBefore('T').substringBefore('t'))
     }

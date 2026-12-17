@@ -6,6 +6,7 @@ import kotlinx.coroutines.ThreadContextElement
 import org.jetbrains.exposed.v1.core.InternalApi
 import org.jetbrains.exposed.v1.core.Transaction
 import org.jetbrains.exposed.v1.core.exposedLogger
+import org.jetbrains.exposed.v1.core.transactions.TransactionsHolder
 import org.jetbrains.exposed.v1.core.transactions.TransactionsHolderProvider
 import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
@@ -33,6 +34,9 @@ actual class ConcurrentMap<K : Any, V : Any> private constructor(
     actual constructor() : this(ConcurrentHashMap())
 
     actual fun putIfAbsent(key: K, value: V): V? = delegate.putIfAbsent(key, value)
+    override fun equals(other: Any?): Boolean = this === other || (other is Map<*, *> && delegate == other)
+    override fun hashCode(): Int = delegate.hashCode()
+    override fun toString(): String = delegate.toString()
 }
 
 @InternalApi
@@ -73,20 +77,20 @@ actual class PlatformLock actual constructor() {
 @InternalApi
 actual class TransactionContextElement actual constructor(
     actual val transaction: Transaction
-) : ThreadContextElement<Transaction?>, AbstractCoroutineContextElement(TransactionContextElementKey) {
+) : ThreadContextElement<TransactionsHolder?>, AbstractCoroutineContextElement(TransactionContextElementKey) {
 
-    override fun updateThreadContext(context: CoroutineContext): Transaction? {
-        val previousTransaction = TransactionsHolderProvider.holder.getTransactionOrNull()
-        if (previousTransaction === transaction || previousTransaction?.transactionId == transaction.transactionId) return null
+    override fun updateThreadContext(context: CoroutineContext): TransactionsHolder? {
+        val holder = TransactionsHolderProvider.holder
+        if (holder.getTransactionOrNull() === transaction) return null
 
-        TransactionsHolderProvider.holder.storeTransaction(transaction)
-        return transaction
+        holder.storeTransaction(transaction)
+        return holder
     }
 
-    override fun restoreThreadContext(context: CoroutineContext, oldState: Transaction?) {
-        if (oldState == null) return
+    override fun restoreThreadContext(context: CoroutineContext, oldState: TransactionsHolder?) {
+        val holder = oldState ?: return
 
-        val currentTransaction = TransactionsHolderProvider.holder.getTransactionOrNull()
+        val currentTransaction = holder.getTransactionOrNull()
         if (currentTransaction == null) {
             exposedLogger.warn(
                 "restoreThreadContext called for transaction ${transaction.transactionId} but stack is already empty."
@@ -94,14 +98,14 @@ actual class TransactionContextElement actual constructor(
             return
         }
 
-        if (currentTransaction !== transaction && currentTransaction.transactionId != transaction.transactionId) {
+        if (currentTransaction !== transaction) {
             exposedLogger.warn(
                 "restoreThreadContext called for transaction ${transaction.transactionId} but top of stack is ${currentTransaction.transactionId}."
             )
             return
         }
 
-        TransactionsHolderProvider.holder.removeTransaction()
+        holder.removeTransaction()
     }
 }
 

@@ -3,6 +3,8 @@ plugins {
     alias(libs.plugins.maven.publish)
 }
 
+description = "Gradle version catalog for all published Exposed KMP modules."
+
 val excludedFromCatalog = setOf(
     "exposed-version-catalog",
 )

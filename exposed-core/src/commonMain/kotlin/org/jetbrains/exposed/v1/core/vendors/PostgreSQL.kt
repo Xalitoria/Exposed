@@ -27,8 +27,9 @@ internal object PostgreSQLDataTypeProvider : DataTypeProvider() {
     override fun jsonBType(): String = "JSONB"
 
     override fun processForDefaultValue(e: Expression<*>): String = when (e) {
-        is LiteralOp<*> if (e.columnType is JsonColumnMarker && (currentDialect as? H2Dialect) == null) -> {
-            val cast = if (e.columnType.usesBinaryFormat) "::jsonb" else "::json"
+        is LiteralOp<*> if (e.columnType.unwrapTransform() is JsonColumnMarker && (currentDialect as? H2Dialect) == null) -> {
+            val jsonType = e.columnType.unwrapTransform() as JsonColumnMarker
+            val cast = if (jsonType.usesBinaryFormat) "::jsonb" else "::json"
             "${super.processForDefaultValue(e)}$cast"
         }
         is LiteralOp<*> if (
@@ -48,10 +49,25 @@ internal object PostgreSQLDataTypeProvider : DataTypeProvider() {
         else -> super.processForDefaultValue(e)
     }
 
-    override fun hexToDb(hexString: String): String = """E'\\x$hexString'"""
+    override fun booleanFromStringToBoolean(value: String): Boolean = when (value) {
+        "t", "T" -> true
+        "f", "F" -> false
+        else -> value.toBoolean()
+    }
+
+    override fun hexToDb(hexString: String): String {
+        requireValidHexString(hexString)
+        return """E'\\x$hexString'"""
+    }
 }
 
 internal object PostgreSQLFunctionProvider : FunctionProvider() {
+
+    /**
+     * **Note:** PostgreSQL's `RANDOM()` does not accept a seed argument; [seed] is ignored.
+     * Use `SETSEED(...)` in the session if a deterministic sequence is required.
+     */
+    override fun random(seed: Int?): String = "RANDOM()"
 
     override fun nextVal(seq: Sequence, builder: QueryBuilder): Unit = builder {
         append("NEXTVAL('", seq.identifier.escapeSingleQuotes(), "')")
@@ -145,9 +161,7 @@ internal object PostgreSQLFunctionProvider : FunctionProvider() {
     }
 
     override fun <T> second(expr: Expression<T>, queryBuilder: QueryBuilder): Unit = queryBuilder {
-        append("Extract(SECOND FROM ")
-        append(expr)
-        append(")")
+        append("CAST(FLOOR(EXTRACT(SECOND FROM ", expr, ")) AS INTEGER)")
     }
 
     override fun <T> arraySlice(expression: Expression<T>, lower: Int?, upper: Int?, queryBuilder: QueryBuilder) {
@@ -197,7 +211,8 @@ internal object PostgreSQLFunctionProvider : FunctionProvider() {
                 append(expression)
             }
         } else {
-            append("${jsonType.sqlType()}_EXTRACT_PATH")
+            val isJsonB = (jsonType.unwrapTransform() as? JsonColumnMarker)?.usesBinaryFormat == true
+            append(if (isJsonB) "JSONB_EXTRACT_PATH" else "JSON_EXTRACT_PATH")
             if (toScalar) append("_TEXT")
             append("(", expression, ", ")
             // a literal, not a bound parameter: PostgreSQL matches a GROUP BY expression to the select list by its text,
@@ -218,9 +233,9 @@ internal object PostgreSQLFunctionProvider : FunctionProvider() {
         path?.let {
             currentTransaction().throwUnsupportedException("PostgreSQL does not support a JSON path argument")
         }
-        val unwrappedType = (jsonType as? ColumnWithTransform<*, *>)?.originalColumnType ?: jsonType
-        val isNotJsonB = (unwrappedType as? JsonColumnMarker)?.usesBinaryFormat != true
-        val candidateNeedsCast = candidate !is QueryParameter || candidate.columnType is StringColumnType
+        val isNotJsonB = (jsonType.unwrapTransform() as? JsonColumnMarker)?.usesBinaryFormat != true
+        val candidateNeedsCast = candidate !is QueryParameter<*> ||
+            (candidate.columnType.unwrapTransform() as? JsonColumnMarker)?.usesBinaryFormat != true
         queryBuilder {
             append(target)
             if (isNotJsonB) append("::jsonb")
@@ -240,8 +255,7 @@ internal object PostgreSQLFunctionProvider : FunctionProvider() {
         if (path.size > 1) {
             currentTransaction().throwUnsupportedException("PostgreSQL does not support multiple JSON path arguments")
         }
-        val unwrappedType = (jsonType as? ColumnWithTransform<*, *>)?.originalColumnType ?: jsonType
-        val isNotJsonB = (unwrappedType as? JsonColumnMarker)?.usesBinaryFormat != true
+        val isNotJsonB = (jsonType.unwrapTransform() as? JsonColumnMarker)?.usesBinaryFormat != true
         queryBuilder {
             append("JSONB_PATH_EXISTS(")
             if (isNotJsonB) {
@@ -262,8 +276,7 @@ internal object PostgreSQLFunctionProvider : FunctionProvider() {
      * Binds [value] as a parameter cast to [type], since a bound parameter is not resolved to the type that the
      * function expects the way an untyped string literal is.
      *
-     * pgjdbc-ng cannot send a parameter that PostgreSQL infers as `jsonpath` or `jsonb`, so on that driver the
-     * parameter is first pinned to `text`.
+     * On [PostgreSQLNGDialect], parameters are first pinned to `text` so PostgreSQL can infer `jsonpath` or `jsonb`.
      */
     private fun QueryBuilder.appendCastStringArgument(value: String, type: String) {
         if (currentDialect is PostgreSQLNGDialect) {
@@ -290,6 +303,19 @@ internal object PostgreSQLFunctionProvider : FunctionProvider() {
     }
 
     override fun update(
+        target: Table,
+        columnsAndValues: List<Pair<Column<*>, Any?>>,
+        limit: Int?,
+        where: Op<Boolean>?,
+        transaction: Transaction
+    ): String {
+        if (limit != null) {
+            transaction.throwUnsupportedException("PostgreSQL doesn't support LIMIT in UPDATE clause.")
+        }
+        return super.update(target, columnsAndValues, null, where, transaction)
+    }
+
+    override fun update(
         targets: Join,
         columnsAndValues: List<Pair<Column<*>, Any?>>,
         limit: Int?,
@@ -310,12 +336,8 @@ internal object PostgreSQLFunctionProvider : FunctionProvider() {
             registerArgument(col, value)
         }
 
-        appendJoinPartForUpdateClause(tableToUpdate, targets, transaction)
-
-        where?.let {
-            +" AND "
-            +it
-        }
+        +" FROM "
+        appendJoinPartWithWhere(tableToUpdate, targets, transaction, filterTargetTable = true, where = where)
         toString()
     }
 
@@ -360,6 +382,19 @@ internal object PostgreSQLFunctionProvider : FunctionProvider() {
 
     override fun delete(
         ignore: Boolean,
+        table: Table,
+        where: String?,
+        limit: Int?,
+        transaction: Transaction
+    ): String {
+        if (limit != null) {
+            transaction.throwUnsupportedException("PostgreSQL doesn't support LIMIT in DELETE clause.")
+        }
+        return super.delete(ignore, table, where, null, transaction)
+    }
+
+    override fun delete(
+        ignore: Boolean,
         targets: Join,
         targetTables: List<Table>,
         where: Op<Boolean>?,
@@ -382,11 +417,7 @@ internal object PostgreSQLFunctionProvider : FunctionProvider() {
             +"DELETE FROM "
             tableToDelete.describe(transaction, this)
             +" USING "
-            appendJoinPart(tableToDelete, targets, transaction)
-            where?.let {
-                +" AND "
-                +it
-            }
+            appendJoinPartWithWhere(tableToDelete, targets, transaction, where = where)
             toString()
         }
     }
@@ -397,16 +428,18 @@ internal object PostgreSQLFunctionProvider : FunctionProvider() {
         internalStatement: String,
         transaction: Transaction
     ): String {
-        return if (analyze && options != null) {
-            super.explain(false, "ANALYZE TRUE, $options", internalStatement, transaction)
-        } else {
-            super.explain(analyze, options, internalStatement, transaction)
+        if (options != null) {
+            validateExplainOptions(options, allowAnalyze = false)
+            if (analyze) {
+                return "EXPLAIN (ANALYZE TRUE, ${options.trim()}) $internalStatement"
+            }
         }
+        return super.explain(analyze, options, internalStatement, transaction)
     }
 
     override fun StringBuilder.appendOptionsToExplain(options: String) {
-        validateExplainOptions(options)
-        append("($options) ")
+        validateExplainOptions(options, allowAnalyze = false)
+        append("(${options.trim()}) ")
     }
 
     override fun returning(
@@ -446,15 +479,23 @@ open class PostgreSQLDialect(override val name: String = dialectName) : VendorDi
         @OptIn(InternalApi::class)
         val transaction = currentTransaction()
         val colName = transaction.identity(column)
+        val needsFallbackSequence = columnDiff.autoInc && column.autoIncColumnType != null && column.autoIncColumnType?.sequence == null
+        val quotedFallbackSequenceName = if (needsFallbackSequence) {
+            val fallbackSequenceName = fallbackSequenceName(tableName = column.table.tableName, columnName = column.name)
+            identifierManager.cutIfNecessaryAndQuote(fallbackSequenceName)
+        } else {
+            null
+        }
         val alterColumnParts = buildList {
             if (columnDiff.autoInc && column.autoIncColumnType != null) {
-                val sequence = column.autoIncColumnType?.sequence
-                if (sequence != null) {
+                if (quotedFallbackSequenceName == null) {
                     add("ALTER COLUMN $colName TYPE ${column.columnType.sqlType()}")
                     add("ALTER COLUMN $colName DROP DEFAULT")
                 } else {
-                    val fallbackSequenceName = fallbackSequenceName(tableName = column.table.tableName, columnName = column.name)
-                    add("ALTER COLUMN $colName SET DEFAULT nextval('${fallbackSequenceName.escapeSingleQuotes()}')")
+                    if (columnDiff.type || columnDiff.sizeAndScale) {
+                        add("ALTER COLUMN $colName TYPE ${column.columnType.rawSqlType().sqlType()}")
+                    }
+                    add("ALTER COLUMN $colName SET DEFAULT nextval('${quotedFallbackSequenceName.escapeSingleQuotes()}')")
                 }
             } else if (columnDiff.autoInc && column.autoIncColumnType == null) {
                 // based on logic in SchemaUtils.isIncorrectAutoInc this should only be possible if the existing
@@ -462,7 +503,7 @@ open class PostgreSQLDialect(override val name: String = dialectName) : VendorDi
                 add("ALTER COLUMN $colName TYPE ${column.columnType.sqlType()}")
                 add("ALTER COLUMN $colName DROP DEFAULT")
             } else if (columnDiff.type || columnDiff.sizeAndScale) {
-                add("ALTER COLUMN $colName TYPE ${column.columnType.sqlType()}")
+                add("ALTER COLUMN $colName TYPE ${column.columnType.rawSqlType().sqlType()}")
             }
 
             if (columnDiff.nullability) {
@@ -482,13 +523,8 @@ open class PostgreSQLDialect(override val name: String = dialectName) : VendorDi
         if (alterColumnParts.isNotEmpty()) {
             list += "ALTER TABLE ${transaction.identity(column.table)} ${alterColumnParts.joinToString()}"
         }
-        if (columnDiff.autoInc && column.autoIncColumnType != null && column.autoIncColumnType?.sequence == null) {
-            list.add(
-                buildString {
-                    val fallbackSequenceName = fallbackSequenceName(tableName = column.table.tableName, columnName = column.name)
-                    append("ALTER SEQUENCE ${identifierManager.quoteIfNecessary(fallbackSequenceName)} OWNED BY ${transaction.fullIdentity(column)}")
-                }
-            )
+        if (quotedFallbackSequenceName != null) {
+            list.add("ALTER SEQUENCE $quotedFallbackSequenceName OWNED BY ${transaction.fullIdentity(column)}")
         }
         if (columnDiff.comment) {
             list.addAll(setColumnComment(column, column.columnComment))
@@ -498,14 +534,14 @@ open class PostgreSQLDialect(override val name: String = dialectName) : VendorDi
 
     override fun createDatabase(name: String): String {
         @OptIn(InternalApi::class)
-        return "CREATE DATABASE ${identifierManager.quoteIfNecessary(name.inProperCase())}"
+        return "CREATE DATABASE ${identifierManager.quoteSingleIdentifier(name.inProperCase())}"
     }
 
     override fun listDatabases(): String = "SELECT datname FROM pg_database"
 
     override fun dropDatabase(name: String): String {
         @OptIn(InternalApi::class)
-        return "DROP DATABASE ${identifierManager.quoteIfNecessary(name.inProperCase())}"
+        return "DROP DATABASE ${identifierManager.quoteSingleIdentifier(name.inProperCase())}"
     }
 
     override fun setSchema(schema: Schema): String = "SET search_path TO ${schema.identifier}"
@@ -517,7 +553,7 @@ open class PostgreSQLDialect(override val name: String = dialectName) : VendorDi
 
     override fun dropIndex(tableName: String, indexName: String, isUnique: Boolean, isPartialOrFunctional: Boolean): String {
         return if (isUnique && !isPartialOrFunctional) {
-            "ALTER TABLE IF EXISTS ${identifierManager.quoteIfNecessary(tableName)} DROP CONSTRAINT IF EXISTS ${identifierManager.quoteIfNecessary(indexName)}"
+            "ALTER TABLE IF EXISTS ${identifierManager.quoteIfNecessary(tableName)} DROP CONSTRAINT IF EXISTS ${identifierManager.cutIfNecessaryAndQuote(indexName)}"
         } else {
             "DROP INDEX IF EXISTS ${identifierManager.cutIfNecessaryAndQuote(indexName)}"
         }
@@ -539,9 +575,7 @@ open class PostgreSQLDialect(override val name: String = dialectName) : VendorDi
 }
 
 /**
- * PostgreSQL dialect implementation using the pgjdbc-ng jdbc driver.
- *
- * The driver accepts basic URLs in the following format : jdbc:pgsql://localhost:5432/db
+ * PostgreSQL dialect variant that explicitly pins `jsonpath`/`jsonb` string parameters to `text`.
  */
 open class PostgreSQLNGDialect : PostgreSQLDialect(dialectName) {
     override val requiresAutoCommitOnCreateDrop: Boolean = true

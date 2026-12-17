@@ -21,7 +21,7 @@
 Affected targets / backends:
 - [ ] `jvm`
 - [ ] Native (`linuxX64`, `linuxArm64`, `macosArm64`, `ios*`, `mingwX64`)
-- [ ] `js` (Node.js)
+- [ ] `js` (Node.js / Browser)
 - [ ] `wasmJs` / `wasmWasi`
 - [ ] SQLite
 - [ ] PostgreSQL

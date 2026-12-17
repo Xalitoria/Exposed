@@ -19,34 +19,41 @@ actual fun secureRandomBytes(size: Int): ByteArray {
     if (size == 0) return ByteArray(0)
     val out = ByteArray(size)
     // Web Crypto getRandomValues has a 65536-byte per-call quota
-    var offset = 0
-    while (offset < size) {
-        val chunkLen = minOf(65536, size - offset)
-        val arr = Uint8Array(chunkLen)
-        val filled: Boolean = js(
-            """
-            (function(a) {
-                if (typeof globalThis !== 'undefined' && globalThis.crypto && typeof globalThis.crypto.getRandomValues === 'function') {
-                    globalThis.crypto.getRandomValues(a);
-                    return true;
-                }
-                if (typeof process !== 'undefined' && typeof process.getBuiltinModule === 'function') {
-                    var c = process.getBuiltinModule('node:crypto');
-                    if (c && typeof c.randomFillSync === 'function') {
-                        c.randomFillSync(a);
+    val bufSize = minOf(65536, size)
+    val buf = Uint8Array(bufSize)
+    try {
+        var offset = 0
+        while (offset < size) {
+            val chunkLen = minOf(bufSize, size - offset)
+            val arr = if (chunkLen == bufSize) buf else buf.subarray(0, chunkLen)
+            val filled: Boolean = js(
+                """
+                (function(a) {
+                    if (typeof globalThis !== 'undefined' && globalThis.crypto && typeof globalThis.crypto.getRandomValues === 'function') {
+                        globalThis.crypto.getRandomValues(a);
                         return true;
                     }
-                }
-                return false;
-            })(arr)
-            """
-        ) as Boolean
-        check(filled) { "No cryptographically secure random generator (Web Crypto / node:crypto) available in JS runtime" }
-        val dyn: dynamic = arr
-        for (i in 0 until chunkLen) {
-            out[offset + i] = (dyn[i] as Int).toByte()
+                    if (typeof process !== 'undefined' && typeof process.getBuiltinModule === 'function') {
+                        var c = process.getBuiltinModule('node:crypto');
+                        if (c && typeof c.randomFillSync === 'function') {
+                            c.randomFillSync(a);
+                            return true;
+                        }
+                    }
+                    return false;
+                })(arr)
+                """
+            ) as Boolean
+            check(filled) { "No cryptographically secure random generator (Web Crypto / node:crypto) available in JS runtime" }
+            val dyn: dynamic = arr
+            for (i in 0 until chunkLen) {
+                out[offset + i] = (dyn[i] as Int).toByte()
+            }
+            offset += chunkLen
         }
-        offset += chunkLen
+    } finally {
+        val dynBuf: dynamic = buf
+        dynBuf.fill(0)
     }
     return out
 }
@@ -59,18 +66,14 @@ actual class PlatformLock actual constructor() {
 
 @InternalApi
 actual class ConcurrentMap<K : Any, V : Any> private constructor(
-    private val delegate: HashMap<K, V>
+    private val delegate: SnapshotMutableMap<K, V>
 ) : MutableMap<K, V> by delegate {
-    actual constructor() : this(HashMap())
+    actual constructor() : this(SnapshotMutableMap())
 
-    actual fun putIfAbsent(key: K, value: V): V? {
-        val existing = delegate[key]
-        if (existing == null) {
-            delegate[key] = value
-            return null
-        }
-        return existing
-    }
+    actual fun putIfAbsent(key: K, value: V): V? = delegate.putIfAbsent(key, value)
+    override fun equals(other: Any?): Boolean = this === other || (other is Map<*, *> && delegate == other)
+    override fun hashCode(): Int = delegate.hashCode()
+    override fun toString(): String = delegate.toString()
 }
 
 @InternalApi

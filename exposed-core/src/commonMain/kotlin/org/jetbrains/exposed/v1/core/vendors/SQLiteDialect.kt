@@ -8,12 +8,17 @@ internal object SQLiteDataTypeProvider : DataTypeProvider() {
     override fun integerAutoincType(): String = "INTEGER PRIMARY KEY AUTOINCREMENT"
     override fun longAutoincType(): String = "INTEGER PRIMARY KEY AUTOINCREMENT"
     override fun ulongAutoincType(): String = "INTEGER PRIMARY KEY AUTOINCREMENT"
-    override fun floatType(): String = "SINGLE"
+    override fun floatType(): String = "REAL"
     override fun binaryType(): String = "BLOB"
     override fun dateTimeType(): String = "TEXT"
     override fun timestampWithTimeZoneType(): String = "TEXT"
     override fun dateType(): String = "TEXT"
     override fun booleanToStatementString(bool: Boolean) = if (bool) "1" else "0"
+    override fun booleanFromStringToBoolean(value: String): Boolean = when (value) {
+        "0" -> false
+        "1" -> true
+        else -> value.toBoolean()
+    }
     override fun jsonType(): String = "TEXT"
 
     @OptIn(InternalApi::class)
@@ -22,7 +27,9 @@ internal object SQLiteDataTypeProvider : DataTypeProvider() {
 
     override fun jsonBType(): String {
         @OptIn(InternalApi::class)
-        val currentVersion = Version.from(currentTransaction().db.fullVersion.trim())
+        val currentVersion = (currentDialect as? SQLiteDialect)?.fullVersion
+            ?: (currentTransaction().db.dialect as? SQLiteDialect)?.fullVersion
+            ?: Version.from(currentTransaction().db.fullVersion.trim())
 
         return if (currentVersion.covers(JSONB_MIN_VERSION)) blobType() else super.jsonBType()
     }
@@ -34,20 +41,27 @@ internal object SQLiteDataTypeProvider : DataTypeProvider() {
         // default values. The exception is that, for TIMESTAMP and DATETIME columns, you can specify any of the
         // built-in time constant functions as the default, without enclosing parentheses.
         is ExpressionWithColumnType<*> if (
-            e.columnType is IDateColumnType && acceptableDateTimeDefaults.any { e.toString().startsWith(it) }
+            e.columnType is IDateColumnType && e.toString().trim().uppercase() in acceptableDateTimeDefaults
             ) ->
-            super.processForDefaultValue(e)
-        !is LiteralOp<*> -> "(${super.processForDefaultValue(e)})"
+            "$e"
+        !is LiteralOp<*> -> "($e)"
         else -> super.processForDefaultValue(e)
     }
 
-    private val acceptableDateTimeDefaults = mutableListOf("CURRENT_DATE", "CURRENT_TIME", "CURRENT_TIMESTAMP")
+    private val acceptableDateTimeDefaults = setOf("CURRENT_DATE", "CURRENT_TIME", "CURRENT_TIMESTAMP")
 
-    override fun hexToDb(hexString: String): String = "X'$hexString'"
+    override fun hexToDb(hexString: String): String {
+        requireValidHexString(hexString)
+        return "X'$hexString'"
+    }
 }
 
 @Suppress("TooManyFunctions")
 internal object SQLiteFunctionProvider : FunctionProvider() {
+    /**
+     * **Note:** SQLite's `RANDOM()` does not accept a seed argument; [seed] is ignored.
+     */
+    override fun random(seed: Int?): String = "RANDOM()"
     override fun <T : String?> charLength(expr: Expression<T>, queryBuilder: QueryBuilder) = queryBuilder {
         append("LENGTH(", expr, ")")
     }
@@ -125,39 +139,27 @@ internal object SQLiteFunctionProvider : FunctionProvider() {
     }
 
     override fun <T> year(expr: Expression<T>, queryBuilder: QueryBuilder): Unit = queryBuilder {
-        append("STRFTIME('%Y',")
-        append(expr)
-        append(")")
+        append("CAST(STRFTIME('%Y',", expr, ") AS INTEGER)")
     }
 
     override fun <T> month(expr: Expression<T>, queryBuilder: QueryBuilder): Unit = queryBuilder {
-        append("STRFTIME('%m',")
-        append(expr)
-        append(")")
+        append("CAST(STRFTIME('%m',", expr, ") AS INTEGER)")
     }
 
     override fun <T> day(expr: Expression<T>, queryBuilder: QueryBuilder): Unit = queryBuilder {
-        append("STRFTIME('%d',")
-        append(expr)
-        append(")")
+        append("CAST(STRFTIME('%d',", expr, ") AS INTEGER)")
     }
 
     override fun <T> hour(expr: Expression<T>, queryBuilder: QueryBuilder): Unit = queryBuilder {
-        append("STRFTIME('%H',")
-        append(expr)
-        append(")")
+        append("CAST(STRFTIME('%H',", expr, ") AS INTEGER)")
     }
 
     override fun <T> minute(expr: Expression<T>, queryBuilder: QueryBuilder): Unit = queryBuilder {
-        append("STRFTIME('%M',")
-        append(expr)
-        append(")")
+        append("CAST(STRFTIME('%M',", expr, ") AS INTEGER)")
     }
 
     override fun <T> second(expr: Expression<T>, queryBuilder: QueryBuilder): Unit = queryBuilder {
-        append("STRFTIME('%S',")
-        append(expr)
-        append(")")
+        append("CAST(STRFTIME('%S',", expr, ") AS INTEGER)")
     }
 
     private const val UNSUPPORTED_AGGREGATE = "SQLite doesn't provide built-in aggregate function"
@@ -264,27 +266,30 @@ internal object SQLiteFunctionProvider : FunctionProvider() {
         keyColumns: List<Column<*>>,
         where: Op<Boolean>?,
         transaction: Transaction
-    ): String = with(QueryBuilder(true)) {
-        +insert(false, table, data.map { it.first }, expression, transaction)
+    ): String {
+        if (keyColumns.isEmpty()) {
+            transaction.throwUnsupportedException("UPSERT requires a unique key or constraint as a conflict target")
+        }
+        return with(QueryBuilder(true)) {
+            +insert(false, table, data.map { it.first }, expression, transaction)
 
-        +" ON CONFLICT"
-        if (keyColumns.isNotEmpty()) {
+            +" ON CONFLICT"
             keyColumns.appendTo(prefix = " (", postfix = ")") { column ->
                 append(transaction.identity(column))
             }
-        }
 
-        +" DO UPDATE SET "
-        onUpdate.appendTo { (columnToUpdate, updateExpression) ->
-            append("${transaction.identity(columnToUpdate)}=")
-            registerArgument(columnToUpdate, updateExpression)
-        }
+            +" DO UPDATE SET "
+            onUpdate.appendTo { (columnToUpdate, updateExpression) ->
+                append("${transaction.identity(columnToUpdate)}=")
+                registerArgument(columnToUpdate, updateExpression)
+            }
 
-        where?.let {
-            +" WHERE "
-            +it
+            where?.let {
+                +" WHERE "
+                +it
+            }
+            toString()
         }
-        toString()
     }
 
     override fun insertValue(columnName: String, queryBuilder: QueryBuilder) {
@@ -292,6 +297,7 @@ internal object SQLiteFunctionProvider : FunctionProvider() {
     }
 
     override fun queryLimitAndOffset(size: Int?, offset: Long, alreadyOrdered: Boolean): String {
+        validateLimitAndOffset(size, offset)
         @OptIn(InternalApi::class)
         if (size == null && offset > 0) {
             currentTransaction().throwUnsupportedException("SQLite doesn't support OFFSET clause without LIMIT")
@@ -329,6 +335,11 @@ internal object SQLiteFunctionProvider : FunctionProvider() {
  * SQLite dialect implementation.
  */
 open class SQLiteDialect : VendorDialect(dialectName, SQLiteDataTypeProvider, SQLiteFunctionProvider) {
+    @OptIn(InternalApi::class)
+    internal val fullVersion: Version by lazy {
+        Version.from(currentTransaction().db.fullVersion.trim())
+    }
+
     override val supportsCreateSequence: Boolean = false
 
     override val supportsMultipleGeneratedKeys: Boolean = false
@@ -350,7 +361,7 @@ open class SQLiteDialect : VendorDialect(dialectName, SQLiteDataTypeProvider, SQ
         }
         val originalCreateIndex = super.createIndex(index.copy(unique = false))
         return if (index.unique) {
-            originalCreateIndex.replace("CREATE INDEX", "CREATE UNIQUE INDEX")
+            originalCreateIndex.replaceFirst("CREATE INDEX", "CREATE UNIQUE INDEX")
         } else {
             originalCreateIndex
         }
@@ -366,9 +377,16 @@ open class SQLiteDialect : VendorDialect(dialectName, SQLiteDataTypeProvider, SQ
     }
 
     override fun modifyColumn(originalColumnData: ColumnMetadata, column: Column<*>, columnDiff: ColumnDiff): List<String> {
-        if (columnDiff.hasDifferences() && !columnDiff.caseSensitiveName) {
-            exposedLogger.warn("ALTER TABLE only supports modifying the column name in SQLite")
+        if (!columnDiff.caseSensitiveName) {
+            if (columnDiff.hasDifferences()) {
+                exposedLogger.warn("ALTER TABLE only supports modifying the column name in SQLite")
+            }
             return emptyList()
+        }
+        if (columnDiff.copy(caseSensitiveName = false).hasDifferences()) {
+            exposedLogger.warn(
+                "ALTER TABLE only supports modifying the column name in SQLite; other differences for column ${column.name} will be ignored"
+            )
         }
 
         @OptIn(InternalApi::class)
@@ -385,9 +403,8 @@ open class SQLiteDialect : VendorDialect(dialectName, SQLiteDataTypeProvider, SQ
     }
 
     private fun validateDatabaseName(name: String) {
-        require(name.isNotBlank()) { "SQLite database name must not be blank" }
-        require('\u0000' !in name && '/' !in name && '\\' !in name && ".." !in name) {
-            "SQLite database name must not contain path separators, '..', or NUL characters"
+        require(DATABASE_NAME_REGEX.matches(name)) {
+            "SQLite database name must contain only ASCII letters, digits, underscores, and hyphens"
         }
     }
 
@@ -396,7 +413,7 @@ open class SQLiteDialect : VendorDialect(dialectName, SQLiteDataTypeProvider, SQ
         @OptIn(InternalApi::class)
         val escapedFile = name.lowercase().escapeSingleQuotes()
         @OptIn(InternalApi::class)
-        val alias = identifierManager.quoteIfNecessary(name.inProperCase())
+        val alias = identifierManager.quoteSingleIdentifier(name.inProperCase())
         return "ATTACH DATABASE '$escapedFile.db' AS $alias"
     }
 
@@ -405,8 +422,10 @@ open class SQLiteDialect : VendorDialect(dialectName, SQLiteDataTypeProvider, SQ
     override fun dropDatabase(name: String): String {
         validateDatabaseName(name)
         @OptIn(InternalApi::class)
-        return "DETACH DATABASE ${identifierManager.quoteIfNecessary(name.inProperCase())}"
+        return "DETACH DATABASE ${identifierManager.quoteSingleIdentifier(name.inProperCase())}"
     }
 
-    companion object : DialectNameProvider("SQLite")
+    companion object : DialectNameProvider("SQLite") {
+        private val DATABASE_NAME_REGEX = Regex("^[A-Za-z0-9_-]+$")
+    }
 }

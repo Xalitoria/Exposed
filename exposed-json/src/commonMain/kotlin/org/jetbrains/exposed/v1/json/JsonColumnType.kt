@@ -5,12 +5,13 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.serializer
 import org.jetbrains.exposed.v1.core.Column
 import org.jetbrains.exposed.v1.core.ColumnType
+import org.jetbrains.exposed.v1.core.InternalApi
 import org.jetbrains.exposed.v1.core.JsonColumnMarker
 import org.jetbrains.exposed.v1.core.Table
+import org.jetbrains.exposed.v1.core.escapeSqlStringLiteral
 import org.jetbrains.exposed.v1.core.statements.api.PreparedStatementApi
 import org.jetbrains.exposed.v1.core.statements.api.RowApi
 import org.jetbrains.exposed.v1.core.vendors.H2Dialect
-import org.jetbrains.exposed.v1.core.vendors.MysqlDialect
 import org.jetbrains.exposed.v1.core.vendors.PostgreSQLDialect
 import org.jetbrains.exposed.v1.core.vendors.currentDialect
 
@@ -35,13 +36,10 @@ open class JsonColumnType<T : Any>(
 
     override fun sqlType(): String = currentDialect.dataTypeProvider.jsonType()
 
-    @Suppress("UNCHECKED_CAST")
-    override fun valueFromDB(value: Any): T {
-        return when (value) {
-            is String -> deserialize(value)
-            is ByteArray -> deserialize(value.decodeToString())
-            else -> value as? T ?: error("Unexpected value $value of type ${value::class.simpleName}")
-        }
+    override fun valueFromDB(value: Any): T = when (value) {
+        is String -> deserialize(value)
+        is ByteArray -> deserialize(value.decodeToString())
+        else -> error("Unexpected JSON value of type ${value::class.simpleName}; expected String or ByteArray")
     }
 
     override fun parameterMarker(value: T?): String = when (currentDialect) {
@@ -66,29 +64,8 @@ open class JsonColumnType<T : Any>(
         }
     }
 
-    internal fun escapeJsonSqlLiteral(rawJson: String): String {
-        val isMysql = currentDialect is MysqlDialect
-        var needsEscape = false
-        for (i in rawJson.indices) {
-            val c = rawJson[i]
-            require(c != '\u0000') { "JSON SQL literal cannot contain NUL (\\u0000) character" }
-            if (c == '\'' || (isMysql && (c == '\\' || c == '\r' || c == '\n'))) {
-                needsEscape = true
-            }
-        }
-        if (!needsEscape) return rawJson
-        val sb = StringBuilder(rawJson.length + 8)
-        for (i in rawJson.indices) {
-            when (val c = rawJson[i]) {
-                '\'' -> sb.append("''")
-                '\\' -> if (isMysql) sb.append("\\\\") else sb.append(c)
-                '\r' -> if (isMysql) sb.append("\\r") else sb.append(c)
-                '\n' -> if (isMysql) sb.append("\\n") else sb.append(c)
-                else -> sb.append(c)
-            }
-        }
-        return sb.toString()
-    }
+    @OptIn(InternalApi::class)
+    internal fun escapeJsonSqlLiteral(rawJson: String): String = escapeSqlStringLiteral(rawJson)
 
     override fun setParameter(stmt: PreparedStatementApi, index: Int, value: Any?) {
         val parameterValue = when (currentDialect) {

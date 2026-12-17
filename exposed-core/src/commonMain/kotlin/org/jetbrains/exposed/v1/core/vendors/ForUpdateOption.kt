@@ -1,5 +1,6 @@
 package org.jetbrains.exposed.v1.core.vendors
 
+import org.jetbrains.exposed.v1.core.Alias
 import org.jetbrains.exposed.v1.core.InternalApi
 import org.jetbrains.exposed.v1.core.Table
 import org.jetbrains.exposed.v1.core.transactions.currentTransaction
@@ -34,7 +35,13 @@ sealed class ForUpdateOption(open val querySuffix: String) {
                 ofTables.takeIf { it.isNotEmpty() }?.let { tables ->
                     append(" OF ")
                     val transaction = currentTransaction()
-                    tables.joinTo(this, separator = ",") { transaction.identity(it) }
+                    tables.joinTo(this, separator = ",") { table ->
+                        if (table is Alias<*>) {
+                            transaction.db.identifierManager.quoteIfNecessary(table.alias)
+                        } else {
+                            transaction.identity(table)
+                        }
+                    }
                 }
                 mode?.let {
                     append(" ${it.statement}")
@@ -130,7 +137,11 @@ sealed class ForUpdateOption(open val querySuffix: String) {
         data object ForUpdateNoWait : ForUpdateOption("FOR UPDATE NOWAIT")
 
         /** Oracle clause that waits for the provided timeout until the row becomes available. */
-        class ForUpdateWait(timeout: Int) : ForUpdateOption("FOR UPDATE WAIT $timeout")
+        class ForUpdateWait(timeout: Int) : ForUpdateOption("FOR UPDATE WAIT $timeout") {
+            init {
+                require(timeout >= 0) { "FOR UPDATE WAIT timeout must be non-negative, but was $timeout" }
+            }
+        }
 
         /** Oracle clause that skips any rows that are already locked by other transactions. */
         data object ForUpdateSkipLocked : ForUpdateOption("FOR UPDATE SKIP LOCKED")
