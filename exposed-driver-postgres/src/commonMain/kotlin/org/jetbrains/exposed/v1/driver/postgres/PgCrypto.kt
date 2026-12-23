@@ -6,7 +6,6 @@ import kotlinx.coroutines.yield
 import org.jetbrains.exposed.v1.core.InternalApi
 import org.jetbrains.exposed.v1.core.internal.platform.secureRandomBytes
 import kotlin.io.encoding.Base64
-import kotlin.io.encoding.ExperimentalEncodingApi
 
 /**
  * Pure Kotlin Multiplatform cryptographic primitives (MD5, SHA-256, HMAC-SHA-256, PBKDF2-HMAC-SHA-256, SCRAM-SHA-256)
@@ -461,9 +460,9 @@ internal object PgCrypto {
  * - Channel binding (`SCRAM-SHA-256-PLUS`) is not implemented; the GS2 header is always `n,,`.
  * - Call [clear] in a `finally` block once authentication completes or fails to zero cached server signature material.
  */
-@OptIn(ExperimentalEncodingApi::class, InternalApi::class)
+@OptIn(InternalApi::class)
 internal class ScramSha256Client(
-    private val user: String,
+    user: String,
     private val password: String,
     nonceOverride: String? = null,
     private val maxIterations: Int = DEFAULT_MAX_ITERATIONS

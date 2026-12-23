@@ -22,6 +22,7 @@ import org.jetbrains.exposed.v1.exceptions.SqlException
 import kotlin.concurrent.atomics.AtomicBoolean
 import kotlin.concurrent.atomics.AtomicInt
 import kotlin.concurrent.atomics.AtomicReference
+import kotlin.time.Duration.Companion.milliseconds
 
 /**
  * Pure Kotlin Multiplatform PostgreSQL Wire Protocol v3.0 [SqlDriver].
@@ -149,11 +150,6 @@ internal class PgWireConnection(
     internal val serverParams = LinkedHashMap<String, String>()
     internal var processId: Int = 0
     internal var secretKey: Int = 0
-    internal var txStatus: Char
-        get() = txStatusRef.load().toChar()
-        set(value) {
-            txStatusRef.store(value.code)
-        }
 
     private fun currentTransport(): PgTransport = transportRef.load()
 
@@ -363,7 +359,7 @@ internal class PgWireConnection(
         }
         try {
             if (config.connectTimeoutMs > 0L) {
-                withTimeout(config.connectTimeoutMs) {
+                withTimeout(config.connectTimeoutMs.milliseconds) {
                     performStartup()
                 }
             } else {
@@ -875,11 +871,15 @@ internal class PgWireConnection(
             if (mutex.tryLock()) {
                 try {
                     val t = transportRef.load()
-                    runCatching {
+                    try {
                         t.write(PgWireCodec.encodeTerminate())
                         t.flush()
+                    } catch (_: Throwable) {
                     }
-                    runCatching { t.close() }
+                    try {
+                        t.close()
+                    } catch (_: Throwable) {
+                    }
                 } finally {
                     mutex.unlock()
                 }

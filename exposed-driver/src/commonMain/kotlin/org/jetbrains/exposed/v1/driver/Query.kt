@@ -303,13 +303,10 @@ open class Query(
     }
 
     /** Returns `true` if this query returns no rows. */
-    suspend fun empty(): Boolean {
-        if (limit == 0) return true
-        return copy().apply {
-            limit = 1
-            forUpdate = null
-        }.firstOrNull() == null
-    }
+    suspend fun empty(): Boolean = limit == 0 || copy().apply {
+        limit = 1
+        forUpdate = null
+    }.firstOrNull() == null
 
     /** Executes this query and collects all rows into a [List]. */
     suspend fun toList(): List<ResultRow> = (this as Flow<ResultRow>).flowToList()
@@ -367,7 +364,7 @@ internal fun buildExpressionColumnMapping(expressions: List<Expression<*>>): Exp
         }
     }
     val columnTypes = ResultRow.columnTypesOf(fieldIndex)
-    val exprColumnTypes = Array<ExpressionWithColumnType<*>?>(distinctExprs.size) { i ->
+    val exprColumnTypes = Array(distinctExprs.size) { i ->
         distinctExprs[i] as? ExpressionWithColumnType<*>
     }
     return ExpressionColumnMapping(fieldIndex, columnTypes, exprColumnTypes, sqlPositions.toIntArray())

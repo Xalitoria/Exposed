@@ -50,7 +50,7 @@ class DriverSpiTest {
                 override suspend fun executeUpdate(): Int = 1
                 override suspend fun addBatch() {}
                 override suspend fun executeBatch(): IntArray = intArrayOf(1)
-                override suspend fun generatedKeys(): SqlResult? = ListSqlResult(
+                override suspend fun generatedKeys(): SqlResult = ListSqlResult(
                     listOf(ListSqlRow(listOf("id"), listOf(1)))
                 )
                 override suspend fun close() {}

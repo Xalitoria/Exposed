@@ -20,8 +20,9 @@ import org.jetbrains.exposed.v1.core.datetime.OffsetDateTime
 import org.jetbrains.exposed.v1.core.decimal.BigDecimal
 import org.jetbrains.exposed.v1.exceptions.SqlException
 import kotlin.io.encoding.Base64
-import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlin.test.*
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 
 class AuditRemediationPass3PostgresTest {
 
@@ -99,7 +100,7 @@ class AuditRemediationPass3PostgresTest {
                     while (incoming.size > 0) {
                         if (!startupDone) {
                             val len = incoming.readInt()
-                            incoming.readByteArray(len - 4)
+                            incoming.skip((len - 4).toLong())
                             startupDone = true
                             outgoing.writeAuthOkAndReady()
                             continue
@@ -251,7 +252,7 @@ class AuditRemediationPass3PostgresTest {
                     while (incoming.size > 0) {
                         if (!startupDone) {
                             val len = incoming.readInt()
-                            incoming.readByteArray(len - 4)
+                            incoming.skip((len - 4).toLong())
                             startupDone = true
                             outgoing.writeAuthOkAndReady()
                             continue
@@ -355,7 +356,7 @@ class AuditRemediationPass3PostgresTest {
                 override suspend fun write(bytes: ByteArray) = Unit
                 override suspend fun flush() = Unit
                 override suspend fun readExact(count: Int): ByteArray {
-                    delay(60_000L)
+                    delay(60.seconds)
                     return ByteArray(count)
                 }
                 override suspend fun close() {
@@ -374,7 +375,7 @@ class AuditRemediationPass3PostgresTest {
                 override suspend fun write(bytes: ByteArray) = Unit
                 override suspend fun flush() = Unit
                 override suspend fun readExact(count: Int): ByteArray {
-                    delay(60_000L)
+                    delay(60.seconds)
                     return ByteArray(count)
                 }
                 override suspend fun close() {
@@ -394,7 +395,7 @@ class AuditRemediationPass3PostgresTest {
                 override suspend fun write(bytes: ByteArray) = Unit
                 override suspend fun flush() = Unit
                 override suspend fun readExact(count: Int): ByteArray {
-                    delay(60_000L)
+                    delay(60.seconds)
                     return ByteArray(count)
                 }
                 override suspend fun close() {
@@ -403,7 +404,7 @@ class AuditRemediationPass3PostgresTest {
             }
         }
         assertFailsWith<TimeoutCancellationException> {
-            withTimeout(50L) {
+            withTimeout(50.milliseconds) {
                 PostgresDriver(PgConfig(connectTimeoutMs = 5_000L), outerFactory).openConnection()
             }
         }
@@ -550,7 +551,6 @@ class AuditRemediationPass3PostgresTest {
 
     // --- P3-M60 & P3-L37 (Crypto) ---
 
-    @OptIn(ExperimentalEncodingApi::class)
     @Test
     fun testScramSaltCapIterationBoundsSyntaxAndSuspendingPbkdf2() = runTest {
         val maxSalt = Base64.encode(ByteArray(ScramSha256Client.MAX_SALT_BYTES) { 1 })
@@ -749,7 +749,7 @@ class AuditRemediationPass3PostgresTest {
         assertEquals(listOf("a", "b"), PgTypeCodec.decodePgArray("[1:2]={a,b}", PgTypeCodec.OID_TEXT))
         assertEquals(listOf(listOf(1), listOf(2)), PgTypeCodec.decodePgArray("[-1:0][1:1]={{1},{2}}", PgTypeCodec.OID_INT4))
         assertEquals(listOf(""), PgTypeCodec.decodePgArray("{\"\"}", PgTypeCodec.OID_TEXT))
-        assertEquals(emptyList<Any?>(), PgTypeCodec.decodePgArray("{}", PgTypeCodec.OID_TEXT))
+        assertEquals(emptyList(), PgTypeCodec.decodePgArray("{}", PgTypeCodec.OID_TEXT))
 
         for (bad in listOf(
             "{1,}",
@@ -797,13 +797,13 @@ class AuditRemediationPass3PostgresTest {
                             while (incoming.size > 0) {
                                 if (!startupDone) {
                                     val len = incoming.readInt()
-                                    incoming.readByteArray(len - 4)
+                                    incoming.skip((len - 4).toLong())
                                     startupDone = true
                                     outgoing.writeBackendFrame('R') { writeInt(5); write(salt) }
                                 } else {
                                     val type = incoming.readByte().toInt().toChar()
                                     val len = incoming.readInt()
-                                    if (len > 4) incoming.readByteArray(len - 4)
+                                    if (len > 4) incoming.skip((len - 4).toLong())
                                     if (type == 'p') {
                                         sentPassword = true
                                         outgoing.writeAuthOkAndReady()

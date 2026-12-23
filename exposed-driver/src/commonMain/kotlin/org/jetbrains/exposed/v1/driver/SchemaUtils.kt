@@ -441,7 +441,6 @@ object SchemaUtils : SchemaUtilityApi() {
     /**
      * Returns `true` if [table] currently exists in the database.
      */
-    @OptIn(InternalApi::class)
     suspend fun exists(table: Table): Boolean {
         val tx = currentCoroutineKmpTransaction()
         val conn = tx.connection()

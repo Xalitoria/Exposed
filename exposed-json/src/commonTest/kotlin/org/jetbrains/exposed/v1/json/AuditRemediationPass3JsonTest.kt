@@ -29,7 +29,7 @@ class AuditRemediationPass3JsonTest {
 
     object Docs : Table("p3_json_docs") {
         val strictBin = jsonb<Payload>("strict_bin", Json { ignoreUnknownKeys = false })
-        val customJson = json<Payload>(
+        val customJson = json(
             "custom_json",
             serialize = { """{"x":${it.x * 10}}""" },
             deserialize = { Payload(Json.decodeFromString(Payload.serializer(), it).x / 10) }

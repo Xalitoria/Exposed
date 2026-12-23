@@ -86,31 +86,25 @@ class KmpTransactionManager(
     )
 
     companion object {
-        @OptIn(InternalApi::class)
         var defaultDatabase: KmpDatabase?
             get() = KmpDatabasesManager.getDefaultDatabase()
             set(value) {
                 KmpDatabasesManager.setDefaultDatabase(value)
             }
 
-        @OptIn(InternalApi::class)
         fun primaryDatabase(): KmpDatabase? = KmpDatabasesManager.getPrimaryDatabase()
 
-        @OptIn(InternalApi::class)
         fun managerFor(db: KmpDatabase): KmpTransactionManager =
             KmpTransactionManagersContainer.getTransactionManager(db) as? KmpTransactionManager
                 ?: error("Database $db is not registered with KmpTransactionManager")
 
-        @OptIn(InternalApi::class)
         fun currentManager(): KmpTransactionManager =
             KmpTransactionManagersContainer.getCurrentTransactionManager() as KmpTransactionManager
 
-        @OptIn(InternalApi::class)
         fun register(db: KmpDatabase, manager: KmpTransactionManager) {
             KmpTransactionManagersContainer.registerDatabaseManager(db, manager)
         }
 
-        @OptIn(InternalApi::class)
         fun closeAndUnregister(db: KmpDatabase) {
             KmpTransactionManagersContainer.closeAndUnregisterDatabase(db)
         }

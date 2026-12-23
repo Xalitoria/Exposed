@@ -201,13 +201,13 @@ abstract class MigrationUtilityApi : SchemaUtilityApi() {
                 lowerMappedNames!!.add(expected.lowercase())
             }
         }
-        for (columnMetadata in existingColumns) {
-            val isMapped = columnMetadata.name in exactMappedNames ||
-                (lowerMappedNames != null && columnMetadata.name.lowercase() in lowerMappedNames)
+        for ((name) in existingColumns) {
+            val isMapped = name in exactMappedNames ||
+                (lowerMappedNames != null && name.lowercase() in lowerMappedNames)
             if (!isMapped) {
                 destination.add(
                     "ALTER TABLE ${tr.identity(this)} DROP COLUMN " +
-                        tr.db.identifierManager.quoteIdentifierWhenWrongCaseOrNecessary(columnMetadata.name)
+                        tr.db.identifierManager.quoteIdentifierWhenWrongCaseOrNecessary(name)
                 )
             }
         }

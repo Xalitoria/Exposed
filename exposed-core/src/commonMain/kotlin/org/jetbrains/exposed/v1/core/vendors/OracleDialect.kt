@@ -338,8 +338,9 @@ internal object OracleFunctionProvider : FunctionProvider() {
         where: Op<Boolean>?,
         transaction: Transaction
     ): String = with(QueryBuilder(true)) {
-        columnsAndValues.map { it.first.table }.distinct().singleOrNull()
-            ?: transaction.throwUnsupportedException("Oracle supports a join updates with a single table columns to update.")
+        if (columnsAndValues.map { it.first.table }.distinct().size != 1) {
+            transaction.throwUnsupportedException("Oracle supports a join updates with a single table columns to update.")
+        }
         targets.checkJoinTypes(StatementType.UPDATE)
         +"UPDATE ("
         val columnsToSelect = columnsAndValues.flatMap {

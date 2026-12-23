@@ -1,7 +1,6 @@
 package org.jetbrains.exposed.v1.driver.sqlite
 
 import kotlinx.coroutines.test.runTest
-import org.jetbrains.exposed.v1.core.InternalApi
 import org.jetbrains.exposed.v1.core.ReferenceOption
 import org.jetbrains.exposed.v1.core.Table
 import org.jetbrains.exposed.v1.core.count
@@ -13,7 +12,6 @@ import org.jetbrains.exposed.v1.exceptions.ExposedSQLException
 import org.jetbrains.exposed.v1.exceptions.SqlException
 import kotlin.test.*
 
-@OptIn(InternalApi::class)
 class AuditRemediationPass3SqliteTest {
 
     private class SimBridge : SqliteHostBridge {
@@ -33,20 +31,19 @@ class AuditRemediationPass3SqliteTest {
 
         override fun execute(handle: Long, sql: String, params: List<Any?>): SqliteExecResult {
             throwOnExecute?.let { throw it }
-            val upper = sql.trim().uppercase()
-            when {
-                upper == "BEGIN" || upper == "BEGIN IMMEDIATE" -> {
+            when (sql.trim().uppercase()) {
+                "BEGIN", "BEGIN IMMEDIATE" -> {
                     if (inTx) throw SqlException("cannot start a transaction within a transaction", errorCode = 1)
                     inTx = true
                 }
-                upper == "COMMIT" -> inTx = false
-                upper == "ROLLBACK" -> {
+                "COMMIT" -> inTx = false
+                "ROLLBACK" -> {
                     if (failRollback) throw SqlException("simulated rollback failure", errorCode = 1)
                     if (!inTx) throw SqlException("cannot rollback - no transaction is active", errorCode = 1)
                     inTx = false
                 }
-                upper == "PRAGMA QUERY_ONLY = ON" -> queryOnly = true
-                upper == "PRAGMA QUERY_ONLY = OFF" -> {
+                "PRAGMA QUERY_ONLY = ON" -> queryOnly = true
+                "PRAGMA QUERY_ONLY = OFF" -> {
                     if (failQueryOnlyOff) throw SqlException("simulated query_only reset failure", errorCode = 1)
                     queryOnly = false
                 }

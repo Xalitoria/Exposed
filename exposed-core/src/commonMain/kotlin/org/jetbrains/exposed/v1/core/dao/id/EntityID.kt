@@ -8,8 +8,6 @@ package org.jetbrains.exposed.v1.core.dao.id
  *
  * @param table The [IdTable] that stores the identity value.
  * @param id The value of type [T] to store.
- * @sample org.jetbrains.exposed.v1.tests.shared.entities.EntityTestsData.YTable
- * @sample org.jetbrains.exposed.v1.tests.shared.dml.InsertTests.testInsertWithPredefinedId
  */
 open class EntityID<T : Any> protected constructor(val table: IdTable<T>, id: T?) {
     constructor(id: T, table: IdTable<T>) : this(table, id)
@@ -43,8 +41,6 @@ open class EntityID<T : Any> protected constructor(val table: IdTable<T>, id: T?
         if (other !is EntityID<*>) return false
         val current = _value
         val otherVal = other._value
-        if (current == null || otherVal == null) return false
-
-        return otherVal == current && other.table == table
+        return current != null && otherVal != null && otherVal == current && other.table == table
     }
 }

@@ -1,6 +1,6 @@
 @file:OptIn(
     kotlin.experimental.ExperimentalNativeApi::class,
-    org.jetbrains.exposed.v1.core.InternalApi::class
+    InternalApi::class
 )
 
 package org.jetbrains.exposed.v1.core.internal.platform

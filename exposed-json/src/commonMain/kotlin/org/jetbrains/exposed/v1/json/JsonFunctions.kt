@@ -18,7 +18,7 @@ import kotlin.jvm.JvmName
 @PublishedApi
 internal object UnresolvedJsonScalarColumnType : ColumnType<Any>() {
     override fun sqlType(): String = error("UnresolvedJsonScalarColumnType must never be used directly")
-    override fun valueFromDB(value: Any): Any? = error("UnresolvedJsonScalarColumnType must never be used directly")
+    override fun valueFromDB(value: Any): Any = error("UnresolvedJsonScalarColumnType must never be used directly")
     override fun clone(): IColumnType<Any> = this
 }
 
@@ -82,7 +82,7 @@ inline fun <reified T : Any> ExpressionWithColumnType<*>.extract(
     requireJsonColumnType(this.columnType)
     @OptIn(InternalApi::class)
     val resolvedType: IColumnType<T> = if (toScalar) {
-        val candidate = resolveColumnType<T>(T::class, defaultType = UnresolvedJsonScalarColumnType)
+        val candidate = resolveColumnType(T::class, defaultType = UnresolvedJsonScalarColumnType)
         if ((candidate as IColumnType<*>) === UnresolvedJsonScalarColumnType) {
             val kSerializer = serializer<T>()
             JsonColumnType(

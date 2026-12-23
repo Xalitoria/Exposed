@@ -62,7 +62,6 @@ fun concat(separator: String = "", expr: List<Expression<*>>): Concat = Concat(s
  * escaped on the client side.
  * @param distinct If set to `true`, duplicate values will be eliminated.
  * @param orderBy If specified, values will be sorted in the concatenated string.
- * @sample org.jetbrains.exposed.v1.tests.shared.dml.GroupByTests.testGroupConcat
  */
 fun <T : String?> Expression<T>.groupConcat(
     separator: String? = null,
@@ -79,7 +78,6 @@ fun <T : String?> Expression<T>.groupConcat(
  * escaped on the client side.
  * @param distinct If set to `true`, duplicate values will be eliminated.
  * @param orderBy If specified, values will be sorted in the concatenated string.
- * @sample org.jetbrains.exposed.v1.tests.shared.dml.GroupByTests.testGroupConcat
  */
 fun <T : String?> Expression<T>.groupConcat(
     separator: String? = null,
@@ -180,7 +178,6 @@ fun Sequence.nextLongVal(): NextVal<Long> = NextVal.LongNextVal(this)
  * ```
  *
  * @return A Case builder instance for creating conditional CASE expressions
- * @sample org.jetbrains.exposed.v1.tests.shared.dml.ConditionsTests.nullOpInCaseTest
  */
 fun case(): Case = Case()
 
@@ -203,7 +200,6 @@ fun case(): Case = Case()
  * @param T The type of the value being compared
  * @param value The expression whose value will be compared against WHEN conditions
  * @return A ValueCase builder instance for creating value-based CASE expressions
- * @sample org.jetbrains.exposed.v1.tests.shared.dml.ConditionsTests.nullOpInCaseTest
  */
 fun <T> case(value: ExpressionWithColumnType<T>): ValueCase<T> = ValueCase(value)
 
@@ -223,8 +219,6 @@ fun <R> Expression<*>.castTo(columnType: IColumnType<R & Any>): ExpressionWithCo
 
 /**
  * Returns the array element stored at the one-based [index] position, or `null` if the stored array itself is null.
- *
- * @sample org.jetbrains.exposed.v1.tests.shared.types.ArrayColumnTypeTests.testSelectUsingArrayGet
  */
 infix operator fun <E, T : List<E>?> ExpressionWithColumnType<T>.get(index: Int): ArrayGet<E, T> {
     return when (this) {
@@ -237,8 +231,6 @@ infix operator fun <E, T : List<E>?> ExpressionWithColumnType<T>.get(index: Int)
  * Returns a subarray of elements stored from between [lower] and [upper] bounds (inclusive),
  * or `null` if the stored array itself is null.
  * **Note** If either bounds is left `null`, the database will use the stored array's respective lower or upper limit.
- *
- * @sample org.jetbrains.exposed.v1.tests.shared.types.ArrayColumnTypeTests.testSelectUsingArraySlice
  */
 fun <E, T : List<E>?> ExpressionWithColumnType<T>.slice(lower: Int? = null, upper: Int? = null): ArraySlice<E, T> =
     ArraySlice(this, lower, upper, this.columnType)

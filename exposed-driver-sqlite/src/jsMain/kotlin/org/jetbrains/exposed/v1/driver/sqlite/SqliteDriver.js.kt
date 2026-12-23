@@ -156,7 +156,10 @@ actual class SqliteDriver actual constructor(
             }
             return db
         } catch (t: Throwable) {
-            runCatching { db.close() }
+            try {
+                db.close()
+            } catch (_: Throwable) {
+            }
             throw wrapJsSqliteError(t)
         }
     }
@@ -165,7 +168,10 @@ actual class SqliteDriver actual constructor(
         val db = sharedDb
         sharedDb = null
         if (db != null) {
-            runCatching { db.close() }
+            try {
+                db.close()
+            } catch (_: Throwable) {
+            }
         }
     }
 
@@ -219,7 +225,10 @@ actual class SqliteDriver actual constructor(
         } else {
             val db = createNodeDb()
             if (closed.load()) {
-                runCatching { db.close() }
+                try {
+                    db.close()
+                } catch (_: Throwable) {
+                }
                 error("SqliteDriver is closed")
             }
             JsSqliteConnection(
@@ -326,16 +335,14 @@ private class JsSqliteConnection(
         true
     }
 
-    override suspend fun isValid(): Boolean {
-        if (closedFlag.load() || inTxFlag.load() || taintedFlag.load()) return false
-        return connMutex.withLock {
+    override suspend fun isValid(): Boolean =
+        !(closedFlag.load() || inTxFlag.load() || taintedFlag.load()) && connMutex.withLock {
             if (closedFlag.load() || inTxFlag.load() || taintedFlag.load()) return@withLock false
             val inTx = checkIsInTransaction(db)
             inTxFlag.store(inTx)
             if (inTx || taintedFlag.load()) return@withLock false
             !isQueryOnly(db)
         }
-    }
 
     private fun resetReadOnly(handle: dynamic, forceCheck: Boolean = false) {
         if (readOnlyFlag.exchange(false) || (forceCheck && isQueryOnly(handle))) {
@@ -347,7 +354,7 @@ private class JsSqliteConnection(
         }
     }
 
-    internal suspend fun <R> withDb(block: (dynamic) -> R): R = connMutex.withLock {
+    suspend fun <R> withDb(block: (dynamic) -> R): R = connMutex.withLock {
         check(!closedFlag.load()) { "SQLite connection is closed" }
         try {
             block(db)
@@ -366,7 +373,7 @@ private class JsSqliteConnection(
         }
     }
 
-    internal fun totalChanges(handle: dynamic): Long {
+    fun totalChanges(handle: dynamic): Long {
         val stmt = handle.prepare("SELECT total_changes() AS c")
         val row = stmt.get()
         return jsNumericToLong(row?.c)

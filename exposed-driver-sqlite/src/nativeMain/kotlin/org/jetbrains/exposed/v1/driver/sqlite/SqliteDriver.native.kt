@@ -1,4 +1,4 @@
-@file:OptIn(kotlinx.cinterop.ExperimentalForeignApi::class, org.jetbrains.exposed.v1.core.InternalApi::class)
+@file:OptIn(ExperimentalForeignApi::class, org.jetbrains.exposed.v1.core.InternalApi::class)
 
 package org.jetbrains.exposed.v1.driver.sqlite
 
@@ -305,9 +305,8 @@ private class NativeSqliteConnection(
         }
     }
 
-    override suspend fun isValid(): Boolean {
-        if (closedFlag.load() || inTxFlag.load() || taintedFlag.load()) return false
-        return connMutex.withLock {
+    override suspend fun isValid(): Boolean =
+        !(closedFlag.load() || inTxFlag.load() || taintedFlag.load()) && connMutex.withLock {
             if (closedFlag.load() || inTxFlag.load() || taintedFlag.load()) return@withLock false
             withContext(ioDispatcher) {
                 if (closedFlag.load()) return@withContext false
@@ -317,7 +316,6 @@ private class NativeSqliteConnection(
                 !isQueryOnly(db)
             }
         }
-    }
 
     private fun resetReadOnly(handle: CPointer<sqlite3>, forceCheck: Boolean = false) {
         if (readOnlyFlag.exchange(false) || (forceCheck && isQueryOnly(handle))) {
@@ -329,7 +327,7 @@ private class NativeSqliteConnection(
         }
     }
 
-    internal suspend fun <R> withDb(block: (CPointer<sqlite3>) -> R): R = connMutex.withLock {
+    suspend fun <R> withDb(block: (CPointer<sqlite3>) -> R): R = connMutex.withLock {
         check(!closedFlag.load()) { "SQLite connection is closed" }
         withContext(ioDispatcher) {
             check(!closedFlag.load()) { "SQLite connection is closed" }
@@ -546,7 +544,7 @@ private class NativeSqlitePreparedStatement(
 
     override suspend fun executeQuery(): SqlResult = ListSqlResult(queryAllRows())
 
-    internal suspend fun queryAllRows(): List<ListSqlRow> {
+    suspend fun queryAllRows(): List<ListSqlRow> {
         checkOpen()
         val paramsSnapshot = LinkedHashMap(currentParams)
         return conn.withDb { db ->
@@ -556,8 +554,7 @@ private class NativeSqlitePreparedStatement(
                 val indexMap = ListSqlRow.buildColumnIndexMap(colNames)
                 val rows = mutableListOf<ListSqlRow>()
                 while (true) {
-                    val rc = sqlite3_step(stmt)
-                    when (rc) {
+                    when (val rc = sqlite3_step(stmt)) {
                         SQLITE_ROW -> {
                             val values = List(colCount) { i -> readColumn(db, stmt, i) }
                             rows.add(ListSqlRow(colNames, values, indexMap))

@@ -20,6 +20,7 @@ import org.jetbrains.exposed.v1.core.vendors.ColumnMetadata
 import org.jetbrains.exposed.v1.core.vendors.DatabaseDialect
 import org.jetbrains.exposed.v1.exceptions.SqlException
 import kotlin.concurrent.atomics.AtomicBoolean
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.TimeMark
 import kotlin.time.TimeSource
 
@@ -97,7 +98,7 @@ class PooledSqlDriver(
         }
 
         if (acquireTimeoutMs > 0L) {
-            val acquired = withTimeoutOrNull(acquireTimeoutMs) {
+            val acquired = withTimeoutOrNull(acquireTimeoutMs.milliseconds) {
                 permits.acquire()
                 true
             }
@@ -112,19 +113,15 @@ class PooledSqlDriver(
             while (true) {
                 val entry = idle.tryReceive().getOrNull() ?: break
                 val pooled = entry.connection
-                val valid = if (isExpired(entry.createdAt, entry.lastUsedAt)) {
-                    false
-                } else {
-                    try {
-                        !pooled.isClosed && !pooled.isInTransaction && pooled.isValid()
-                    } catch (e: CancellationException) {
-                        withContext(NonCancellable) {
-                            runCatching { delegate.discardConnection(pooled) }
-                        }
-                        throw e
-                    } catch (_: Throwable) {
-                        false
+                val valid = !isExpired(entry.createdAt, entry.lastUsedAt) && try {
+                    !pooled.isClosed && !pooled.isInTransaction && pooled.isValid()
+                } catch (e: CancellationException) {
+                    withContext(NonCancellable) {
+                        runCatching { delegate.discardConnection(pooled) }
                     }
+                    throw e
+                } catch (_: Throwable) {
+                    false
                 }
                 if (valid) {
                     return PooledConnection(this, pooled, entry.createdAt)
@@ -186,7 +183,10 @@ class PooledSqlDriver(
                             // Drain if pool closed concurrently with trySend
                             drainIdle()
                         } else {
-                            runCatching { delegate.discardConnection(raw) }
+                            try {
+                                delegate.discardConnection(raw)
+                            } catch (_: Throwable) {
+                            }
                         }
                     }
                 }
@@ -210,12 +210,21 @@ class PooledSqlDriver(
         withContext(NonCancellable) {
             try {
                 for (res in openResults) {
-                    runCatching { res.closeForRelease() }
+                    try {
+                        res.closeForRelease()
+                    } catch (_: Throwable) {
+                    }
                 }
                 for (stmt in openStatements) {
-                    runCatching { stmt.closeForRelease() }
+                    try {
+                        stmt.closeForRelease()
+                    } catch (_: Throwable) {
+                    }
                 }
-                runCatching { delegate.discardConnection(raw) }
+                try {
+                    delegate.discardConnection(raw)
+                } catch (_: Throwable) {
+                }
             } finally {
                 permits.release()
             }
@@ -225,7 +234,10 @@ class PooledSqlDriver(
     private suspend fun drainIdle() {
         while (true) {
             val entry = idle.tryReceive().getOrNull() ?: break
-            runCatching { delegate.discardConnection(entry.connection) }
+            try {
+                delegate.discardConnection(entry.connection)
+            } catch (_: Throwable) {
+            }
         }
     }
 
@@ -268,13 +280,12 @@ class PooledSqlDriver(
         }
 
         fun claimStatementClose(stmt: PooledPreparedStatement, claim: () -> Boolean): Boolean = stateLock.withLock {
-            if (released.load()) {
-                claim()
-                false
+            val won = claim()
+            if (!released.load() && won) {
+                openStatements.remove(stmt)
+                true
             } else {
-                val won = claim()
-                if (won) openStatements.remove(stmt)
-                won
+                false
             }
         }
 
@@ -289,20 +300,22 @@ class PooledSqlDriver(
                 }
             }
             if (!registered) {
-                runCatching { rawResult.close() }
+                try {
+                    rawResult.close()
+                } catch (_: Throwable) {
+                }
                 error("Pooled connection has already been released back to the pool")
             }
             return wrapped
         }
 
         fun claimResultClose(result: PooledSqlResult, claim: () -> Boolean): Boolean = stateLock.withLock {
-            if (released.load()) {
-                claim()
-                false
+            val won = claim()
+            if (!released.load() && won) {
+                openResults.remove(result)
+                true
             } else {
-                val won = claim()
-                if (won) openResults.remove(result)
-                won
+                false
             }
         }
 

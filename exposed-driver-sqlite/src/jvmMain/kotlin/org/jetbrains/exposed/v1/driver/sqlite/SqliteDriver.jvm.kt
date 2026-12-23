@@ -67,7 +67,10 @@ actual class SqliteDriver actual constructor(
             }
             return conn
         } catch (t: Throwable) {
-            runCatching { conn.close() }
+            try {
+                conn.close()
+            } catch (_: Throwable) {
+            }
             if (t is SQLException) throw SqlException(t.message, t, t.sqlState.orEmpty(), t.errorCode)
             throw t
         }
@@ -225,11 +228,8 @@ actual class SqliteDriver actual constructor(
         }
 
         private val cachedVersion: String by lazy {
-            val conn = DriverManager.getConnection("jdbc:sqlite::memory:")
-            try {
+            DriverManager.getConnection("jdbc:sqlite::memory:").use { conn ->
                 conn.metaData.databaseProductVersion ?: "3.54.0"
-            } finally {
-                conn.close()
             }
         }
         private val cachedParsedVersion: Version by lazy { Version.from(cachedVersion) }
@@ -264,9 +264,8 @@ private class JvmSqliteConnection(
         true
     }
 
-    private fun probeInTransaction(c: Connection): Boolean {
-        if (!runCatching { c.autoCommit }.getOrDefault(true)) return true
-        return try {
+    private fun probeInTransaction(c: Connection): Boolean =
+        !runCatching { c.autoCommit }.getOrDefault(true) || try {
             c.createStatement().use { st -> st.execute("BEGIN") }
             try {
                 c.createStatement().use { st -> st.execute("ROLLBACK") }
@@ -285,17 +284,15 @@ private class JvmSqliteConnection(
                 true
             }
         }
-    }
 
-    internal fun syncTxStateIfNeeded(c: Connection, sql: String) {
+    fun syncTxStateIfNeeded(c: Connection, sql: String) {
         if (mayAlterSqliteTransaction(sql)) {
             inTxFlag.store(probeInTransaction(c))
         }
     }
 
-    override suspend fun isValid(): Boolean {
-        if (closedFlag.load() || inTxFlag.load() || taintedFlag.load()) return false
-        return connMutex.withLock {
+    override suspend fun isValid(): Boolean =
+        !(closedFlag.load() || inTxFlag.load() || taintedFlag.load()) && connMutex.withLock {
             if (closedFlag.load() || inTxFlag.load() || taintedFlag.load()) return@withLock false
             withContext(ioDispatcher) {
                 if (closedFlag.load() || runCatching { conn.isClosed }.getOrDefault(true)) return@withContext false
@@ -305,7 +302,6 @@ private class JvmSqliteConnection(
                 !isQueryOnly(conn)
             }
         }
-    }
 
     private fun resetReadOnly(c: Connection, forceCheck: Boolean = false) {
         if (readOnlyFlag.exchange(false) || (forceCheck && isQueryOnly(c))) {
@@ -318,7 +314,7 @@ private class JvmSqliteConnection(
         }
     }
 
-    internal suspend fun <R> withJdbc(block: (Connection) -> R): R = connMutex.withLock {
+    suspend fun <R> withJdbc(block: (Connection) -> R): R = connMutex.withLock {
         check(!closedFlag.load()) { "SQLite connection is closed" }
         withContext(ioDispatcher) {
             check(!closedFlag.load()) { "SQLite connection is closed" }
@@ -330,7 +326,7 @@ private class JvmSqliteConnection(
         }
     }
 
-    internal fun totalChanges(c: Connection): Long = c.createStatement().use { st ->
+    fun totalChanges(c: Connection): Long = c.createStatement().use { st ->
         st.executeQuery("SELECT total_changes()").use { rs ->
             if (rs.next()) rs.getLong(1) else 0L
         }

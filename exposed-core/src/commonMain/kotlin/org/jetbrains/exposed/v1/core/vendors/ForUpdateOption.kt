@@ -7,8 +7,6 @@ import org.jetbrains.exposed.v1.core.transactions.currentTransaction
 
 /**
  * Clauses that perform a locking read at row-level for SELECT statements.
- *
- * @sample org.jetbrains.exposed.v1.tests.postgresql.PostgresqlTests.testForUpdateOptionsSyntax
  */
 sealed class ForUpdateOption(open val querySuffix: String) {
     /** @suppress */

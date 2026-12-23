@@ -10,7 +10,6 @@ import org.jetbrains.exposed.v1.core.decimal.BigDecimal
 import org.jetbrains.exposed.v1.driver.*
 import org.jetbrains.exposed.v1.exceptions.ExposedSQLException
 import kotlin.io.encoding.Base64
-import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlin.test.*
 import kotlin.uuid.Uuid
 
@@ -44,7 +43,6 @@ class PostgresWireProtocolTest {
         assertTrue(md5Resp.startsWith("md5") && md5Resp.length == 35)
     }
 
-    @OptIn(ExperimentalEncodingApi::class)
     @Test
     fun testScramSha256Handshake() {
         val client = ScramSha256Client("user", "pencil", nonceOverride = "rOprNGfwEbeRWgbNEkqO")
@@ -179,7 +177,7 @@ class PostgresWireProtocolTest {
             while (incoming.size > 0) {
                 if (!startupDone) {
                     val len = incoming.readInt()
-                    incoming.readByteArray(len - 4) // consume StartupMessage payload
+                    incoming.skip((len - 4).toLong()) // consume StartupMessage payload
                     startupDone = true
                     // Challenge with MD5 authentication
                     writeFrame('R') {

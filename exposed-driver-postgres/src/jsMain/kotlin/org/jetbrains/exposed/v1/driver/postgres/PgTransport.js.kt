@@ -39,21 +39,23 @@ private val noopErrorListener: (dynamic) -> Unit = { _: dynamic -> }
 
 private fun attachErrorAbsorber(socket: dynamic) {
     if (socket == null || socket == undefined) return
-    runCatching {
+    try {
         socket.off("error", noopErrorListener)
         socket.on("error", noopErrorListener)
+    } catch (_: Throwable) {
     }
 }
 
 private fun destroySocketSafely(socket: dynamic, error: dynamic = undefined) {
     if (socket == null || socket == undefined) return
     attachErrorAbsorber(socket)
-    runCatching {
+    try {
         if (error != null && error != undefined) {
             socket.destroy(error)
         } else {
             socket.destroy()
         }
+    } catch (_: Throwable) {
     }
 }
 
@@ -246,7 +248,7 @@ private class NodeNetPgTransport(
             merged
         }
 
-        suspendCancellableCoroutine<Unit> { cont ->
+        suspendCancellableCoroutine { cont ->
             pendingWrites.add(cont)
             cont.invokeOnCancellation {
                 pendingWrites.remove(cont)
@@ -424,7 +426,7 @@ private class NodeNetPgTransport(
         val global = jsGlobal()
         // Gracefully flush pending Terminate message via socket.end() with a bounded timeout so zero-window peers cannot stall shutdown.
         try {
-            suspendCancellableCoroutine<Unit> { cont ->
+            suspendCancellableCoroutine { cont ->
                 var finished = false
                 var timerId: dynamic = null
                 val done: () -> Unit = {

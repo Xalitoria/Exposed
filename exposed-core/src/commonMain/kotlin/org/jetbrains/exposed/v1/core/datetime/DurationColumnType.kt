@@ -15,14 +15,14 @@ private val MIN_LONG_BIG_DECIMAL: BigDecimal = BigDecimal(MIN_LONG_BIG_INT, 0)
 private val MAX_LONG_BIG_DECIMAL: BigDecimal = BigDecimal(MAX_LONG_BIG_INT, 0)
 
 internal fun bigIntegerToExactLong(value: BigInteger, raw: Any, label: String): Long {
-    require(value >= MIN_LONG_BIG_INT && value <= MAX_LONG_BIG_INT) {
+    require(value in MIN_LONG_BIG_INT..MAX_LONG_BIG_INT) {
         "Value out of Long range for $label: $raw"
     }
     return value.toLong()
 }
 
 internal fun bigDecimalToExactLong(value: BigDecimal, raw: Any, label: String): Long {
-    require(value >= MIN_LONG_BIG_DECIMAL && value <= MAX_LONG_BIG_DECIMAL) {
+    require(value in MIN_LONG_BIG_DECIMAL..MAX_LONG_BIG_DECIMAL) {
         "Value out of Long range for $label: $raw"
     }
     val intVal = try {

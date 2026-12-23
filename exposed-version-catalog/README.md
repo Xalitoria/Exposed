@@ -42,18 +42,18 @@ kotlin {
 
 ## Available Accessors
 
-| Module | Accessor |
-| --- | --- |
-| `exposed-bom` | `exposedLibs.bom` |
-| `exposed-core` | `exposedLibs.core` |
-| `exposed-crypt` | `exposedLibs.crypt` |
-| `exposed-dao` | `exposedLibs.dao` |
-| `exposed-driver` | `exposedLibs.driver` |
-| `exposed-driver-postgres` | `exposedLibs.driver.postgres` |
-| `exposed-driver-sqlite` | `exposedLibs.driver.sqlite` |
-| `exposed-json` | `exposedLibs.json` |
-| `exposed-kotlin-datetime` | `exposedLibs.kotlin.datetime` |
-| `exposed-migration-core` | `exposedLibs.migration.core` |
+| Module                    | Accessor                       |
+|---------------------------|--------------------------------|
+| `exposed-bom`             | `exposedLibs.bom`              |
+| `exposed-core`            | `exposedLibs.core`             |
+| `exposed-crypt`           | `exposedLibs.crypt`            |
+| `exposed-dao`             | `exposedLibs.dao`              |
+| `exposed-driver`          | `exposedLibs.driver`           |
+| `exposed-driver-postgres` | `exposedLibs.driver.postgres`  |
+| `exposed-driver-sqlite`   | `exposedLibs.driver.sqlite`    |
+| `exposed-json`            | `exposedLibs.json`             |
+| `exposed-kotlin-datetime` | `exposedLibs.kotlin.datetime`  |
+| `exposed-migration-core`  | `exposedLibs.migration.core`   |
 
 Override the shared `exposed` version in one place:
 

@@ -5,10 +5,8 @@ import org.jetbrains.exposed.v1.core.Table
 import org.jetbrains.exposed.v1.core.vendors.SQLiteDialect
 import org.jetbrains.exposed.v1.core.vendors.withDialect
 import kotlin.io.encoding.Base64
-import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlin.test.*
 
-@OptIn(ExperimentalEncodingApi::class)
 class AuditRemediationPass2CryptTest {
 
     private fun naiveHmacSha256(key: ByteArray, data: ByteArray): ByteArray {

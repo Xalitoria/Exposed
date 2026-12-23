@@ -55,13 +55,11 @@ fun ColumnSet.select(column: Expression<*>, vararg columns: Expression<*>): Quer
 // --- INSERT ---
 
 /** Inserts a new row into this [Table] and returns the executed [InsertStatement]. */
-@OptIn(InternalApi::class)
 suspend fun <T : Table> T.insert(
     body: T.(InsertStatement<Number>) -> Unit
 ): InsertStatement<Number> = executeInsert(InsertStatement<Number>(this, isIgnore = false).apply { body(this) })
 
 /** Inserts a new row into this [IdTable] and returns the generated or supplied [EntityID]. */
-@OptIn(InternalApi::class)
 suspend fun <ID : Any, T : IdTable<ID>> T.insertAndGetId(
     body: T.(InsertStatement<EntityID<ID>>) -> Unit
 ): EntityID<ID> {
@@ -70,13 +68,11 @@ suspend fun <ID : Any, T : IdTable<ID>> T.insertAndGetId(
 }
 
 /** Inserts a new row, ignoring constraint violations if supported by the dialect. */
-@OptIn(InternalApi::class)
 suspend fun <T : Table> T.insertIgnore(
     body: T.(UpdateBuilder<*>) -> Unit
 ): InsertStatement<Long> = executeInsert(InsertStatement<Long>(this, isIgnore = true).apply { body(this) })
 
 /** Inserts a new row ignoring constraint violations and returns the [EntityID] if inserted, or `null`. */
-@OptIn(InternalApi::class)
 suspend fun <ID : Any, T : IdTable<ID>> T.insertIgnoreAndGetId(
     body: T.(UpdateBuilder<*>) -> Unit
 ): EntityID<ID>? {
@@ -840,7 +836,6 @@ fun <T : Table> T.insertReturning(
  * Creates a cold [Flow] that updates rows matching [where] when collected and streams the [returning] expressions.
  * Note: Because this returns a cold [Flow], the UPDATE executes each time the flow is collected.
  */
-@OptIn(InternalApi::class)
 fun <T : Table> T.updateReturning(
     returning: List<Expression<*>> = columns,
     where: (() -> Op<Boolean>)? = null,

@@ -67,6 +67,7 @@ class AuditRemediationDaoTest {
             // C24: Dirty mutation WITHOUT manual flush() must be visible to find() and persisted on commit!
             suspendTransaction(db) {
                 val m = Member.findById(mId)!!
+                assertEquals(g1Id, m.guildId.value)
                 val g2 = Guild.findById(g2Id)!!
                 m.score = 99
                 m.guildId = g2.id

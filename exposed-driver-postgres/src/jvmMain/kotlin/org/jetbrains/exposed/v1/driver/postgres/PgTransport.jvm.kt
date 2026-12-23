@@ -37,7 +37,10 @@ private inline fun <T> withSocketCancellation(
     val handle = context[Job]?.invokeOnCompletion(onCancelling = true, invokeImmediately = true) { cause ->
         if (cause is CancellationException) {
             onCancel()
-            runCatching { socket.close() }
+            try {
+                socket.close()
+            } catch (_: Throwable) {
+            }
         }
     }
     return try {
@@ -143,7 +146,10 @@ private class JvmSocketPgTransport(
             closed.store(true)
             JvmSocketPgTransport(sslSocket, options)
         } catch (t: Throwable) {
-            runCatching { sslSocket.close() }
+            try {
+                sslSocket.close()
+            } catch (_: Throwable) {
+            }
             closed.store(true)
             throw t
         }
@@ -179,12 +185,11 @@ private class JvmSocketPgTransport(
             PgSslMode.DISABLE -> error("upgradeToTls called with sslMode=DISABLE")
         }
 
-        private fun isValidSniHostname(host: String): Boolean {
-            if (host.isEmpty() || host.length > 253 || !SNI_HOSTNAME_REGEX.matches(host)) return false
-            return host.split('.').all { label ->
-                label.length in 1..63 && !label.startsWith('-') && !label.endsWith('-')
-            }
-        }
+        private fun isValidSniHostname(host: String): Boolean =
+            host.isNotEmpty() && host.length <= 253 && SNI_HOSTNAME_REGEX.matches(host) &&
+                host.split('.').all { label ->
+                    label.length in 1..63 && !label.startsWith('-') && !label.endsWith('-')
+                }
 
         private fun isIpAddressLiteral(host: String): Boolean {
             if (':' in host) return true // IPv6 literal
@@ -216,7 +221,10 @@ actual fun defaultPgTransportFactory(): PgTransportFactory = object : PgTranspor
                 }
                 JvmSocketPgTransport(socket, options)
             } catch (t: Throwable) {
-                runCatching { socket.close() }
+                try {
+                    socket.close()
+                } catch (_: Throwable) {
+                }
                 throw t
             }
         }

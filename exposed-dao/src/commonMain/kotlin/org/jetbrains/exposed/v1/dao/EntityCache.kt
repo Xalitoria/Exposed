@@ -272,8 +272,7 @@ class EntityCache(
         if (bucket.clean.isEmpty()) return
         val iter = bucket.clean.entries.iterator()
         while (bucket.clean.size + bucket.dirty.size > maxEntitiesPerClass && iter.hasNext()) {
-            iter.next()
-            iter.remove()
+            iter.next().let { iter.remove() }
         }
     }
 

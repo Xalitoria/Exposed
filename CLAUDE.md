@@ -66,4 +66,4 @@ Prerequisites on Linux: JDK 21 (compiling to JVM 17 via `-Xjdk-release=17`), Nod
 - Avoid `KClass.qualifiedName` in `commonMain` (unsupported on Kotlin/JS); use `KClass.simpleName`.
 - Use explicit `import kotlin.jvm.JvmName` whenever `@JvmName` is needed in `commonMain`.
 - Reflection-free patterns: override `IColumnType.clone()` on every concrete `ColumnType`, pass `EntityClass(table, ::MyEntity)`, and use `enumValues<T>()` in `inline reified` helpers.
-- Note: `kotlin.mpp.enableCInteropCommonization=true` in `gradle.properties` is still required on Kotlin 2.4.21 (defaults to `false` unless experimental `separateKmpCompilation` is enabled) so `exposed-driver-sqlite`'s `nativeMain` can use commonized `sqlite3` bindings.
+- Note: `kotlin.mpp.enableCInteropCommonization=true` in `gradle.properties` is still required on Kotlin 2.5.0 (defaults to `false` unless experimental `separateKmpCompilation` is enabled) so `exposed-driver-sqlite`'s `nativeMain` can use commonized `sqlite3` bindings.

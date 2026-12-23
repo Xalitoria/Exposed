@@ -302,8 +302,7 @@ data class PgConfig(
                     val eqIdx = kv.indexOf('=')
                     val key = percentDecode(if (eqIdx >= 0) kv.substring(0, eqIdx) else kv)
                     val value = percentDecode(if (eqIdx >= 0) kv.substring(eqIdx + 1) else "")
-                    val lowerKey = key.lowercase()
-                    when (lowerKey) {
+                    when (val lowerKey = key.lowercase()) {
                         "sslmode" -> parsedSslMode = PgSslMode.parse(value)
                         "ssl" -> sslFlag = parseBooleanParam(value, "ssl")
                         "sslrootcert", "sslcert", "sslkey", "sslcrl", "sslpassword" -> {

@@ -20,7 +20,7 @@ actual val PlatformIoDispatcher: CoroutineDispatcher = Dispatchers.Default
 
 private const val WASI_RANDOM_CHUNK_SIZE = 65536
 
-@OptIn(UnsafeWasmMemoryApi::class)
+@OptIn(UnsafeWasmMemoryApi::class, ExperimentalWasmInterop::class)
 @InternalApi
 actual fun secureRandomBytes(size: Int): ByteArray {
     require(size >= 0) { "size must be non-negative: $size" }

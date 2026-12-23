@@ -42,6 +42,7 @@ import org.jetbrains.exposed.v1.driver.spi.*
 import org.jetbrains.exposed.v1.exceptions.ExposedSQLException
 import org.jetbrains.exposed.v1.exceptions.SqlException
 import kotlin.test.*
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Instant
 import kotlin.uuid.Uuid
 
@@ -160,7 +161,7 @@ class AuditRemediationPass3DriverTest {
 
                 override suspend fun execute(sql: String): Int {
                     executedSql.add(sql)
-                    if (executeDelayMs > 0L) delay(executeDelayMs)
+                    if (executeDelayMs > 0L) delay(executeDelayMs.milliseconds)
                     return 0
                 }
 
@@ -291,7 +292,7 @@ class AuditRemediationPass3DriverTest {
         try {
             var attempts = 0
             val duringBackoff = async {
-                delay(15L)
+                delay(15.milliseconds)
                 driver.activeConnections
             }
             val err = assertFailsWith<IllegalStateException> {

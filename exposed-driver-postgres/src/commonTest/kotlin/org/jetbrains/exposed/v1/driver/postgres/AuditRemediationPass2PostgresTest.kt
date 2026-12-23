@@ -7,7 +7,6 @@ import kotlinx.io.writeString
 import org.jetbrains.exposed.v1.core.Table
 import org.jetbrains.exposed.v1.exceptions.SqlException
 import kotlin.io.encoding.Base64
-import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlin.test.*
 
 class AuditRemediationPass2PostgresTest {
@@ -63,7 +62,7 @@ class AuditRemediationPass2PostgresTest {
                     while (incoming.size > 0) {
                         if (!startupDone) {
                             val len = incoming.readInt()
-                            incoming.readByteArray(len - 4)
+                            incoming.skip((len - 4).toLong())
                             startupDone = true
                             outgoing.writeAuthOkAndReady()
                             continue
@@ -265,7 +264,7 @@ class AuditRemediationPass2PostgresTest {
                     while (incoming.size > 0) {
                         if (!startupDone) {
                             val len = incoming.readInt()
-                            incoming.readByteArray(len - 4)
+                            incoming.skip((len - 4).toLong())
                             startupDone = true
                             outgoing.writeBackendFrame('R') { writeInt(3) } // AuthenticationCleartextPassword
                         } else {
@@ -471,7 +470,7 @@ class AuditRemediationPass2PostgresTest {
                     while (incoming.size > 0) {
                         if (!startupDone) {
                             val len = incoming.readInt()
-                            incoming.readByteArray(len - 4)
+                            incoming.skip((len - 4).toLong())
                             startupDone = true
                             outgoing.writeAuthOkAndReady()
                             continue
@@ -605,7 +604,6 @@ class AuditRemediationPass2PostgresTest {
         }
     }
 
-    @OptIn(ExperimentalEncodingApi::class)
     @Test
     fun testPbkdf2MidstateVectorsAndScramServerNonceValidation() {
         val pw = "password".encodeToByteArray()

@@ -782,8 +782,6 @@ fun <E, T : List<E>?> allFrom(expression: Expression<T>): Op<E> = AllAnyFromExpr
 
 /**
  * Checks if this expression is equal to any element from [list].
- *
- * @sample org.jetbrains.exposed.v1.tests.shared.dml.SelectTests.testInListWithSingleExpression01
  */
 infix fun <T> ExpressionWithColumnType<T>.inList(list: Iterable<T>): InListOrNotInListBaseOp<T> = SingleValueInListOp(this, list, isInList = true)
 
@@ -791,7 +789,6 @@ infix fun <T> ExpressionWithColumnType<T>.inList(list: Iterable<T>): InListOrNot
  * Checks if expressions from this `Pair` are equal to elements from [list].
  * This syntax is unsupported by SQL Server.
  *
- * @sample org.jetbrains.exposed.v1.tests.shared.dml.SelectTests.testInListWithPairExpressions01
  **/
 infix fun <T1, T2> Pair<ExpressionWithColumnType<T1>, ExpressionWithColumnType<T2>>.inList(list: Iterable<Pair<T1, T2>>): InListOrNotInListBaseOp<Pair<T1, T2>> =
     PairInListOp(this, list, isInList = true)
@@ -800,7 +797,6 @@ infix fun <T1, T2> Pair<ExpressionWithColumnType<T1>, ExpressionWithColumnType<T
  * Checks if expressions from this `Triple` are equal to elements from [list].
  * This syntax is unsupported by SQL Server.
  *
- * @sample org.jetbrains.exposed.v1.tests.shared.dml.SelectTests.testInListWithTripleExpressions
  **/
 infix fun <T1, T2, T3> Triple<ExpressionWithColumnType<T1>, ExpressionWithColumnType<T2>, ExpressionWithColumnType<T3>>.inList(
     list: Iterable<Triple<T1, T2, T3>>
@@ -810,7 +806,6 @@ infix fun <T1, T2, T3> Triple<ExpressionWithColumnType<T1>, ExpressionWithColumn
 /**
  * Checks if all columns in this `List` are equal to any of the lists of values from [list].
  *
- * @sample org.jetbrains.exposed.v1.tests.shared.dml.SelectTests.testInListWithMultipleColumns
  **/
 infix fun List<Column<*>>.inList(list: Iterable<List<*>>): InListOrNotInListBaseOp<List<*>> =
     MultipleInListOp(this, list, isInList = true)
@@ -818,7 +813,6 @@ infix fun List<Column<*>>.inList(list: Iterable<List<*>>): InListOrNotInListBase
 /**
  * Checks if all columns in this `List` are equal to any of the [CompositeID]s from [list].
  *
- * @sample org.jetbrains.exposed.v1.tests.shared.entities.CompositeIdTableEntityTest.testInListWithCompositeIdEntities
  **/
 @Suppress("UNCHECKED_CAST")
 @JvmName("inListCompositeIDs")
@@ -835,8 +829,6 @@ infix fun List<Column<*>>.inList(list: Iterable<CompositeID>): InListOrNotInList
 
 /**
  * Checks if this [EntityID] column is equal to any element from [list].
- *
- * @sample org.jetbrains.exposed.v1.tests.shared.dml.SelectTests.testInListWithEntityIDColumns
  */
 @Suppress("UNCHECKED_CAST")
 @JvmName("inListIds")
@@ -847,8 +839,6 @@ infix fun <T : Any, ID : EntityID<T>?> Column<ID>.inList(list: Iterable<T>): InL
 
 /**
  * Checks if this [EntityID] column is equal to any element from [list].
- *
- * @sample org.jetbrains.exposed.v1.tests.shared.entities.CompositeIdTableEntityTest.testInListWithCompositeIdEntities
  */
 @Suppress("UNCHECKED_CAST")
 @JvmName("inListCompositeEntityIds")
@@ -859,8 +849,6 @@ infix fun <ID : EntityID<CompositeID>> Column<ID>.inList(list: Iterable<Composit
 
 /**
  * Checks if this expression is not equal to any element from [list].
- *
- * @sample org.jetbrains.exposed.v1.tests.shared.dml.SelectTests.testInListWithSingleExpression01
  */
 infix fun <T> ExpressionWithColumnType<T>.notInList(list: Iterable<T>): InListOrNotInListBaseOp<T> =
     SingleValueInListOp(this, list, isInList = false)
@@ -869,7 +857,6 @@ infix fun <T> ExpressionWithColumnType<T>.notInList(list: Iterable<T>): InListOr
  * Checks if expressions from this `Pair` are not equal to elements from [list].
  * This syntax is unsupported by SQL Server.
  *
- * @sample org.jetbrains.exposed.v1.tests.shared.dml.SelectTests.testNotInListWithPairExpressionsAndEmptyList
  **/
 infix fun <T1, T2> Pair<ExpressionWithColumnType<T1>, ExpressionWithColumnType<T2>>.notInList(
     list: Iterable<Pair<T1, T2>>
@@ -880,7 +867,6 @@ infix fun <T1, T2> Pair<ExpressionWithColumnType<T1>, ExpressionWithColumnType<T
  * Checks if expressions from this `Triple` are not equal to elements from [list].
  * This syntax is unsupported by SQL Server.
  *
- * @sample org.jetbrains.exposed.v1.tests.shared.dml.SelectTests.testInListWithTripleExpressions
  **/
 infix fun <T1, T2, T3> Triple<ExpressionWithColumnType<T1>, ExpressionWithColumnType<T2>, ExpressionWithColumnType<T3>>.notInList(
     list: Iterable<Triple<T1, T2, T3>>
@@ -890,7 +876,6 @@ infix fun <T1, T2, T3> Triple<ExpressionWithColumnType<T1>, ExpressionWithColumn
 /**
  * Checks if all columns in this `List` are not equal to any of the lists of values from [list].
  *
- * @sample org.jetbrains.exposed.v1.tests.shared.dml.SelectTests.testInListWithMultipleColumns
  **/
 infix fun List<Column<*>>.notInList(list: Iterable<List<*>>): InListOrNotInListBaseOp<List<*>> =
     MultipleInListOp(this, list, isInList = false)
@@ -898,7 +883,6 @@ infix fun List<Column<*>>.notInList(list: Iterable<List<*>>): InListOrNotInListB
 /**
  * Checks if all columns in this `List` are not equal to any of the [CompositeID]s from [list].
  *
- * @sample org.jetbrains.exposed.v1.tests.shared.entities.CompositeIdTableEntityTest.testInListWithCompositeIdEntities
  **/
 @Suppress("UNCHECKED_CAST")
 @JvmName("notInListCompositeIDs")
@@ -915,8 +899,6 @@ infix fun List<Column<*>>.notInList(list: Iterable<CompositeID>): InListOrNotInL
 
 /**
  * Checks if this [EntityID] column is not equal to any element from [list].
- *
- * @sample org.jetbrains.exposed.v1.tests.shared.dml.SelectTests.testInListWithEntityIDColumns
  */
 @Suppress("UNCHECKED_CAST")
 @JvmName("notInListIds")
@@ -927,8 +909,6 @@ infix fun <T : Any, ID : EntityID<T>?> Column<ID>.notInList(list: Iterable<T>): 
 
 /**
  * Checks if this [EntityID] column is not equal to any element from [list].
- *
- * @sample org.jetbrains.exposed.v1.tests.shared.entities.CompositeIdTableEntityTest.testInListWithCompositeIdEntities
  */
 @Suppress("UNCHECKED_CAST")
 @JvmName("notInListCompositeEntityIds")

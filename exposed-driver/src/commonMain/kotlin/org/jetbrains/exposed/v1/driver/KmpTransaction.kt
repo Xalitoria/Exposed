@@ -37,6 +37,8 @@ import org.jetbrains.exposed.v1.exceptions.ExposedSQLException
 import org.jetbrains.exposed.v1.exceptions.SqlException
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
 
 /**
@@ -266,7 +268,7 @@ class KmpTransaction internal constructor(
         val start = TimeSource.Monotonic.markNow()
         return try {
             val count = if (timeout != null && timeout > 0) {
-                withTimeoutOrNull(timeout.toLong() * 1000L) {
+                withTimeoutOrNull(timeout.seconds) {
                     conn.execute(sql)
                 } ?: throw SqlException("SQL execution timed out after ${timeout}s")
             } else {
@@ -398,15 +400,17 @@ class KmpTransaction internal constructor(
         for (hook in preHooks) {
             hook(this)
         }
-        val (started, beforeInterceptors, idleAfterHooks) = connMutex.withLock {
-            if (isClosed || committed) return
-            if (!transactionStarted) {
-                committed = true
-                Triple(false, emptyList<StatementInterceptor>(), snapshotAfterCommitHooks())
-            } else {
-                Triple(true, snapshotInterceptors(), emptyList<suspend (KmpTransaction) -> Unit>())
+        val commitState: Triple<Boolean, List<StatementInterceptor>, List<suspend (KmpTransaction) -> Unit>> =
+            connMutex.withLock {
+                if (isClosed || committed) return
+                if (!transactionStarted) {
+                    committed = true
+                    Triple(false, emptyList(), snapshotAfterCommitHooks())
+                } else {
+                    Triple(true, snapshotInterceptors(), emptyList())
+                }
             }
-        }
+        val (started, beforeInterceptors, idleAfterHooks) = commitState
         if (!started) {
             runAfterCommitCallbacks(emptyList(), idleAfterHooks)
             return
@@ -535,7 +539,6 @@ fun currentKmpTransactionOrNull(): KmpTransaction? =
     currentTransactionOrNull() as? KmpTransaction
 
 /** Returns the active [KmpTransaction] from the current coroutine context or thread-local stack. */
-@OptIn(InternalApi::class)
 suspend fun currentCoroutineKmpTransaction(): KmpTransaction =
     currentCoroutineKmpTransactionOrNull()
         ?: error("No KmpTransaction in context.")
@@ -830,7 +833,6 @@ suspend fun <T> suspendTransaction(
         val txContext = TransactionCoroutineContext(tx, attemptParent) + attemptActive
         var succeeded = false
         var attemptError: Throwable? = null
-        var shouldRetry = false
         try {
             val result = withContext(txContext) {
                 val res = tx.statement()
@@ -855,7 +857,6 @@ suspend fun <T> suspendTransaction(
             if (tx.committed || t is CancellationException || attempt >= maxAttempts || t !is ExposedSQLException) {
                 throw t
             }
-            shouldRetry = true
         } finally {
             try {
                 tx.close()
@@ -869,11 +870,9 @@ suspend fun <T> suspendTransaction(
                 }
             }
         }
-        if (shouldRetry) {
-            val delayMs = computeRetryDelayMs(attempt, manager.defaultMinRetryDelay, manager.defaultMaxRetryDelay)
-            if (delayMs > 0L) {
-                delay(delayMs)
-            }
+        val delayMs = computeRetryDelayMs(attempt, manager.defaultMinRetryDelay, manager.defaultMaxRetryDelay)
+        if (delayMs > 0L) {
+            delay(delayMs.milliseconds)
         }
     }
 

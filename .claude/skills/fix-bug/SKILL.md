@@ -12,7 +12,7 @@ Concise bug-fix workflow for **`Xalitoria/Exposed`**, a pure Kotlin Multiplatfor
 - **11 modules**:
   - 9 KMP library modules: `exposed-core`, `exposed-driver`, `exposed-driver-sqlite`, `exposed-driver-postgres`, `exposed-dao`, `exposed-kotlin-datetime`, `exposed-json`, `exposed-crypt`, `exposed-migration-core`.
   - 2 Gradle packaging modules: `exposed-bom` (`java-platform`), `exposed-version-catalog` (`version-catalog`).
-- **10 KMP targets** (via `buildSrc/.../ExposedKmpPlugin.kt`, Kotlin `2.4.21`, Gradle `9.9.2`):
+- **10 KMP targets** (via `buildSrc/.../ExposedKmpPlugin.kt`, Kotlin `2.5.0`, Gradle `9.9.4`):
   - `jvm` (JVM 17 bytecode via `-Xjdk-release=17`, Android-compatible)
   - `linuxX64`, `linuxArm64`, `macosArm64`, `iosArm64`, `iosSimulatorArm64`, `mingwX64`
   - `js` (`nodejs`, `browser` — browser tests disabled)

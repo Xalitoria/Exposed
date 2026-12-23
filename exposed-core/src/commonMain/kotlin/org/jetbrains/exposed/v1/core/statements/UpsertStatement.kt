@@ -26,7 +26,7 @@ open class UpsertStatement<Key : Any>(
 
     override fun prepareSQL(transaction: Transaction, prepared: Boolean): String {
         val dialect = transaction.db.dialect
-        val functionProvider = UpsertBuilder.getFunctionProvider(dialect)
+        val functionProvider = getFunctionProvider(dialect)
         val keyColumns = if (functionProvider is MysqlFunctionProvider) keys.asList() else getKeyColumns(keys = keys)
         val insertValues = arguments!!.first()
         val insertValuesSql = insertValues.toSqlString(prepared)
@@ -66,8 +66,6 @@ sealed interface UpsertBuilder {
     /**
      * Specifies that this column should be updated using the same values that would be inserted if there was
      * no violation of a unique constraint in an upsert statement.
-     *
-     * @sample org.jetbrains.exposed.v1.tests.shared.dml.UpsertTests.testUpsertWithManualUpdateUsingInsertValues
      */
     fun <T> insertValue(column: Column<T>): ExpressionWithColumnType<T> = InsertValue(column, column.columnType)
 
@@ -98,9 +96,10 @@ internal fun UpsertBuilder.getUpdateExpressions(
     toExclude: List<Column<*>>?,
     keyColumns: List<Column<*>>?
 ): List<Pair<Column<*>, Any?>> {
-    val updateColumns = toExclude?.let { dataColumns - it } ?: dataColumns
+    val updateColumns = toExclude?.let { dataColumns - it.toSet() } ?: dataColumns
     val updateColumnsWithoutKeys = keyColumns?.let { keys ->
-        updateColumns.filter { it !in keys }.ifEmpty { updateColumns }
+        val keySet = keys.toSet()
+        updateColumns.filter { it !in keySet }.ifEmpty { updateColumns }
     } ?: updateColumns
     return updateColumnsWithoutKeys.zip(updateColumnsWithoutKeys.map { insertValue(it) })
 }

@@ -306,7 +306,7 @@ class AuditRemediationPass2DriverTest {
     fun testQueriesNegativeLimitRejectedInsertReusesConvertedValueAndNoForUpdate() = runTest {
         val countingType = CountingVarCharColumnType()
         val table = object : Table("pass2_items") {
-            val payload = registerColumn<String>("payload", countingType)
+            val payload = registerColumn("payload", countingType)
         }
         val driver = StubDriver(dialect = SQLiteDialect(), supportsSelectForUpdate = false)
         val db = KmpDatabase.connect(driver, DatabaseConfig { sqlLogger = NoOpSqlLogger })

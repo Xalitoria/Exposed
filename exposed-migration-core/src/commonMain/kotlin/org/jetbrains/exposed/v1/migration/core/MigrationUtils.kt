@@ -14,7 +14,6 @@ import org.jetbrains.exposed.v1.core.vendors.DatabaseDialect
 import org.jetbrains.exposed.v1.core.vendors.H2Dialect
 import org.jetbrains.exposed.v1.core.vendors.MysqlDialect
 import org.jetbrains.exposed.v1.core.vendors.SQLiteDialect
-import org.jetbrains.exposed.v1.core.vendors.h2Mode
 import org.jetbrains.exposed.v1.driver.SchemaUtils
 import org.jetbrains.exposed.v1.driver.currentCoroutineKmpTransaction
 
@@ -27,14 +26,17 @@ import org.jetbrains.exposed.v1.driver.currentCoroutineKmpTransaction
  */
 object MigrationUtils : MigrationUtilityApi() {
 
+    // Keep `\]` escaped inside `[^\]]`: ECMA-262 (Kotlin/JS) parses unescaped `[^]]` as `[^]` followed by `]`.
+    @Suppress("RegExpRedundantEscape")
     private val PRIMARY_OR_UNIQUE_CONSTRAINT_REGEX = Regex(
         """\bADD\s+(?:CONSTRAINT\s+(?:"(?:""|[^"])*"|`(?:``|[^`])*`|\[(?:\]\]|[^\]])*\]|\S+)\s+)?(?:PRIMARY\s+KEY|UNIQUE)\s*\("""
     )
 
-    private fun isPrimaryOrUniqueConstraint(upper: String): Boolean {
-        if (!upper.startsWith("ALTER TABLE") || " FOREIGN KEY" in upper || " REFERENCES " in upper) return false
-        return PRIMARY_OR_UNIQUE_CONSTRAINT_REGEX.containsMatchIn(upper)
-    }
+    private fun isPrimaryOrUniqueConstraint(upper: String): Boolean =
+        upper.startsWith("ALTER TABLE") &&
+            " FOREIGN KEY" !in upper &&
+            " REFERENCES " !in upper &&
+            PRIMARY_OR_UNIQUE_CONSTRAINT_REGEX.containsMatchIn(upper)
 
     private fun isInlineCommentDialect(dialect: DatabaseDialect): Boolean =
         dialect is MysqlDialect || (
@@ -104,8 +106,9 @@ object MigrationUtils : MigrationUtilityApi() {
             }
             matchedNameByTable[table] = matchedName
             if (matchedName != null) {
-                tableColumnsByKey.getOrPut(schema to matchedName) {
-                    conn.tableColumns(matchedName, schema)
+                val key = schema to matchedName
+                if (key !in tableColumnsByKey) {
+                    tableColumnsByKey[key] = conn.tableColumns(matchedName, schema)
                 }
             }
         }
@@ -142,9 +145,9 @@ object MigrationUtils : MigrationUtilityApi() {
                     if (tx.db.supportsAlterTableWithAddColumn) {
                         val exactExistingColNames = HashSet<String>(dbCols.size)
                         val lowerExistingColNames = if (preserveCasing) null else HashSet<String>(dbCols.size)
-                        for (meta in dbCols) {
-                            exactExistingColNames.add(meta.name)
-                            lowerExistingColNames?.add(meta.name.lowercase())
+                        for ((name) in dbCols) {
+                            exactExistingColNames.add(name)
+                            lowerExistingColNames?.add(name.lowercase())
                         }
                         val inlineComments = isInlineCommentDialect(tx.db.dialect)
                         val addedColumns = LinkedHashSet<Column<*>>()
@@ -269,11 +272,11 @@ object MigrationUtils : MigrationUtilityApi() {
      * - Rejects blank [scriptDirectory] or NUL bytes.
      * - Restricts [scriptName] to `^[A-Za-z0-9._-]+$` (rejecting separators, colons, `.`/`..`,
      *   leading/trailing dots, control characters, and Windows reserved device names).
-     * - Resolves [scriptDirectory] canonically via [SystemFileSystem.resolve] after creating it,
+     * - Resolves [scriptDirectory] canonically via [kotlinx.io.files.FileSystem.resolve] after creating it,
      *   confirms the target's parent resolves to that directory, and if the target already exists,
      *   verifies it is a regular file resolving strictly to the same entry inside [scriptDirectory]
      *   (rejecting escaping and intra-directory symlinks). When `metadataOrNull` returns `null`, also
-     *   checks directory entries via [SystemFileSystem.list] to reject pre-existing dangling symlinks.
+     *   checks directory entries via [kotlinx.io.files.FileSystem.list] to reject pre-existing dangling symlinks.
      * - **Limitation:** `kotlinx-io` does not expose `O_NOFOLLOW`, so concurrent filesystem TOCTOU
      *   swaps between validation and opening the sink cannot be completely eliminated.
      */

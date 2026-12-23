@@ -166,7 +166,7 @@ internal open class TransactionContinuationInterceptor(
 
     override fun hashCode(): Int {
         var result = this::class.hashCode()
-        result = 31 * result + (delegate?.hashCode() ?: 0)
+        result = 31 * result + delegate.hashCode()
         result = 31 * result + transaction.hashCode()
         return result
     }

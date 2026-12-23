@@ -19,6 +19,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.jetbrains.exposed.v1.exceptions.SqlException
 import kotlin.concurrent.atomics.AtomicBoolean
+import kotlin.time.Duration.Companion.milliseconds
 
 private val sharedSelectorManager: SelectorManager by lazy { SelectorManager(Dispatchers.IO) }
 
@@ -82,7 +83,7 @@ actual fun defaultPgTransportFactory(): PgTransportFactory = object : PgTranspor
             }
             val opened = if (options.connectTimeoutMs > 0L) {
                 try {
-                    withTimeout(options.connectTimeoutMs) {
+                    withTimeout(options.connectTimeoutMs.milliseconds) {
                         connectBlock().also { s -> socket = s }
                     }
                 } catch (e: TimeoutCancellationException) {

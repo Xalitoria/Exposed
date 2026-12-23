@@ -1,14 +1,12 @@
 package org.jetbrains.exposed.v1.crypt
 
 import kotlin.io.encoding.Base64
-import kotlin.io.encoding.ExperimentalEncodingApi
 
 /**
  * Base cipher class responsible for the encryption and decryption of text and raw binary data.
  *
  * @sample org.jetbrains.exposed.v1.crypt.Algorithms.AES_256_PBE_GCM
  */
-@OptIn(ExperimentalEncodingApi::class)
 class Encryptor(
     /** Encrypt a plaintext string to ciphertext. */
     val encryptFn: (String) -> String,

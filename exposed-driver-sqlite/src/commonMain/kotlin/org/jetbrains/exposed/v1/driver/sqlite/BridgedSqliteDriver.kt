@@ -77,7 +77,10 @@ internal class BridgedSqliteDriver(
                 }
             }
         } catch (t: Throwable) {
-            runCatching { bridge.close(handle) }
+            try {
+                bridge.close(handle)
+            } catch (_: Throwable) {
+            }
             throw t
         }
     }
@@ -97,7 +100,10 @@ internal class BridgedSqliteDriver(
         val b = sharedBridge.exchange(null)
         sharedHandle = null
         if (h != null && b != null) {
-            runCatching { b.close(h) }
+            try {
+                b.close(h)
+            } catch (_: Throwable) {
+            }
         }
     }
 
@@ -162,12 +168,18 @@ internal class BridgedSqliteDriver(
             val bridge = requireBridge()
             val handle = wrapBridgeCall { bridge.open(config) }
             if (closed.load()) {
-                runCatching { bridge.close(handle) }
+                try {
+                    bridge.close(handle)
+                } catch (_: Throwable) {
+                }
                 error("SqliteDriver is closed")
             }
             configureHandle(bridge, handle)
             if (closed.load()) {
-                runCatching { bridge.close(handle) }
+                try {
+                    bridge.close(handle)
+                } catch (_: Throwable) {
+                }
                 error("SqliteDriver is closed")
             }
             BridgedSqliteConnection(
@@ -276,16 +288,15 @@ private class BridgedSqliteConnection(
         }
     }
 
-    internal fun syncTxStateIfNeeded(b: SqliteHostBridge, h: Long, sql: String) {
+    fun syncTxStateIfNeeded(b: SqliteHostBridge, h: Long, sql: String) {
         if (mayAlterSqliteTransaction(sql)) {
             rawTxTouched.store(true)
             inTxFlag.store(probeInTransaction(b, h))
         }
     }
 
-    override suspend fun isValid(): Boolean {
-        if (closedFlag.load() || inTxFlag.load() || taintedFlag.load()) return false
-        return connMutex.withLock {
+    override suspend fun isValid(): Boolean =
+        !(closedFlag.load() || inTxFlag.load() || taintedFlag.load()) && connMutex.withLock {
             if (closedFlag.load() || inTxFlag.load() || taintedFlag.load()) return@withLock false
             if (rawTxTouched.load() && probeInTransaction(bridge, handle)) {
                 inTxFlag.store(true)
@@ -294,7 +305,6 @@ private class BridgedSqliteConnection(
             if (taintedFlag.load()) return@withLock false
             !isQueryOnly(bridge, handle)
         }
-    }
 
     private fun resetReadOnly(b: SqliteHostBridge, h: Long, forceCheck: Boolean = false) {
         if (readOnlyFlag.exchange(false) || (forceCheck && isQueryOnly(b, h))) {
@@ -306,7 +316,7 @@ private class BridgedSqliteConnection(
         }
     }
 
-    internal suspend fun <R> withBridge(block: (SqliteHostBridge, Long) -> R): R = connMutex.withLock {
+    suspend fun <R> withBridge(block: (SqliteHostBridge, Long) -> R): R = connMutex.withLock {
         check(!closedFlag.load()) { "SQLite connection is closed" }
         wrapBridgeCall { block(bridge, handle) }
     }

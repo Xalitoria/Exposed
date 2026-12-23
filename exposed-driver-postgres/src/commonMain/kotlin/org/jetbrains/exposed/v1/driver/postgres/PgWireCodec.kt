@@ -24,7 +24,12 @@ class PgProtocolException(message: String, cause: Throwable? = null) : SqlExcept
 internal sealed interface PgBackendMessage {
     data object AuthenticationOk : PgBackendMessage
     data object AuthenticationCleartextPassword : PgBackendMessage
-    data class AuthenticationMD5Password(val salt: ByteArray) : PgBackendMessage
+    data class AuthenticationMD5Password(val salt: ByteArray) : PgBackendMessage {
+        override fun equals(other: Any?): Boolean =
+            this === other || (other is AuthenticationMD5Password && salt.contentEquals(other.salt))
+
+        override fun hashCode(): Int = salt.contentHashCode()
+    }
     data class AuthenticationSASL(val mechanisms: List<String>) : PgBackendMessage
     data class AuthenticationSASLContinue(val data: String) : PgBackendMessage
     data class AuthenticationSASLFinal(val data: String) : PgBackendMessage
@@ -33,7 +38,15 @@ internal sealed interface PgBackendMessage {
     data class BackendKeyData(val processId: Int, val secretKey: Int) : PgBackendMessage
     data class ReadyForQuery(val status: Char) : PgBackendMessage
     data class RowDescription(val fields: List<PgFieldDescription>) : PgBackendMessage
-    data class DataRow(val columns: List<ByteArray?>) : PgBackendMessage
+    data class DataRow(val columns: List<ByteArray?>) : PgBackendMessage {
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is DataRow || columns.size != other.columns.size) return false
+            return columns.indices.all { i -> columns[i].contentEquals(other.columns[i]) }
+        }
+
+        override fun hashCode(): Int = columns.fold(1) { acc, col -> 31 * acc + col.contentHashCode() }
+    }
     data class CommandComplete(val tag: String) : PgBackendMessage
     data object EmptyQueryResponse : PgBackendMessage
     data object ParseComplete : PgBackendMessage
@@ -43,7 +56,12 @@ internal sealed interface PgBackendMessage {
     data object CopyInResponse : PgBackendMessage
     data object CopyOutResponse : PgBackendMessage
     data object CopyBothResponse : PgBackendMessage
-    data class ParameterDescription(val oids: IntArray) : PgBackendMessage
+    data class ParameterDescription(val oids: IntArray) : PgBackendMessage {
+        override fun equals(other: Any?): Boolean =
+            this === other || (other is ParameterDescription && oids.contentEquals(other.oids))
+
+        override fun hashCode(): Int = oids.contentHashCode()
+    }
     data class ErrorResponse(val fields: Map<Char, String>) : PgBackendMessage {
         val severity: String get() = fields['V'] ?: fields['S'] ?: "ERROR"
         val sqlState: String get() = fields['C'].orEmpty()
@@ -52,7 +70,12 @@ internal sealed interface PgBackendMessage {
         val hint: String? get() = fields['H']
     }
     data class NoticeResponse(val fields: Map<Char, String>) : PgBackendMessage
-    data class Unknown(val type: Char, val payload: ByteArray) : PgBackendMessage
+    data class Unknown(val type: Char, val payload: ByteArray) : PgBackendMessage {
+        override fun equals(other: Any?): Boolean =
+            this === other || (other is Unknown && type == other.type && payload.contentEquals(other.payload))
+
+        override fun hashCode(): Int = 31 * type.hashCode() + payload.contentHashCode()
+    }
 }
 
 internal data class PgFieldDescription(
@@ -179,11 +202,6 @@ internal object PgWireCodec {
         writeInt(maxRows)
     }
 
-    fun encodeClose(targetType: Char, name: String): ByteArray = framed('C') {
-        writeByte(targetType.code.toByte())
-        writeCString(name)
-    }
-
     fun encodeCopyFail(message: String): ByteArray = framed('f') {
         writeCString(message)
     }
@@ -191,36 +209,6 @@ internal object PgWireCodec {
     fun encodeSync(): ByteArray = framed('S') {}
 
     fun encodeTerminate(): ByteArray = framed('X') {}
-
-    fun concatFrames(vararg frames: ByteArray): ByteArray {
-        var total = 0
-        for (frame in frames) {
-            check(frame.size <= Int.MAX_VALUE - total) { "Coalesced PostgreSQL frame size overflow" }
-            total += frame.size
-        }
-        val out = ByteArray(total)
-        var offset = 0
-        for (frame in frames) {
-            frame.copyInto(out, offset)
-            offset += frame.size
-        }
-        return out
-    }
-
-    fun concatFrames(frames: List<ByteArray>): ByteArray {
-        var total = 0
-        for (frame in frames) {
-            check(frame.size <= Int.MAX_VALUE - total) { "Coalesced PostgreSQL frame size overflow" }
-            total += frame.size
-        }
-        val out = ByteArray(total)
-        var offset = 0
-        for (frame in frames) {
-            frame.copyInto(out, offset)
-            offset += frame.size
-        }
-        return out
-    }
 
     private inline fun framed(type: Char, buildBody: Buffer.() -> Unit): ByteArray {
         val body = Buffer().apply(buildBody)
@@ -247,7 +235,7 @@ internal object PgWireCodec {
         val header = transport.readExact(5)
         val type = (header[0].toInt() and 0xFF).toChar()
         val length = readIntBE(header, 1)
-        if (length < 4 || length > MAX_MESSAGE_LENGTH) {
+        if (length !in 4..MAX_MESSAGE_LENGTH) {
             throw PgProtocolException(
                 "Invalid PostgreSQL backend message length $length for message type '$type' (valid range: 4..$MAX_MESSAGE_LENGTH)"
             )
@@ -371,7 +359,7 @@ internal object PgWireCodec {
         val remaining: Int get() = data.size - pos
 
         private fun requireRemaining(n: Int) {
-            if (n < 0 || remaining < n) {
+            if (n !in 0..remaining) {
                 throw PgProtocolException("Truncated PostgreSQL wire message: needed $n bytes, only $remaining remaining")
             }
         }
@@ -462,17 +450,21 @@ internal fun rewriteQuestionMarksToDollarParams(sql: String): String {
         justClosedDollarQuote = false
         when {
             blockCommentDepth > 0 -> {
-                if (c == '/' && i + 1 < sql.length && sql[i + 1] == '*') {
-                    blockCommentDepth++
-                    sb.append("/*")
-                    i += 2
-                } else if (c == '*' && i + 1 < sql.length && sql[i + 1] == '/') {
-                    blockCommentDepth--
-                    sb.append("*/")
-                    i += 2
-                } else {
-                    sb.append(c)
-                    i++
+                when {
+                    c == '/' && i + 1 < sql.length && sql[i + 1] == '*' -> {
+                        blockCommentDepth++
+                        sb.append("/*")
+                        i += 2
+                    }
+                    c == '*' && i + 1 < sql.length && sql[i + 1] == '/' -> {
+                        blockCommentDepth--
+                        sb.append("*/")
+                        i += 2
+                    }
+                    else -> {
+                        sb.append(c)
+                        i++
+                    }
                 }
             }
             dollarTag != null -> {
@@ -523,11 +515,7 @@ internal fun rewriteQuestionMarksToDollarParams(sql: String): String {
                     end++
                 }
                 if (end < sql.length) {
-                    if (sql[end] == '\r' && end + 1 < sql.length && sql[end + 1] == '\n') {
-                        end += 2
-                    } else {
-                        end += 1
-                    }
+                    end += if (sql[end] == '\r' && end + 1 < sql.length && sql[end + 1] == '\n') 2 else 1
                 }
                 sb.append(sql, i, end)
                 i = end
@@ -603,7 +591,7 @@ internal fun rewriteQuestionMarksToDollarParams(sql: String): String {
                     end++
                 }
                 val word = sql.substring(i, end)
-                prevCanEndValue = if (c.isDigit()) true else word.uppercase() !in NON_VALUE_ENDING_KEYWORDS
+                prevCanEndValue = c.isDigit() || word.uppercase() !in NON_VALUE_ENDING_KEYWORDS
                 sb.append(word)
                 i = end
             }
@@ -776,7 +764,7 @@ internal object PgTypeCodec {
         return decodeColumnText(bytes.decodeToString(), oid)
     }
 
-    internal fun decodeColumnText(text: String, oid: Int): Any? {
+    internal fun decodeColumnText(text: String, oid: Int): Any {
         arrayElementOid(oid)?.let { elemOid ->
             return decodePgArray(text, elemOid)
         }

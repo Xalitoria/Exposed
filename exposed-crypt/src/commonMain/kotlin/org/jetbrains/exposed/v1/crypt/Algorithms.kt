@@ -3,7 +3,6 @@ package org.jetbrains.exposed.v1.crypt
 import org.jetbrains.exposed.v1.core.InternalApi
 import org.jetbrains.exposed.v1.core.internal.platform.secureRandomBytes
 import kotlin.io.encoding.Base64
-import kotlin.io.encoding.ExperimentalEncodingApi
 
 /**
  * Pure Kotlin Multiplatform cryptographic primitives:
@@ -763,10 +762,8 @@ internal object KmpCrypto {
         }
     }
 
-    fun constantTimeEquals(a: ByteArray, b: ByteArray): Boolean {
-        if (a.size != b.size) return false
-        return constantTimeEquals(a, 0, b, 0, a.size)
-    }
+    fun constantTimeEquals(a: ByteArray, b: ByteArray): Boolean =
+        a.size == b.size && constantTimeEquals(a, 0, b, 0, a.size)
 
     fun constantTimeEquals(a: ByteArray, aOffset: Int, b: ByteArray, bOffset: Int, length: Int): Boolean {
         var diff = 0
@@ -1141,7 +1138,7 @@ object Algorithms {
  * untrusted hashes cannot trigger unexpectedly expensive verification loops; raise it explicitly (up to
  * [MAX_ITERATIONS]) when migrating downward from a higher iteration count.
  */
-@OptIn(ExperimentalEncodingApi::class, InternalApi::class)
+@OptIn(InternalApi::class)
 class Pbkdf2Hasher(
     private val iterations: Int = DEFAULT_ITERATIONS,
     private val saltBytes: Int = 16,
@@ -1227,7 +1224,7 @@ class Pbkdf2Hasher(
         private const val ALGORITHM_PREFIX = "pbkdf2_sha256"
         private const val MAX_SALT_BASE64_LEN = ((MAX_SALT_BYTES + 2) / 3) * 4
         private const val MAX_HASH_BASE64_LEN = ((MAX_HASH_BYTES + 2) / 3) * 4
-        private val MAX_ENCODED_LEN =
+        private const val MAX_ENCODED_LEN =
             ALGORITHM_PREFIX.length + 3 + MAX_ITERATIONS.toString().length + MAX_SALT_BASE64_LEN + MAX_HASH_BASE64_LEN
     }
 }

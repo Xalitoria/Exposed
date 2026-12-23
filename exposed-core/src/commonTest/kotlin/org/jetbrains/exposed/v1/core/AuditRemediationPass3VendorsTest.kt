@@ -934,7 +934,7 @@ class AuditRemediationPass3VendorsTest {
             val err = assertFailsWith<IllegalArgumentException> {
                 tx.db.dialect.createSchema(Schema("app", password = "pw", quota = "1M"))
             }
-            assertTrue(err.message?.contains("none of them") == true, err.message)
+            assertEquals(true, err.message?.contains("none of them"), err.message)
         }
 
         // L21: hexToDb validation

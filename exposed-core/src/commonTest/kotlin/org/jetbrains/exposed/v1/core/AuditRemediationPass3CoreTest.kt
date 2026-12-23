@@ -143,8 +143,8 @@ class AuditRemediationPass3CoreTest {
         val name = varchar("name", 64)
         val age = integer("age")
         val amount = decimal("amount", 10, 2)
-        val jsonbCol = registerColumn<String>("payload", FakeJsonBColumnType())
-        val transformedJsonb = registerColumn<String>("wrapped_payload", FakeJsonBColumnType())
+        val jsonbCol = registerColumn("payload", FakeJsonBColumnType())
+        val transformedJsonb = registerColumn("wrapped_payload", FakeJsonBColumnType())
             .transform(wrap = { it.uppercase() }, unwrap = { it.lowercase() })
         val nonNullDesc = text("desc").nullable()
             .nonNullTransform(wrap = { it ?: "default-desc" }, unwrap = { it.ifEmpty { null } })
@@ -758,7 +758,7 @@ class AuditRemediationPass3CoreTest {
         // PG escaped default strings & array defaults with nulls/nesting; MySQL BigDecimal scale rounding
         val pgDefaults = object : Table("pg_def") {
             val label = varchar("label", 32).default("it's")
-            val tags = registerColumn<List<String?>>("tags", ArrayColumnType<String?, List<String?>>(TextColumnType()))
+            val tags = registerColumn("tags", ArrayColumnType<String?, List<String?>>(TextColumnType()))
                 .default(listOf("a'b", null))
         }
         withMockTransaction(PostgreSQLDialect()) {
@@ -853,8 +853,8 @@ class AuditRemediationPass3CoreTest {
         val p2 = PendingIntId(Users)
         assertEquals(p1, p1)
         assertNotEquals(p1, p2)
-        assertNotEquals<EntityID<Int>>(p1, EntityID(1, Users))
-        assertNotEquals<EntityID<Int>>(EntityID(1, Users), p1)
+        assertNotEquals(p1, EntityID(1, Users))
+        assertNotEquals(EntityID(1, Users), p1)
         assertEquals(EntityID(1, Users), EntityID(1, Users))
 
         val cid = CompositeID { it[CompIdTbl.a] = 1 }
